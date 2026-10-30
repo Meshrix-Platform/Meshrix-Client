@@ -149,8 +149,8 @@ fn file_custody(dir: &std::path::Path) -> FileCustodyAdapter {
 /// alone: fetch, decrypt, pick the single connection, challenge/proof enroll.
 #[tokio::test(flavor = "current_thread")]
 async fn recover_fresh_profile_enrolls_from_text_alone() {
-    let vault_id = format!("vault.import.1-{}", std::process::id());
-    let key = generate_recovery_key(Some(vault_id.clone())).unwrap();
+    let vault_id = "vault.import.1";
+    let key = generate_recovery_key(Some(vault_id.into())).unwrap();
     let material = derive_recovery_material(&key.secret).unwrap();
     let text = format_recovery_text(&key).unwrap();
 
@@ -165,10 +165,10 @@ async fn recover_fresh_profile_enrolls_from_text_alone() {
         route_id: "route.test".into(),
         tenant_id: "tenant.test".into(),
         mode: "personal".into(),
-        endpoint_spki_pin: "spki.test".into(),
+        endpoint_spki_pin: format!("spki.test-{}", std::process::id()).into(),
         principal_ref: "principal.test".into(),
         relay_service: "https://relay.test".into(),
-        vault_id: vault_id.clone(),
+        vault_id: vault_id.into(),
         trust_generation: 1,
         admission_generation: 1,
         revocation_revision: 0,
@@ -188,7 +188,7 @@ async fn recover_fresh_profile_enrolls_from_text_alone() {
             InMemorySnapshotJournal::new(),
         );
         let outcome = sync
-            .publish(&vault_id, &bundle, &material, 1, None, &[])
+            .publish(vault_id, &bundle, &material, 1, None, &[])
             .unwrap();
         assert!(matches!(
             outcome,
@@ -236,8 +236,8 @@ async fn recover_fresh_profile_enrolls_from_text_alone() {
 /// A bundle with two connections requires an explicit route selection.
 #[tokio::test(flavor = "current_thread")]
 async fn recover_fresh_profile_requires_route_selection_for_multiple() {
-    let vault_id = format!("vault.import.multi-{}", std::process::id());
-    let key = generate_recovery_key(Some(vault_id.clone())).unwrap();
+    let vault_id = "vault.import.multi";
+    let key = generate_recovery_key(Some(vault_id.into())).unwrap();
     let material = derive_recovery_material(&key.secret).unwrap();
     let text = format_recovery_text(&key).unwrap();
     let vault = std::sync::Arc::new(FakeVault {
@@ -249,10 +249,10 @@ async fn recover_fresh_profile_requires_route_selection_for_multiple() {
         route_id: route.into(),
         tenant_id: "tenant.test".into(),
         mode: "personal".into(),
-        endpoint_spki_pin: "spki.test".into(),
+        endpoint_spki_pin: format!("spki.test-{}", std::process::id()).into(),
         principal_ref: "principal.test".into(),
         relay_service: "https://relay.test".into(),
-        vault_id: vault_id.clone(),
+        vault_id: vault_id.into(),
         trust_generation: 1,
         admission_generation: 1,
         revocation_revision: 0,
@@ -270,7 +270,7 @@ async fn recover_fresh_profile_requires_route_selection_for_multiple() {
             RecoveryVaultClient::new(SharedVault(vault.clone())),
             InMemorySnapshotJournal::new(),
         );
-        sync.publish(&vault_id, &bundle, &material, 1, None, &[]).unwrap();
+        sync.publish(vault_id, &bundle, &material, 1, None, &[]).unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
     let custody = file_custody(dir.path());
@@ -290,7 +290,8 @@ async fn recover_fresh_profile_requires_route_selection_for_multiple() {
 /// With no snapshot the outcome is `snapshot_missing`, not an error.
 #[tokio::test(flavor = "current_thread")]
 async fn recover_fresh_profile_reports_missing_snapshot() {
-    let key = generate_recovery_key(Some(format!("vault.import.empty-{}", std::process::id()))).unwrap();
+    let vault_id = format!("vault.import-{}", std::process::id());
+        let key = generate_recovery_key(Some(vault_id)).unwrap();
     let text = format_recovery_text(&key).unwrap();
     let vault = std::sync::Arc::new(FakeVault {
         inner: Mutex::new(HashMap::new()),
@@ -327,7 +328,8 @@ async fn import_recovery_text_requires_access_provisioner() {
         },
     )
     .unwrap();
-    let key = generate_recovery_key(Some(format!("vault.import.guard-{}", std::process::id()))).unwrap();
+    let vault_id = format!("vault.import-{}", std::process::id());
+        let key = generate_recovery_key(Some(vault_id)).unwrap();
     let text = format_recovery_text(&key).unwrap();
     let err = service
         .import_recovery_text(&text, Some("https://svc.test"), None)
@@ -368,7 +370,8 @@ async fn import_recovery_text_propagates_access_refusal() {
         },
     )
     .unwrap();
-    let key = generate_recovery_key(Some(format!("vault.import.refused-{}", std::process::id()))).unwrap();
+    let vault_id = format!("vault.import-{}", std::process::id());
+        let key = generate_recovery_key(Some(vault_id)).unwrap();
     let text = format_recovery_text(&key).unwrap();
     let err = service
         .import_recovery_text(&text, Some("https://svc.test"), Some(&Refused))

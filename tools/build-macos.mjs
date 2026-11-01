@@ -157,22 +157,22 @@ async function ensureProtoc() {
 
 // The protoc version is captured separately, inside the seatbelt profile:
 // the rebuilt binary is never executed outside the sandbox.
-async function hostEnvironment() {
-  if (process.platform !== "darwin") {
-    throw new Error("The macOS build requires a macOS host.");
-  }
+function hostArchitecture() {
+  if (process.platform !== "darwin") throw new Error("The macOS build requires a macOS host.");
   const hostArch = HOST_ARCH_ALIASES[process.arch];
-  if (!hostArch) {
-    throw new Error(`The macOS build requires an aarch64 or x86_64 host; this host reports ${process.arch}.`);
-  }
-  const cargo = await capture("cargo", ["--version"]);
-  const rustc = await capture("rustc", ["--version"]);
+  if (!hostArch) throw new Error(`The macOS build requires an aarch64 or x86_64 host; this host reports ${process.arch}.`);
+  return hostArch;
+}
+async function hostEnvironment(hostArch, toolchain, cwd) {
+  const options = { cwd, env: toolchain.env };
+  const cargo = await capture(toolchain.cargo, ["--version"], options);
+  const rustc = await capture(toolchain.rustc, ["--version"], options);
   return { hostArch, cargo, rustc };
 }
 
-async function ensureRustTargets() {
+async function ensureRustTargets(env, cwd) {
   const installed = new Set(
-    (await capture("rustup", ["target", "list", "--installed"]))
+    (await capture("rustup", ["target", "list", "--installed"], { env, cwd }))
       .split(/\r?\n/u)
       .map((line) => line.trim())
       .filter(Boolean),
@@ -181,7 +181,7 @@ async function ensureRustTargets() {
     .map((target) => target.rustTarget)
     .filter((rustTarget, index, all) => all.indexOf(rustTarget) === index && !installed.has(rustTarget));
   for (const rustTarget of missing) {
-    await run("rustup", ["target", "add", rustTarget]);
+    await run("rustup", ["target", "add", rustTarget], { env, cwd });
   }
 }
 
@@ -224,6 +224,29 @@ function cargoEnvironment(protocBinary) {
     env.RUSTUP_HOME = path.join(process.env.HOME, ".rustup");
   }
   return env;
+}
+
+export async function resolveRustToolchain(env, cwd, {
+  captureCommand = capture,
+  resolvePath = realpath,
+  validateDirectory = validateToolchainMount,
+} = {}) {
+  const tools = {};
+  for (const name of ["cargo", "rustc"]) {
+    const selected = String(await captureCommand("rustup", ["which", name], { env, cwd })).trim();
+    if (!path.isAbsolute(selected)) throw new Error(`rust_toolchain_path_invalid:${name}`);
+    tools[name] = await resolvePath(selected);
+  }
+  const directories = [...new Set([path.dirname(tools.rustc), path.dirname(tools.cargo)])];
+  for (const directory of directories) validateDirectory(directory);
+  return {
+    ...tools,
+    env: {
+      ...env,
+      RUSTC: tools.rustc,
+      PATH: [...new Set([...directories, ...String(env.PATH || "").split(path.delimiter).filter(Boolean)])].join(path.delimiter),
+    },
+  };
 }
 
 // `cargo build` executes third-party build scripts and proc macros. The
@@ -319,7 +342,7 @@ async function sandboxedCapture(profile, command, args, options = {}) {
   return capture(SANDBOX_EXEC, ["-p", profile, command, ...args], options);
 }
 
-async function buildAllTargets(env, profile, stagedNativeDir) {
+async function buildAllTargets(env, profile, stagedNativeDir, cargoBinary) {
   const buildOrder = [
     targetMatrix.find((target) => target.component === "cli-tui" && target.arch === "aarch64"),
     targetMatrix.find((target) => target.component === "cli-tui" && target.arch === "x86_64"),
@@ -327,7 +350,7 @@ async function buildAllTargets(env, profile, stagedNativeDir) {
     targetMatrix.find((target) => target.component === "gui" && target.arch === "x86_64"),
   ];
   for (const target of buildOrder) {
-    await sandboxed(profile, "cargo", [
+    await sandboxed(profile, cargoBinary, [
       "build",
       "--manifest-path", path.join(stagedNativeDir, "Cargo.toml"),
       "-p", target.packageName,
@@ -434,10 +457,9 @@ async function main() {
     throw new Error("This build entry does not accept options; use --help for usage.");
   }
 
+  const hostArch = hostArchitecture();
   const protocBinary = await ensureProtoc();
-  const environment = await hostEnvironment();
 
-  await ensureRustTargets();
   await mkdir(targetRoot, { recursive: true });
   await mkdir(buildHome, { recursive: true });
   await mkdir(buildTmp, { recursive: true });
@@ -462,21 +484,25 @@ async function main() {
   try {
     await mkdir(stagedSourceDir, { recursive: true });
     await stageWorkspace(stagedSourceDir, ["apps/entry-native", "assets"]);
+    await ensureRustTargets(env, stagedNativeDir);
+    const toolchain = await resolveRustToolchain(env, stagedNativeDir);
+    const buildEnv = toolchain.env;
+    const environment = await hostEnvironment(hostArch, toolchain, stagedNativeDir);
     // Download the locked crates first: fetching executes no dependency
     // code, so it is the only phase allowed to use the network. Everything
     // after this line runs offline inside the seatbelt profile.
-    await run("cargo", ["fetch", "--locked"], { cwd: stagedNativeDir, env });
-    const profile = await cargoSandboxProfile(env, stagedSourceDir);
+    await run(toolchain.cargo, ["fetch", "--locked"], { cwd: stagedNativeDir, env: buildEnv });
+    const profile = await cargoSandboxProfile(buildEnv, stagedSourceDir);
     // The rebuilt protoc runs its first --version inside the sandbox too —
     // the executable never runs outside the sealed profile.
-    environment.protoc = await sandboxedCapture(profile, protocBinary, ["--version"]);
+    environment.protoc = await sandboxedCapture(profile, protocBinary, ["--version"], { env: buildEnv, cwd: stagedNativeDir });
     process.stdout.write(
       `macOS builder: local ${environment.hostArch} host (${environment.rustc}, ${environment.protoc}); targets aarch64-apple-darwin and x86_64-apple-darwin.\n`,
     );
-    await buildAllTargets(env, profile, stagedNativeDir);
+    await buildAllTargets(buildEnv, profile, stagedNativeDir, toolchain.cargo);
 
     const runId = `${Date.now()}-${process.pid}`;
-    const publicDependencies = publicDependencyEvidence(JSON.parse(await sandboxedCapture(profile, "cargo", ["metadata", "--locked", "--offline", "--format-version", "1"], { cwd: stagedNativeDir, env })));
+    const publicDependencies = publicDependencyEvidence(JSON.parse(await sandboxedCapture(profile, toolchain.cargo, ["metadata", "--locked", "--offline", "--format-version", "1"], { cwd: stagedNativeDir, env: buildEnv })));
     const staged = await stageOutputs(runId, environment, publicDependencies);
     try {
       await publishOutputs(staged);
@@ -490,8 +516,10 @@ async function main() {
   process.stdout.write(`macOS binaries and manifest written under ${path.relative(repoRoot, outputRoot)}.\n`);
 }
 
-main().catch((error) => {
-  const message = error instanceof Error ? error.message : "native_macos_build_failed";
-  process.stderr.write(`${message.replace(/(?:\/Users\/|\/home\/|\/private\/|\/tmp\/)[^\s]+/gu, "<path>")}\n`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
+  main().catch((error) => {
+    const message = error instanceof Error ? error.message : "native_macos_build_failed";
+    process.stderr.write(`${message.replace(/(?:\/Users\/|\/home\/|\/private\/|\/tmp\/)[^\s]+/gu, "<path>")}\n`);
+    process.exitCode = 1;
+  });
+}

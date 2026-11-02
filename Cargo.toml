@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/entry-core", "crates/entry-cli", "crates/entry-gui"]
+members = [
+    "crates/entry-core",
+    "crates/entry-cli",
+    "crates/entry-gui",
+    "crates/meshrix-client",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +15,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 meshrix-entry-core = { path = "crates/entry-core" }
+meshrix-client = { path = "crates/meshrix-client" }
 # Keep the public API surface and clean-consumer lockfile reproducible.
 a4aa = "=0.2.0"
 awp = { package = "agents-with-profiles", version = "=0.1.0" }

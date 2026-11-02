@@ -3193,6 +3193,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshrix-client"
+version = "0.1.0"
+dependencies = [
+ "meshrix-entry-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "meshrix-entry-cli"
 version = "0.1.0"
 dependencies = [

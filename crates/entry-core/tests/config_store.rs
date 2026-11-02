@@ -16,7 +16,6 @@ fn write_external(dir: &std::path::Path, connections: serde_json::Value) {
         "rotations": [],
         "mcp": { "managedConfigPath": null },
         "pairingServiceDefault": null,
-        "pairingCompletionCheckpointRef": null,
         "account": null
     });
     std::fs::write(
@@ -53,7 +52,6 @@ fn connection(id: &str) -> serde_json::Value {
         "routeRevocation": null,
         "accountBinding": null,
         "rePairRequired": false,
-        "pairingCompletionCheckpointRef": null
     })
 }
 

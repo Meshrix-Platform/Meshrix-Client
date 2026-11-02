@@ -40,7 +40,7 @@ struct Cli {
     /// Default relay service base URL.
     #[arg(long, global = true, env = "MESHRIX_RELAY_SERVICE")]
     relay_service: Option<String>,
-    /// Custody backend: auto | macos | windows | file.
+    /// Custody backend: auto | os | file.
     #[arg(long, global = true, env = "MESHRIX_CUSTODY", default_value = "auto")]
     custody: String,
     /// 64-hex wrap secret for `file` custody (required when custody=file).

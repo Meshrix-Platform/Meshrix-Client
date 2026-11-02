@@ -19,11 +19,7 @@ pub const ENTRY_GUI_CONFIG_SCHEMA: &str = "entry-gui-config-1";
 const CONFIG_FILE_NAME: &str = "entry-gui.config.json";
 
 fn is_opaque_id(s: &str) -> bool {
-    s.len() >= 2
-        && s.len() <= 128
-        && s.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
+    crate::wire::common::is_opaque_id(s, 128)
 }
 
 fn opaque(value: &Value) -> Option<String> {

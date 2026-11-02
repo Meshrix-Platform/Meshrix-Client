@@ -34,11 +34,7 @@ pub const ROUTE_DEVICE_CURRENT_BINDING: &str = "/api/account/device/current-bind
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 fn is_opaque_id(s: &str) -> bool {
-    s.len() >= 2
-        && s.len() <= 128
-        && s.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
+    crate::wire::common::is_opaque_id(s, 128)
 }
 
 fn valid_verifier(v: &str) -> bool {

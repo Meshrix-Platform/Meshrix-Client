@@ -116,12 +116,7 @@ pub fn is_peer_opaque_id(value: &str) -> bool {
 }
 
 fn is_opaque_id(value: &str, max_bytes: usize) -> bool {
-    let b = value.as_bytes();
-    b.len() >= 2
-        && b.len() <= max_bytes
-        && b[0].is_ascii_alphanumeric()
-        && b.iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'-'))
+    crate::wire::common::is_opaque_id(value, max_bytes)
 }
 
 fn bounded_text(v: &Value, max_bytes: usize) -> Option<String> {

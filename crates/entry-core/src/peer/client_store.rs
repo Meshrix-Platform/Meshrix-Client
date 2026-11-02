@@ -548,11 +548,7 @@ const MINIMUM_FREE_SPACE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 fn is_opaque_id(value: &str) -> bool {
-    let b = value.as_bytes();
-    (2..=127).contains(&b.len())
-        && b[0].is_ascii_alphanumeric()
-        && b.iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'-'))
+    crate::wire::common::is_opaque_id(value, 127)
 }
 
 fn is_peer_id(value: &str) -> bool {

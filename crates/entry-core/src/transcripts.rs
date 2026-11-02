@@ -185,10 +185,3 @@ pub fn grant_access_proof_transcript(
     );
     canonical_json(&Value::Object(map))
 }
-
-/// Desktop-session body digest — `accountDesktopProofDigest`: sha256 of the
-/// canonical JSON body, base64url.
-pub fn account_desktop_proof_digest(body: &Value) -> String {
-    use crate::b64::b64u_encode;
-    b64u_encode(&Sha256::digest(canonical_json(body).as_bytes()))
-}

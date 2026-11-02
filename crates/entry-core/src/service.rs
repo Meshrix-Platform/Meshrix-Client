@@ -754,9 +754,9 @@ impl EntryService {
         }
     }
 
-    /// Complete pairing with an account step-up permit; checkpoints the exact
-    /// signed operation in custody before dispatch so a lost response can
-    /// replay the same operation.
+    /// Complete pairing with an account step-up permit. An ambiguous
+    /// completion outcome leaves the flow in `retry_required`; retry by
+    /// rerunning the flow (pairing cannot be resumed across processes).
     pub async fn complete_pairing(
         &self,
         flow: &mut PairingFlow,
@@ -2240,7 +2240,10 @@ impl EntryService {
         >,
     > {
         let base = self.default_service_base()?;
-        let transport = crate::recovery::vault::HttpsVaultTransport::new(&base)?;
+        let transport = crate::recovery::vault::HttpsVaultTransport::new(
+            &base,
+            self.config.allow_insecure_loopback,
+        )?;
         Ok(crate::recovery::sync::SnapshotSynchronizer::new(
             crate::recovery::vault::RecoveryVaultClient::new(transport),
             ConfigSnapshotJournal {
@@ -3916,7 +3919,10 @@ impl EntryService {
         let outcome = {
             let endpoint = crate::recovery::service::RecoveryChannelEndpoint::new(&channel);
             let vault = crate::recovery::vault::RecoveryVaultClient::new(
-                crate::recovery::vault::HttpsVaultTransport::new(&service_base)?,
+                crate::recovery::vault::HttpsVaultTransport::new(
+                    &service_base,
+                    self.config.allow_insecure_loopback,
+                )?,
             );
             let mut synchronizer = crate::recovery::sync::SnapshotSynchronizer::new(
                 vault,
@@ -4139,7 +4145,7 @@ impl EntryService {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let valid = response.get("outcome").and_then(|v| v.as_str()) == Some("grant_catalog")
+        let bound = response.get("outcome").and_then(|v| v.as_str()) == Some("grant_catalog")
             && response
                 .get("account")
                 .and_then(crate::wire::account::parse_binding)
@@ -4149,10 +4155,8 @@ impl EntryService {
                 })
                 .unwrap_or(false)
             && response.get("endpointDeviceId").and_then(|v| v.as_str())
-                == connection.endpoint_device_id.as_deref()
-            && !available.is_empty()
-            || response.get("outcome").and_then(|v| v.as_str()) == Some("grant_catalog")
-                && available.is_empty();
+                == connection.endpoint_device_id.as_deref();
+        let valid = bound; // a bound empty catalog is a valid "no grants" answer
         let all_scopes = available
             .iter()
             .filter_map(|v| v.as_str())

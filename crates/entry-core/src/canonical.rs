@@ -2,7 +2,7 @@
 //! Used by every signed transcript and content digest; key order is the
 //! JS `Object.keys` sort order on escaped key strings, matching `Array.sort()`.
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// Serialize a JSON value with recursively sorted object keys, no whitespace.
 /// Numbers pass through `serde_json`'s formatting, which matches
@@ -64,21 +64,6 @@ fn write_canonical(value: &Value, out: &mut String) {
 pub fn canonical_json_of<T: serde::Serialize>(value: &T) -> crate::Result<String> {
     let v = serde_json::to_value(value)?;
     Ok(canonical_json(&v))
-}
-
-/// Build a `serde_json::Map` whose iteration order follows canonical key order.
-/// serde_json preserves insertion order by default (with `preserve_order`),
-/// so callers constructing wire objects should insert keys in sorted order.
-pub fn sorted_map(
-    pairs: impl IntoIterator<Item = (impl Into<String>, Value)>,
-) -> Map<String, Value> {
-    let mut items: Vec<(String, Value)> = pairs.into_iter().map(|(k, v)| (k.into(), v)).collect();
-    items.sort_by(|a, b| {
-        let av: Vec<u16> = a.0.encode_utf16().collect();
-        let bv: Vec<u16> = b.0.encode_utf16().collect();
-        av.cmp(&bv)
-    });
-    items.into_iter().collect()
 }
 
 #[cfg(test)]

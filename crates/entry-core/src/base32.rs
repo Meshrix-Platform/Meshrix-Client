@@ -64,8 +64,11 @@ mod tests {
         assert!(decode_base32("abc0").is_none());
         assert!(decode_base32("abc1").is_none());
         assert!(decode_base32("abc8").is_none());
-        // Non-canonical trailing bits.
-        assert!(decode_base32("ab").is_none() || decode_base32("ab").unwrap().len() == 1);
+        // Non-canonical trailing bits: "ab" leaves two non-zero leftover
+        // bits, so strict decoding refuses it rather than emitting a byte
+        // the encoder never wrote.
+        assert!(decode_base32("ab").is_none());
+        assert!(decode_base32("aaab").is_none());
         assert!(decode_base32("").unwrap().is_empty());
     }
 }

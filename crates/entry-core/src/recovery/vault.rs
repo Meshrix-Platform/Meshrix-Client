@@ -51,19 +51,23 @@ pub struct HttpsVaultTransport {
 }
 
 impl HttpsVaultTransport {
-    pub fn new(base_url: &str) -> Result<Self> {
+    /// `allow_insecure_loopback` opts literal-loopback `http://` bases in for
+    /// fixtures — same policy as `normalize_relay_base`; production callers
+    /// pass `false` and stay HTTPS-only.
+    pub fn new(base_url: &str, allow_insecure_loopback: bool) -> Result<Self> {
         let normalized = base_url.trim_end_matches('/');
         let parsed = url::Url::parse(normalized).map_err(|_| {
             entry_error("vault_transport_error", "The vault service URL is invalid.")
         })?;
         let host = parsed.host_str().unwrap_or("").to_lowercase();
         let is_https = parsed.scheme() == "https";
-        let is_loopback_http = parsed.scheme() == "http"
+        let is_loopback_http = allow_insecure_loopback
+            && parsed.scheme() == "http"
             && crate::relay::address::LOOPBACK_HOSTS.contains(&host.as_str());
         if !is_https && !is_loopback_http {
             return Err(entry_error(
                 "vault_transport_error",
-                "The vault service URL must be HTTPS (literal loopback HTTP allowed for fixtures).",
+                "The vault service URL must be HTTPS (literal loopback HTTP requires an explicit fixture opt-in).",
             ));
         }
         let agent = ureq::Agent::config_builder()

@@ -384,12 +384,10 @@ impl<S: McpSession> EntryMcpBridge<S> {
             ));
         }
         let method = body.get("method").and_then(|v| v.as_str()).unwrap();
-        // Notifications (no id) are acknowledged silently — they never
-        // execute the forwarded work surface.
+        // Notifications (no `id` member) are acknowledged silently — they
+        // never execute the forwarded work surface. A present-but-null id
+        // falls through and is answered like a regular request.
         let id = body.get("id")?;
-        if id.is_null() && !body.as_object().unwrap().contains_key("id") {
-            return None;
-        }
 
         if method == "initialize" {
             let requested = body

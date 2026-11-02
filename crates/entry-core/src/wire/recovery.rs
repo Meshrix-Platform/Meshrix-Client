@@ -667,15 +667,6 @@ pub fn operation_retry_permitted(state: &str) -> bool {
     state == "not_started"
 }
 
-/// `assertOperationStatusHonest` — unknown outcomes are never blindly retried.
-pub fn operation_status_is_honest(_status: &OperationStatus) -> bool {
-    // Mirrors assertOperationStatusHonest: with
-    // PRIVATE_RELAY_UNCERTAIN_RETRY_ALLOWED === false the contract never
-    // refuses here — `dispatched_in_doubt`/`status_unavailable` are caught by
-    // the retry gate (`operation_retry_permitted`), not by this predicate.
-    true
-}
-
 /// Route any recovery-surface message to its kind for dispatch.
 pub fn recovery_message_kind(value: &Value) -> Option<&'static str> {
     if !value.is_object() {

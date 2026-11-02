@@ -426,11 +426,6 @@ pub fn parse_frame(value: &Value) -> Option<Frame> {
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct FrameAck {
-    pub route_id_present: (),
-}
-
 pub fn create_frame_ack(route_id: &str, up_to_seq: u64) -> Value {
     let mut extras = Map::new();
     extras.insert("routeId".into(), route_id.into());
@@ -815,20 +810,4 @@ pub fn pairing_channel_admits_only_pairing(kind: &str, session_purpose: &str) ->
         return true;
     }
     PRIVATE_RELAY_PAIRING_CLIENT_KINDS.contains(&kind)
-}
-
-/// `recoveryChannelAdmitsOnlyRecovery` — recover_device session allowlist.
-pub fn recovery_channel_admits_only_recovery(kind: &str, session_purpose: &str) -> bool {
-    if session_purpose != "recover_device" {
-        return true;
-    }
-    matches!(
-        kind,
-        "recovery-request"
-            | "recovery-challenge"
-            | "recovery-proof"
-            | "recovery-result"
-            | "session-close"
-            | "session-reconnect"
-    )
 }

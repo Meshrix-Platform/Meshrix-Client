@@ -24,7 +24,7 @@ a4aa-dialects = "=0.2.0"
 # Official Signal implementation — the same sources the TS
 # @signalapp/libsignal-client@0.104.0 npm bridge wraps (PQXDH + SPQR).
 # Not published to crates.io; pinned to the matching release tag.
-libsignal-protocol = { git = "https://github.com/signalapp/libsignal.git", tag = "v0.104.0" }
+libsignal-protocol = { git = "https://github.com/signalapp/libsignal.git", rev = "257105c55a7389ca6b1e85185e2769465e6729f1" }
 async-trait = "0.1"
 
 serde = { version = "1", features = ["derive"] }

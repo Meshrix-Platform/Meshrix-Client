@@ -53,13 +53,17 @@ pub struct HttpsVaultTransport {
 impl HttpsVaultTransport {
     pub fn new(base_url: &str) -> Result<Self> {
         let normalized = base_url.trim_end_matches('/');
-        if !normalized.starts_with("https://")
-            && !normalized.starts_with("http://127.0.0.1")
-            && !normalized.starts_with("http://localhost")
-        {
+        let parsed = url::Url::parse(normalized).map_err(|_| {
+            entry_error("vault_transport_error", "The vault service URL is invalid.")
+        })?;
+        let host = parsed.host_str().unwrap_or("").to_lowercase();
+        let is_https = parsed.scheme() == "https";
+        let is_loopback_http = parsed.scheme() == "http"
+            && crate::relay::address::LOOPBACK_HOSTS.contains(&host.as_str());
+        if !is_https && !is_loopback_http {
             return Err(entry_error(
                 "vault_transport_error",
-                "The vault service URL must be HTTPS (loopback HTTP allowed for fixtures).",
+                "The vault service URL must be HTTPS (literal loopback HTTP allowed for fixtures).",
             ));
         }
         let agent = ureq::Agent::config_builder()

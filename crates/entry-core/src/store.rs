@@ -65,8 +65,6 @@ pub struct StoredConnection {
     pub route_revocation: Option<StoredRouteRevocation>,
     pub account_binding: Option<StoredAccountBinding>,
     pub re_pair_required: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pairing_completion_checkpoint_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,8 +213,6 @@ pub struct EntryGuiConfig {
     pub rotations: Vec<StoredRotation>,
     pub mcp: StoredMcp,
     pub pairing_service_default: Option<String>,
-    /// Opaque pointer only; the replayable pairing request lives in custody.
-    pub pairing_completion_checkpoint_ref: Option<String>,
     /// Entry device identity minted for the in-flight pairing. Retries reuse
     /// it so the account authority replays the same bootstrap instead of
     /// conflicting on a fresh device. Cleared when a pairing completes.
@@ -246,23 +242,9 @@ pub fn empty_entry_gui_config() -> EntryGuiConfig {
             managed_config_path: None,
         },
         pairing_service_default: None,
-        pairing_completion_checkpoint_ref: None,
         pending_pairing_device_id: None,
         account: None,
     }
-}
-
-fn checkpoint_ref(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .filter(|s| {
-            s.len() == 32 + "entry-gui.pairing.completion.".len()
-                && s.starts_with("entry-gui.pairing.completion.")
-                && s["entry-gui.pairing.completion.".len()..]
-                    .bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        })
-        .map(String::from)
 }
 
 fn parse_stored_connection(value: &Value) -> Option<StoredConnection> {
@@ -390,9 +372,6 @@ fn parse_stored_connection(value: &Value) -> Option<StoredConnection> {
             .get("rePairRequired")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
-        pairing_completion_checkpoint_ref: value
-            .get("pairingCompletionCheckpointRef")
-            .and_then(checkpoint_ref),
     })
 }
 
@@ -680,9 +659,6 @@ pub fn parse_entry_gui_config(value: &Value) -> Option<EntryGuiConfig> {
                 bounded(v, 512)
             }
         }),
-        pairing_completion_checkpoint_ref: value
-            .get("pairingCompletionCheckpointRef")
-            .and_then(checkpoint_ref),
         pending_pairing_device_id: value.get("pendingPairingDeviceId").and_then(|v| {
             if v.is_null() {
                 None

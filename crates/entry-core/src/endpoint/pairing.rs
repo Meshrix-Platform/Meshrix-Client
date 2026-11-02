@@ -120,15 +120,16 @@ fn verify_pairing_device_proof(
     let Ok(key) = VerifyingKey::from_bytes(raw32) else {
         return false;
     };
-    let transcript = canonical_json(&serde_json::json!({
-        "challengeId": challenge_id,
-        "inviteId": invite_id,
-        "endpointRouteId": endpoint_route_id,
-        "deviceId": device_id,
-        "devicePublicKey": device_public_key,
-        "entryPeerIdentity": entry_peer_identity,
-        "purpose": "pair_device",
-    }));
+    let entry_peer_identity_value =
+        entry_peer_identity.map(|i| serde_json::to_value(i).unwrap_or(Value::Null));
+    let transcript = crate::transcripts::pairing_proof_transcript(
+        challenge_id,
+        invite_id,
+        endpoint_route_id,
+        device_id,
+        device_public_key,
+        entry_peer_identity_value.as_ref(),
+    );
     let Ok(sig_bytes) = b64u_decode(signature, 128) else {
         return false;
     };
@@ -158,12 +159,8 @@ fn verify_grant_access_device_proof(
     let Ok(key) = VerifyingKey::from_bytes(raw32) else {
         return false;
     };
-    let transcript = canonical_json(&serde_json::json!({
-        "account": account,
-        "operationId": operation_id,
-        "purpose": purpose,
-        "target": target,
-    }));
+    let transcript =
+        crate::transcripts::grant_access_proof_transcript(account, operation_id, purpose, target);
     let Ok(sig_bytes) = b64u_decode(signature, 128) else {
         return false;
     };
@@ -534,8 +531,8 @@ impl EndpointPairingApplication {
             .find(|a| a.state == "active")
             .map(|a| serde_json::json!({ "keyId": a.recovery_key_id, "generation": a.generation }));
         let mut invite = serde_json::json!({
-            "schemaVersion": "v0.0.1:entry:pairing-invite-2",
-            "kind": "entry-pairing-invite",
+            "schemaVersion": crate::pairing::invite::ENTRY_PAIRING_SCHEMA,
+            "kind": crate::pairing::invite::ENTRY_PAIRING_KIND,
             "inviteId": invite_id,
             "endpointRouteId": self.invite.route_id,
             "tenantId": self.invite.tenant_id,
@@ -1318,3 +1315,86 @@ pub fn account_device_authorization_matches(
 
 /// Pending pairing from `inspect_pending_pairing` — re-exported for callers.
 pub type EndpointPendingPairing = PendingPairing;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::{generate_ed25519_keypair, sign_ed25519};
+    use crate::wire::account::{AccountActionTarget, AccountAuthorityBinding};
+
+    /// Client signs with the shared `transcripts` builders; the endpoint
+    /// verifies over the same builders — a field drift on either side fails
+    /// this round trip.
+    #[test]
+    fn pairing_proof_round_trip() {
+        let keypair = generate_ed25519_keypair();
+        let public_key = b64u_encode(&keypair.signing_key.verifying_key().to_bytes());
+        let transcript = crate::transcripts::pairing_proof_transcript(
+            "chal.test",
+            "invite.test",
+            "route.test",
+            "dev.test",
+            &public_key,
+            None,
+        );
+        let signature = b64u_encode(&sign_ed25519(&keypair.signing_key, transcript.as_bytes()));
+        assert!(verify_pairing_device_proof(
+            "route.test",
+            "chal.test",
+            "invite.test",
+            "dev.test",
+            &public_key,
+            None,
+            &signature,
+        ));
+        assert!(!verify_pairing_device_proof(
+            "route.other",
+            "chal.test",
+            "invite.test",
+            "dev.test",
+            &public_key,
+            None,
+            &signature,
+        ));
+    }
+
+    #[test]
+    fn grant_access_proof_round_trip() {
+        let keypair = generate_ed25519_keypair();
+        let public_key = b64u_encode(&keypair.signing_key.verifying_key().to_bytes());
+        let account = AccountAuthorityBinding {
+            account_id: "acc.test".into(),
+            auth_epoch: 3,
+        };
+        let target: AccountActionTarget = serde_json::from_value(serde_json::json!({
+            "tenantId": "ten.test",
+            "routeId": "route.test",
+            "deviceId": "dev.test",
+            "devicePublicKey": public_key,
+            "grantRef": "grant.test",
+            "scopes": ["vault.write"],
+        }))
+        .unwrap();
+        let transcript = crate::transcripts::grant_access_proof_transcript(
+            &account,
+            "op.test",
+            "grant_access",
+            &target,
+        );
+        let signature = b64u_encode(&sign_ed25519(&keypair.signing_key, transcript.as_bytes()));
+        assert!(verify_grant_access_device_proof(
+            &account,
+            "op.test",
+            "grant_access",
+            &target,
+            &signature,
+        ));
+        assert!(!verify_grant_access_device_proof(
+            &account,
+            "op.other",
+            "grant_access",
+            &target,
+            &signature,
+        ));
+    }
+}

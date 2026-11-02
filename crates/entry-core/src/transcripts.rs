@@ -2,7 +2,7 @@
 //! Byte shapes are fixed by the endpoint/vault implementations; the entry is
 //! a separate runtime duplicating them on purpose.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::canonical::canonical_json;
@@ -162,20 +162,33 @@ pub fn pairing_proof_transcript(
     canonical_json(&Value::Object(map))
 }
 
+/// `grantAccessProofTranscript` — canonical transcript the device key signs
+/// for a `grant_access` endpoint request; the endpoint verifier consumes the
+/// identical builder so the field list cannot drift between signer and
+/// verifier.
+pub fn grant_access_proof_transcript(
+    account: &crate::wire::account::AccountAuthorityBinding,
+    operation_id: &str,
+    purpose: &str,
+    target: &crate::wire::account::AccountActionTarget,
+) -> String {
+    let mut map = Map::new();
+    map.insert(
+        "account".into(),
+        serde_json::to_value(account).unwrap_or(Value::Null),
+    );
+    map.insert("operationId".into(), operation_id.into());
+    map.insert("purpose".into(), purpose.into());
+    map.insert(
+        "target".into(),
+        serde_json::to_value(target).unwrap_or(Value::Null),
+    );
+    canonical_json(&Value::Object(map))
+}
+
 /// Desktop-session body digest — `accountDesktopProofDigest`: sha256 of the
 /// canonical JSON body, base64url.
 pub fn account_desktop_proof_digest(body: &Value) -> String {
     use crate::b64::b64u_encode;
     b64u_encode(&Sha256::digest(canonical_json(body).as_bytes()))
-}
-
-/// Convenience for `{a:1}`-style fixed transcripts in tests.
-#[allow(dead_code)]
-pub fn canonical_of(value: Value) -> String {
-    canonical_json(&value)
-}
-
-#[allow(dead_code)]
-fn _unused(v: Value) -> Value {
-    json!(v)
 }

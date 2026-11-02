@@ -814,16 +814,10 @@ impl EntryService {
             target: target.clone(),
             operation_id: new_operation_id("pair.operation"),
         };
-        // Checkpoint the exact signed operation in custody before dispatch.
-        let checkpoint_ref = format!("entry-gui.pairing.completion.{}", hex_32());
-        let completion_json = serde_json::to_vec(&completion)?;
-        self.custody
-            .store_secret(&checkpoint_ref, &completion_json)?;
         let result = flow.channel.complete_pairing(&completion).await;
         match result {
             Ok(CompleteOutcomeRaw::Refused(refusal)) => {
                 flow.state = "refused".into();
-                let _ = self.custody.delete_secret(&checkpoint_ref);
                 Err(entry_error("pairing_refused", refusal))
             }
             Ok(CompleteOutcomeRaw::Enrolled {
@@ -892,7 +886,6 @@ impl EntryService {
                         auth_epoch: account.auth_epoch,
                     }),
                     re_pair_required: false,
-                    pairing_completion_checkpoint_ref: None,
                 };
                 let stored = connection.clone();
                 self.store.lock().unwrap().update(|config| {
@@ -906,12 +899,10 @@ impl EntryService {
                         config.pending_pairing_device_id = None;
                     }
                 })?;
-                let _ = self.custody.delete_secret(&checkpoint_ref);
                 Ok(stored)
             }
             Err(e) => {
-                // Unknown effect — the checkpoint stays in custody for the
-                // completion-replay path.
+                // Unknown effect — the caller may rerun the whole flow.
                 flow.state = "retry_required".into();
                 Err(e)
             }
@@ -1422,9 +1413,6 @@ impl EntryService {
             return Ok(false);
         };
         let _ = self.custody.delete_secret(&conn.relay_credential_ref);
-        if let Some(cp) = &conn.pairing_completion_checkpoint_ref {
-            let _ = self.custody.delete_secret(cp);
-        }
         Ok(true)
     }
 
@@ -2082,6 +2070,8 @@ fn custody_recovery_ref(vault_id: &str) -> String {
 }
 
 fn custody_recovery_key_ref(vault_id: &str, key_id: &str) -> String {
+    // `CUSTODY_REF_PATTERN` caps the whole ref at 128 chars — truncate the key
+    // suffix, not the vault-scoped prefix, so the base stays resolvable.
     let safe: String = key_id
         .chars()
         .map(|c| {
@@ -2091,13 +2081,14 @@ fn custody_recovery_key_ref(vault_id: &str, key_id: &str) -> String {
                 '-'
             }
         })
+        .take(126)
         .collect();
-    custody_recovery_ref(vault_id)
-        .split_at(custody_recovery_ref(vault_id).len().min(128))
-        .0
-        .to_string()
-        + "."
-        + &safe
+    let base = custody_recovery_ref(vault_id);
+    let keep = 127usize.saturating_sub(safe.len());
+    let trimmed: String = base.chars().take(keep.max(1)).collect();
+    let reference = format!("{trimmed}.{safe}");
+    debug_assert!(reference.len() <= 128, "custody ref exceeds pattern bound");
+    reference
 }
 
 /// `retainedRecoveryRefs` — the prior material refs kept for decrypting the
@@ -4003,7 +3994,6 @@ impl EntryService {
                     route_revocation: None,
                     account_binding: None,
                     re_pair_required: false,
-                    pairing_completion_checkpoint_ref: None,
                 };
                 let material = crate::recovery::crypto::derive_recovery_material(&parsed.secret)?;
                 let material_ref =
@@ -4451,15 +4441,12 @@ impl EntryService {
                 "The transaction completed without a permit.",
             )
         })?;
-        let transcript = crate::canonical::canonical_json(&json!({
-            "account": {
-                "accountId": account.account_id,
-                "authEpoch": account.auth_epoch,
-            },
-            "operationId": pending.operation_id,
-            "purpose": "grant_access",
-            "target": serde_json::to_value(&pending.target)?,
-        }));
+        let transcript = crate::transcripts::grant_access_proof_transcript(
+            &account,
+            &pending.operation_id,
+            "grant_access",
+            &pending.target,
+        );
         let signature = crate::identity::sign_with_device_key(
             &*self.custody,
             None,

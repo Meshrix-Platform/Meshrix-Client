@@ -82,12 +82,6 @@ pub struct FileCustodyConfig {
     pub wrap_secret: [u8; 32],
 }
 
-pub enum SelectedCustody {
-    Adapter(Box<dyn CustodyAdapter>),
-    /// "os" | "file" — which class of backend the selection resolved to.
-    Selection(&'static str),
-}
-
 pub fn select_custody_adapter(options: CustodyOptions) -> Result<Box<dyn CustodyAdapter>> {
     match options.preference {
         CustodyPreference::File => {

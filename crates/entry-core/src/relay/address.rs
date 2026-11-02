@@ -4,7 +4,7 @@
 use crate::error::{entry_error, Result};
 use url::Url;
 
-const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "[::1]"];
+pub(crate) const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "[::1]"];
 
 fn relay_address_error(code: &str, message: &str) -> crate::EntryError {
     entry_error(code, message)

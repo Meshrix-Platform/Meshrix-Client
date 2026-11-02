@@ -25,10 +25,11 @@ use crate::b64::b64u_decode;
 use crate::error::{entry_error, Result};
 
 use super::application::{
-    PeerApplicationAddress, PeerApplicationDiscoveryRecord, PeerApplicationDiscoveryRecovery,
-    PeerApplicationFragment, PeerApplicationFragmentSaveResult, PeerApplicationFragmentSaveStatus,
-    PeerApplicationHandoffPlan, PeerApplicationOperationRecovery, PeerApplicationPage,
-    PeerApplicationRecord, PeerApplicationResultPart,
+    status_terminal, PeerApplicationAddress, PeerApplicationDiscoveryRecord,
+    PeerApplicationDiscoveryRecovery, PeerApplicationFragment, PeerApplicationFragmentSaveResult,
+    PeerApplicationFragmentSaveStatus, PeerApplicationHandoffPlan,
+    PeerApplicationOperationRecovery, PeerApplicationPage, PeerApplicationRecord,
+    PeerApplicationResultPart,
 };
 
 fn store_error(detail: &str) -> crate::error::EntryError {
@@ -441,23 +442,16 @@ impl FilePeerApplicationJournal {
             route_address: record.route_address.clone(),
             request_digest: record.request_digest.clone(),
             cancel_requested: record.cancel_requested,
-            terminal: status_terminal_for(&record.status),
+            terminal: status_terminal(&record.status),
             terminal_prepared: record.terminal_prepared,
             execution_pending: record.role == "receiver"
                 && !record.terminal_prepared
-                && !status_terminal_for(&record.status),
+                && !status_terminal(&record.status),
             result_part_count: record.result_part_count,
             state_revision: record.state_revision,
             created_at: record.created_at.clone(),
         }
     }
-}
-
-fn status_terminal_for(s: &str) -> bool {
-    matches!(
-        s,
-        "completed" | "refused" | "stopped" | "cancelled" | "unknown" | "failed"
-    )
 }
 
 impl PeerApplicationJournal for FilePeerApplicationJournal {

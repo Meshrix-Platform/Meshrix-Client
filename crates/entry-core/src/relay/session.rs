@@ -222,7 +222,6 @@ impl<T: TransportPort> PrivateRelaySession<T> {
                 },
             }
         });
-        let _ = outbound_is_consistent(&last);
         let msg = create_session_reconnect(
             self.session_id.as_deref().unwrap_or("unknown"),
             &admission,
@@ -234,7 +233,6 @@ impl<T: TransportPort> PrivateRelaySession<T> {
         Ok(true)
     }
 
-    /// Mark the transport gone without writing to its dead socket.
     /// Direct transport send for channel-adjacent control replies
     /// (recovery challenge/result, operation status) that bypass the frame
     /// stream — same `options.transport.send` the TS endpoint uses.
@@ -242,6 +240,7 @@ impl<T: TransportPort> PrivateRelaySession<T> {
         self.transport.send(message)
     }
 
+    /// Mark the transport gone without writing to its dead socket.
     pub fn transport_lost(&mut self) -> bool {
         if !self.transition("transport_lost") {
             return false;
@@ -568,8 +567,4 @@ impl<T: TransportPort> PrivateRelaySession<T> {
         }
         Some((kind, events))
     }
-}
-
-fn outbound_is_consistent(_cursors: &SequenceCursors) -> bool {
-    true
 }

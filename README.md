@@ -246,7 +246,7 @@ background tokio worker.
 
 - pairing invite + restricted bootstrap → challenge → step-up permit
   (`pair_device`, bound to `bootstrapId` + challenge `target`) → signed
-  completion, checkpointed in custody for completion-replay;
+  completion;
 - device identity = Ed25519 keypair in custody + DER device certificate;
 - forward sessions = WSS transport → pinned inner TLS → JSON-RPC channel,
   relay admission honesty (rejected/retryable, route generation tracking);

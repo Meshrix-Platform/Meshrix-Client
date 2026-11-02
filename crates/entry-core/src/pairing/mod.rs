@@ -9,4 +9,3 @@ pub use invite::{
     encode_pairing_invite, invite_to_trust_binding, parse_pairing_invite_text, PairingInvite,
     PairingRecoveryAuthority, ENTRY_PAIRING_KIND, ENTRY_PAIRING_SCHEMA, ENTRY_PAIRING_URI_PREFIX,
 };
-pub use session::{EnrolledDeviceRecord, PairingSession, PairingState};

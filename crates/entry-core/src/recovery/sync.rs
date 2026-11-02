@@ -247,7 +247,10 @@ impl<T: VaultTransport, J: SnapshotJournalPort> SnapshotSynchronizer<T, J> {
             input_digest: input_digest.clone(),
             snapshot: snapshot.clone(),
         };
-        let retained = pending.map(|_| pending_write.clone());
+        // The retained record is the *previous* pending write — the snapshot
+        // about to be committed. Comparing its input digest to the attempted
+        // one decides whether a changed configuration needs its own revision.
+        let retained = pending.cloned();
         self.save_journal(|j| {
             j.pending_write = Some(retained.clone().unwrap_or(pending_write.clone()));
         })?;

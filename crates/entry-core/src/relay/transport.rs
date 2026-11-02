@@ -143,6 +143,7 @@ impl WssRelayTransport {
             events_tx,
             cmd_rx,
             max_message_bytes: max_message_bytes.max(1024),
+            reopen_reply: None,
         }
         .spawn();
         Ok((
@@ -235,6 +236,10 @@ struct TransportActor {
     events_tx: mpsc::UnboundedSender<WsEvent>,
     cmd_rx: mpsc::UnboundedReceiver<TransportCmd>,
     max_message_bytes: usize,
+    /// `reopen()` resolves only once the replacement socket is installed —
+    /// the reply sender rides the redial and is answered from `drive_socket`
+    /// (Ok) or the next connect failure (Err).
+    reopen_reply: Option<oneshot::Sender<Result<()>>>,
 }
 
 impl TransportActor {
@@ -253,13 +258,13 @@ impl TransportActor {
                         self.sink.mark_closed();
                         match self.wait_cmd().await {
                             Some(TransportCmd::Reopen(reply)) => {
-                                let _ = reply.send(Ok(()));
+                                self.reopen_reply = Some(reply);
                             }
                             _ => break,
                         }
                     }
                     SocketOutcome::Reopen(reply) => {
-                        let _ = reply.send(Ok(()));
+                        self.reopen_reply = Some(reply);
                     }
                     SocketOutcome::Terminate => break,
                 },
@@ -269,9 +274,12 @@ impl TransportActor {
                         code: 1006,
                         reason: e.message.clone(),
                     });
+                    if let Some(reply) = self.reopen_reply.take() {
+                        let _ = reply.send(Err(e));
+                    }
                     match self.wait_cmd().await {
                         Some(TransportCmd::Reopen(reply)) => {
-                            let _ = reply.send(Err(e));
+                            self.reopen_reply = Some(reply);
                         }
                         _ => break,
                     }
@@ -329,6 +337,9 @@ impl TransportActor {
         let (mut write, mut read) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         self.sink.install(out_tx);
+        if let Some(reply) = self.reopen_reply.take() {
+            let _ = reply.send(Ok(()));
+        }
         let _ = self.events_tx.send(WsEvent::Open);
         loop {
             tokio::select! {

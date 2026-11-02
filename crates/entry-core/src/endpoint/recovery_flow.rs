@@ -59,6 +59,7 @@ impl RecoverySigner for Ed25519RecoverySigner {
 }
 
 struct IssuedRecoveryChallenge {
+    tenant_id: String,
     endpoint_route_id: String,
     principal_ref: String,
     generation: u64,
@@ -119,6 +120,7 @@ impl EndpointRecoveryAuthority {
         &mut self,
         identity: &EndpointIdentityStore,
         request: &Value,
+        tenant_id: &str,
     ) -> Option<Value> {
         let parsed = parse_recovery_request(request)?;
         let now = chrono::Utc::now().timestamp_millis();
@@ -138,6 +140,7 @@ impl EndpointRecoveryAuthority {
         let challenge_id = format!("rch.{:x}.{}", now, b64u_encode(&raw[..8]));
         let nonce = format!("rn.{}.{}", challenge_id, b64u_encode(&raw));
         let challenge = IssuedRecoveryChallenge {
+            tenant_id: tenant_id.to_string(),
             endpoint_route_id: parsed.endpoint_route_id.clone(),
             principal_ref: authority.principal_ref.clone(),
             generation: authority.generation,
@@ -218,15 +221,14 @@ impl EndpointRecoveryAuthority {
                 "stale_generation",
             ));
         }
-        let transcript = crate::canonical::canonical_json(&serde_json::json!({
-            "challengeId": parsed.challenge_id,
-            "endpointRouteId": parsed.endpoint_route_id,
-            "principalRef": parsed.principal_ref,
-            "generation": parsed.generation,
-            "freshDeviceId": parsed.fresh_device_id,
-            "freshDevicePublicKey": parsed.fresh_device_public_key,
-            "purpose": "recover_device",
-        }));
+        let transcript = crate::transcripts::recovery_proof_transcript(
+            &parsed.challenge_id,
+            &parsed.endpoint_route_id,
+            &parsed.principal_ref,
+            parsed.generation,
+            &parsed.fresh_device_id,
+            &parsed.fresh_device_public_key,
+        );
         let verified = self.signer.verify(
             &parsed.fresh_device_public_key,
             &parsed.signature,
@@ -249,6 +251,7 @@ impl EndpointRecoveryAuthority {
                 refusal,
             ));
         }
+        let enrolled_tenant_id = challenge.tenant_id.clone();
         self.challenges.remove(&parsed.challenge_id);
 
         let trust_binding = serde_json::json!({
@@ -267,7 +270,7 @@ impl EndpointRecoveryAuthority {
             .enroll(
                 &parsed.fresh_device_id,
                 &parsed.endpoint_route_id,
-                "recovery",
+                &enrolled_tenant_id,
                 &trust_binding,
             )
             .ok()?;
@@ -354,7 +357,7 @@ mod tests {
         let mut service = EndpointRecoveryAuthority::new(Arc::new(AcceptAll));
         let request = create_recovery_request("route.pr.1", "dev.fresh.9", "cGFpcmVkS2V5");
         let challenge = service
-            .begin_recovery(&store, &request)
+            .begin_recovery(&store, &request, "tenant.pr.1")
             .expect("challenge issued");
         let challenge_id = challenge["challengeId"].as_str().unwrap();
         let principal = challenge["principalRef"].as_str().unwrap();
@@ -403,13 +406,15 @@ mod tests {
 
         // An enrolled id receives no challenge at all.
         let request = create_recovery_request("route.pr.1", "dev.pr.entry.1", "aW1wb3N0ZXJLZXk");
-        assert!(service.begin_recovery(&store, &request).is_none());
+        assert!(service
+            .begin_recovery(&store, &request, "tenant.pr.1")
+            .is_none());
 
         // A device enrolled between challenge issuance and proof is refused at
         // completion, and its record stays untouched.
         let request = create_recovery_request("route.pr.1", "dev.race.1", "cGFpcmVkS2V5");
         let challenge = service
-            .begin_recovery(&store, &request)
+            .begin_recovery(&store, &request, "tenant.pr.1")
             .expect("challenge issued");
         enroll_entry(&mut store, "dev.race.1", "cGFpcmVkS2V5");
         let proof = create_recovery_proof(
@@ -434,7 +439,7 @@ mod tests {
         // A revoked id collides the same way instead of resurrecting.
         let request = create_recovery_request("route.pr.1", "dev.gone.1", "cGFpcmVkS2V5");
         let challenge = service
-            .begin_recovery(&store, &request)
+            .begin_recovery(&store, &request, "tenant.pr.1")
             .expect("challenge issued");
         enroll_entry(&mut store, "dev.gone.1", "cGFpcmVkS2V5");
         store.revoke("dev.gone.1");
@@ -457,7 +462,7 @@ mod tests {
         let mut service = EndpointRecoveryAuthority::new(Arc::new(AcceptAll));
         let request = create_recovery_request("route.pr.1", "dev.fresh.9", "cGFpcmVkS2V5");
         let challenge = service
-            .begin_recovery(&store, &request)
+            .begin_recovery(&store, &request, "tenant.pr.1")
             .expect("challenge issued");
         let proof = create_recovery_proof(
             challenge["challengeId"].as_str().unwrap(),
@@ -475,5 +480,25 @@ mod tests {
             Some("dev.fresh.9")
         );
         assert_eq!(store.device("dev.fresh.9").unwrap().route_id, "route.pr.1");
+        // The recovered device must land on the endpoint's authenticated
+        // tenant and admit under a matching relay admission — a literal
+        // tenant would leave every later admission refused `cross_tenant`.
+        assert_eq!(
+            store.device("dev.fresh.9").unwrap().tenant_id,
+            "tenant.pr.1"
+        );
+        assert!(
+            store
+                .admit(&crate::wire::session::RelayAdmission {
+                    tenant_id: "tenant.pr.1".into(),
+                    route_id: "route.pr.1".into(),
+                    device_id: "dev.fresh.9".into(),
+                    role: "entry".into(),
+                    mode: "personal".into(),
+                    admission_generation: 1,
+                    revocation_revision: 0,
+                })
+                .admitted
+        );
     }
 }

@@ -763,7 +763,8 @@ impl<T: TransportPort> PrivateEndpoint<T> {
             "recovery-request" if parse_recovery_request(message).is_some() => {
                 let challenge = {
                     let identity = self.shared.identity.lock().unwrap();
-                    self.recovery.begin_recovery(&identity, message)
+                    self.recovery
+                        .begin_recovery(&identity, message, &self.admission.tenant_id)
                 };
                 if let Some(challenge) = challenge {
                     let _ = self.session.transport_send(&challenge);

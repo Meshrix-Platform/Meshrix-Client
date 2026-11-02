@@ -17,9 +17,8 @@ use crate::error::{entry_error, Result};
 use crate::keys::generate_opaque_id;
 use crate::wire::account::{
     account_desktop_session_transcript, account_device_authority_transcript,
-    canonical_account_action_target,
-    is_account_step_up_permit_id, is_action_target, is_binding, is_current_binding,
-    AccountActionTarget, AccountAuthorityBinding, AccountDeviceAuthorityProof,
+    canonical_account_action_target, is_account_step_up_permit_id, is_action_target, is_binding,
+    is_current_binding, AccountActionTarget, AccountAuthorityBinding, AccountDeviceAuthorityProof,
     AccountDeviceCurrentBinding,
 };
 use crate::wire::common::is_plain_object;
@@ -38,11 +37,14 @@ fn is_opaque_id(s: &str) -> bool {
     s.len() >= 2
         && s.len() <= 128
         && s.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
 }
 
 fn valid_verifier(v: &str) -> bool {
-    (40..=64).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    (40..=64).contains(&v.len())
+        && v.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
 /// `XXXX-XXXX` Crockford alphabet — the only accepted user-facing code shape.
@@ -56,7 +58,10 @@ fn is_user_code(s: &str) -> bool {
 }
 
 fn safe_error_code(v: &str) -> String {
-    if v.len() <= 64 && v.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'-')) {
+    if v.len() <= 64
+        && v.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'-'))
+    {
         v.to_string()
     } else {
         "unknown".into()
@@ -66,7 +71,10 @@ fn safe_error_code(v: &str) -> String {
 /// Bare HTTPS origin only — no credentials, path, query or fragment.
 pub fn normalize_account_origin(value: &str) -> Result<String> {
     let url = Url::parse(value).map_err(|_| {
-        entry_error("account_origin_invalid", "The account authentication origin is not a valid HTTPS origin.")
+        entry_error(
+            "account_origin_invalid",
+            "The account authentication origin is not a valid HTTPS origin.",
+        )
     })?;
     if url.scheme() != "https"
         || !url.username().is_empty()
@@ -87,7 +95,10 @@ pub fn normalize_account_origin(value: &str) -> Result<String> {
 /// one user-facing device-code param and nothing else.
 pub fn validate_account_browser_url(value: &str, origin: &str, user_code: &str) -> Result<String> {
     let url = Url::parse(value).map_err(|_| {
-        entry_error("account_browser_url_invalid", "The account service returned an invalid browser URL.")
+        entry_error(
+            "account_browser_url_invalid",
+            "The account service returned an invalid browser URL.",
+        )
     })?;
     let expected = normalize_account_origin(origin)?;
     let pairs: Vec<(String, String)> = url
@@ -193,11 +204,34 @@ pub struct DesktopAuth {
     pub credential: String,
 }
 
+/// Desktop proof signer — a device-key signature closure.
+pub type DesktopSigner<'a> = dyn Fn(&[u8]) -> Vec<u8> + Send + Sync + 'a;
+
+/// `createTransaction` options — the step-up fields exist only for
+/// "step_up" transactions; `desktop_auth` signs the step-up proof.
+#[derive(Clone, Copy, Default)]
+pub struct TransactionOptions<'a> {
+    pub target: Option<&'a AccountActionTarget>,
+    pub action_purpose: Option<&'a str>,
+    pub bootstrap_id: Option<&'a str>,
+    pub claim_id: Option<&'a str>,
+    pub desktop_auth: Option<(&'a DesktopAuth, &'a DesktopSigner<'a>)>,
+}
+
+/// `revokeDevice` coordinates — the exact route/device being revoked plus
+/// the client operation idempotency key.
+pub struct DeviceRevokeRequest<'a> {
+    pub operation_id: &'a str,
+    pub tenant_id: &'a str,
+    pub route_id: &'a str,
+    pub device_id: &'a str,
+}
+
 /// `AccountDeviceAuthorizationDecision` — the role-neutral current-grant
 /// check result for one exact personal route.
 #[derive(Debug)]
 pub enum DeviceAuthorizationDecision {
-    Current(AccountDeviceCurrentBinding),
+    Current(Box<AccountDeviceCurrentBinding>),
     Revoked,
     #[allow(dead_code)]
     Denied,
@@ -273,12 +307,13 @@ impl DesktopAccountClient {
     /// POST JSON → JSON, bounded to 1 MiB. Non-2xx maps to
     /// `account_request_refused` carrying the worker's error code.
     fn request(&self, route: &str, body: &Value) -> Result<Value> {
-        let response = self
-            .post(route)
-            .send_json(body)
-            .map_err(|e| {
-                entry_error("account_service_unreachable", "The account service could not be reached.").caused_by(e)
-            })?;
+        let response = self.post(route).send_json(body).map_err(|e| {
+            entry_error(
+                "account_service_unreachable",
+                "The account service could not be reached.",
+            )
+            .caused_by(e)
+        })?;
         let status = response.status().as_u16();
         let text = response
             .into_body()
@@ -287,13 +322,23 @@ impl DesktopAccountClient {
             .read_to_string()
             .map_err(|e| {
                 if matches!(e, ureq::Error::BodyExceedsLimit(_)) {
-                    entry_error("account_response_oversize", "The account service response exceeded the size limit.")
+                    entry_error(
+                        "account_response_oversize",
+                        "The account service response exceeded the size limit.",
+                    )
                 } else {
-                    entry_error("account_response_invalid", "The account service returned an unreadable response.").caused_by(e)
+                    entry_error(
+                        "account_response_invalid",
+                        "The account service returned an unreadable response.",
+                    )
+                    .caused_by(e)
                 }
             })?;
         let parsed: Value = serde_json::from_str(&text).map_err(|_| {
-            entry_error("account_response_invalid", "The account service returned invalid JSON.")
+            entry_error(
+                "account_response_invalid",
+                "The account service returned invalid JSON.",
+            )
         })?;
         if !(200..300).contains(&status) {
             let code = parsed
@@ -308,7 +353,10 @@ impl DesktopAccountClient {
             ));
         }
         if !is_plain_object(&parsed) {
-            return Err(entry_error("account_response_invalid", "The account service returned an invalid response."));
+            return Err(entry_error(
+                "account_response_invalid",
+                "The account service returned an invalid response.",
+            ));
         }
         Ok(parsed)
     }
@@ -325,18 +373,23 @@ impl DesktopAccountClient {
         &self,
         purpose: &str,
         client_public_key: &str,
-        target: Option<&AccountActionTarget>,
-        action_purpose: Option<&str>,
-        bootstrap_id: Option<&str>,
-        claim_id: Option<&str>,
-        desktop_auth: Option<(&DesktopAuth, &dyn Fn(&[u8]) -> Vec<u8>)>,
+        options: &TransactionOptions<'_>,
     ) -> Result<DesktopAccountTransaction> {
+        let TransactionOptions {
+            target,
+            action_purpose,
+            bootstrap_id,
+            claim_id,
+            desktop_auth,
+        } = *options;
         if (purpose == "step_up") != target.is_some()
             || (purpose == "step_up") != action_purpose.is_some()
             || bootstrap_id.is_some_and(|b| !is_opaque_id(b))
             || claim_id.is_some_and(|c| !is_opaque_id(c))
-            || (action_purpose == Some("pair_device") && bootstrap_id.is_some() == claim_id.is_some())
-            || (action_purpose == Some("grant_access") && (bootstrap_id.is_some() || claim_id.is_some()))
+            || (action_purpose == Some("pair_device")
+                && bootstrap_id.is_some() == claim_id.is_some())
+            || (action_purpose == Some("grant_access")
+                && (bootstrap_id.is_some() || claim_id.is_some()))
         {
             return Err(entry_error(
                 "account_transaction_invalid",
@@ -384,7 +437,10 @@ impl DesktopAccountClient {
                 None,
                 sign,
             );
-            shared.as_object_mut().unwrap().insert("desktopProof".into(), proof.to_json());
+            shared
+                .as_object_mut()
+                .unwrap()
+                .insert("desktopProof".into(), proof.to_json());
             shared
         };
         let response = self.request(ROUTE_DESKTOP_TRANSACTION, &request)?;
@@ -393,14 +449,20 @@ impl DesktopAccountClient {
             .and_then(|v| v.as_str())
             .filter(|id| is_opaque_id(id))
             .ok_or_else(|| {
-                entry_error("account_transaction_invalid", "The account worker returned an invalid transaction reference.")
+                entry_error(
+                    "account_transaction_invalid",
+                    "The account worker returned an invalid transaction reference.",
+                )
             })?;
         let user_code = response
             .get("userCode")
             .and_then(|v| v.as_str())
             .filter(|c| is_user_code(c))
             .ok_or_else(|| {
-                entry_error("account_transaction_invalid", "The account worker returned an invalid device code.")
+                entry_error(
+                    "account_transaction_invalid",
+                    "The account worker returned an invalid device code.",
+                )
             })?;
         let browser_url = response
             .get("browserUrl")
@@ -421,9 +483,16 @@ impl DesktopAccountClient {
 
     /// Poll the transaction for completion. `PollOutcome` mirrors the
     /// worker's `state` vocabulary.
-    pub fn poll_transaction(&self, transaction_id: &str, verifier: &str) -> Result<TransactionPoll> {
+    pub fn poll_transaction(
+        &self,
+        transaction_id: &str,
+        verifier: &str,
+    ) -> Result<TransactionPoll> {
         if !is_opaque_id(transaction_id) || !valid_verifier(verifier) {
-            return Err(entry_error("account_transaction_invalid", "The account transaction reference is invalid."));
+            return Err(entry_error(
+                "account_transaction_invalid",
+                "The account transaction reference is invalid.",
+            ));
         }
         let route = format!(
             "{}/{}/poll",
@@ -432,14 +501,20 @@ impl DesktopAccountClient {
         );
         let response = self.request(&route, &json!({ "verifier": verifier }))?;
         parse_poll_response(&response).ok_or_else(|| {
-            entry_error("account_transaction_invalid", "The account worker returned an invalid transaction result.")
+            entry_error(
+                "account_transaction_invalid",
+                "The account worker returned an invalid transaction result.",
+            )
         })
     }
 
     /// Acknowledge transaction consumption.
     pub fn acknowledge_transaction(&self, transaction_id: &str, verifier: &str) -> Result<()> {
         if !is_opaque_id(transaction_id) || !valid_verifier(verifier) {
-            return Err(entry_error("account_transaction_invalid", "The account transaction reference is invalid."));
+            return Err(entry_error(
+                "account_transaction_invalid",
+                "The account transaction reference is invalid.",
+            ));
         }
         let route = format!(
             "{}/{}/acknowledge",
@@ -466,7 +541,10 @@ impl DesktopAccountClient {
             .map(|c| c.to_ascii_uppercase())
             .collect();
         if normalized.len() != 8 {
-            return Err(entry_error("device_code_invalid", "The device code is invalid or expired."));
+            return Err(entry_error(
+                "device_code_invalid",
+                "The device code is invalid or expired.",
+            ));
         }
         let mut body = json!({ "code": normalized });
         let proof = sign_desktop_account_proof(
@@ -503,25 +581,74 @@ impl DesktopAccountClient {
         }
         let response = self.request(ROUTE_DESKTOP_PAIRING_BOOTSTRAP, request)?;
         let invalid = || {
-            entry_error("account_bootstrap_invalid", "The account worker returned an invalid pairing bootstrap.")
+            entry_error(
+                "account_bootstrap_invalid",
+                "The account worker returned an invalid pairing bootstrap.",
+            )
         };
-        let account = response.get("account").cloned().filter(|v| is_binding(v)).ok_or_else(invalid)?;
-        let binding: AccountAuthorityBinding = serde_json::from_value(account).map_err(|_| invalid())?;
+        let account = response
+            .get("account")
+            .cloned()
+            .filter(is_binding)
+            .ok_or_else(invalid)?;
+        let binding: AccountAuthorityBinding =
+            serde_json::from_value(account).map_err(|_| invalid())?;
         if !is_opaque_id(&binding.account_id) || binding.auth_epoch < 1 {
             return Err(invalid());
         }
         let resp = PairingBootstrapResponse {
-            bootstrap_id: response.get("bootstrapId").and_then(|v| v.as_str()).filter(|s| is_opaque_id(s)).ok_or_else(invalid)?.into(),
+            bootstrap_id: response
+                .get("bootstrapId")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_opaque_id(s))
+                .ok_or_else(invalid)?
+                .into(),
             account: binding,
-            tenant_id: response.get("tenantId").and_then(|v| v.as_str()).ok_or_else(invalid)?.into(),
-            route_id: response.get("routeId").and_then(|v| v.as_str()).ok_or_else(invalid)?.into(),
-            entry_device_id: response.get("entryDeviceId").and_then(|v| v.as_str()).ok_or_else(invalid)?.into(),
-            endpoint_device_id: response.get("endpointDeviceId").and_then(|v| v.as_str()).filter(|s| is_opaque_id(s)).ok_or_else(invalid)?.into(),
-            endpoint_pin_ref: response.get("endpointPinRef").and_then(|v| v.as_str()).ok_or_else(invalid)?.into(),
-            role: response.get("role").and_then(|v| v.as_str()).ok_or_else(invalid)?.into(),
-            mode: response.get("mode").and_then(|v| v.as_str()).ok_or_else(invalid)?.into(),
-            admission_generation: response.get("admissionGeneration").and_then(|v| v.as_u64()).filter(|g| *g >= 1).ok_or_else(invalid)?,
-            revocation_revision: response.get("revocationRevision").and_then(|v| v.as_u64()).ok_or_else(invalid)?,
+            tenant_id: response
+                .get("tenantId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(invalid)?
+                .into(),
+            route_id: response
+                .get("routeId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(invalid)?
+                .into(),
+            entry_device_id: response
+                .get("entryDeviceId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(invalid)?
+                .into(),
+            endpoint_device_id: response
+                .get("endpointDeviceId")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_opaque_id(s))
+                .ok_or_else(invalid)?
+                .into(),
+            endpoint_pin_ref: response
+                .get("endpointPinRef")
+                .and_then(|v| v.as_str())
+                .ok_or_else(invalid)?
+                .into(),
+            role: response
+                .get("role")
+                .and_then(|v| v.as_str())
+                .ok_or_else(invalid)?
+                .into(),
+            mode: response
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .ok_or_else(invalid)?
+                .into(),
+            admission_generation: response
+                .get("admissionGeneration")
+                .and_then(|v| v.as_u64())
+                .filter(|g| *g >= 1)
+                .ok_or_else(invalid)?,
+            revocation_revision: response
+                .get("revocationRevision")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(invalid)?,
             relay_admission: response
                 .get("relayAdmission")
                 .and_then(|v| v.as_str())
@@ -541,10 +668,26 @@ impl DesktopAccountClient {
         };
         // Cross-field binding: the response must echo the request's targets.
         if resp.role != "entry"
-            || resp.tenant_id != request.get("tenantId").and_then(|v| v.as_str()).unwrap_or("")
-            || resp.route_id != request.get("routeId").and_then(|v| v.as_str()).unwrap_or("")
-            || resp.entry_device_id != request.get("entryDeviceId").and_then(|v| v.as_str()).unwrap_or("")
-            || resp.endpoint_pin_ref != request.get("endpointPinRef").and_then(|v| v.as_str()).unwrap_or("")
+            || resp.tenant_id
+                != request
+                    .get("tenantId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            || resp.route_id
+                != request
+                    .get("routeId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            || resp.entry_device_id
+                != request
+                    .get("entryDeviceId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            || resp.endpoint_pin_ref
+                != request
+                    .get("endpointPinRef")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
             || resp.mode != request.get("mode").and_then(|v| v.as_str()).unwrap_or("")
         {
             return Err(invalid());
@@ -555,14 +698,17 @@ impl DesktopAccountClient {
     /// Revoke a paired device/route through the account authority.
     pub fn revoke_device(
         &self,
-        operation_id: &str,
-        tenant_id: &str,
-        route_id: &str,
-        device_id: &str,
+        request: &DeviceRevokeRequest<'_>,
         auth: &DesktopAuth,
         client_public_key: &str,
         sign: &dyn Fn(&[u8]) -> Vec<u8>,
     ) -> Result<DeviceRevokeReceipt> {
+        let DeviceRevokeRequest {
+            operation_id,
+            tenant_id,
+            route_id,
+            device_id,
+        } = request;
         let body = json!({
             "operationId": operation_id,
             "tenantId": tenant_id,
@@ -585,20 +731,47 @@ impl DesktopAccountClient {
             .insert("desktopProof".into(), proof.to_json());
         let response = self.request(ROUTE_DEVICE_REVOKE, &request)?;
         let receipt = DeviceRevokeReceipt {
-            authority_revoked: response.get("authorityRevoked").and_then(|v| v.as_bool()).unwrap_or(false),
-            operation_id: response.get("operationId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            target: response.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            tenant_id: response.get("tenantId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            route_id: response.get("routeId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            device_id: response.get("deviceId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            enforcement: response.get("enforcement").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            authority_revoked: response
+                .get("authorityRevoked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            operation_id: response
+                .get("operationId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            target: response
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            tenant_id: response
+                .get("tenantId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            route_id: response
+                .get("routeId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            device_id: response
+                .get("deviceId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            enforcement: response
+                .get("enforcement")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
         };
         if !receipt.authority_revoked
-            || receipt.operation_id != operation_id
+            || receipt.operation_id != *operation_id
             || (receipt.target != "route" && receipt.target != "device")
-            || receipt.tenant_id != tenant_id
-            || receipt.route_id != route_id
-            || receipt.device_id != device_id
+            || receipt.tenant_id != *tenant_id
+            || receipt.route_id != *route_id
+            || receipt.device_id != *device_id
             || (receipt.enforcement != "pending" && receipt.enforcement != "complete")
         {
             return Err(entry_error(
@@ -612,11 +785,12 @@ impl DesktopAccountClient {
     /// POST a device-authority request that surfaces the worker's error code
     /// (`Err(Some(code))`) separately from transport/parse failures
     /// (`Err(None)`) — the authorization decision table keys on it.
-    fn request_with_code(&self, route: &str, body: &Value) -> std::result::Result<Value, Option<String>> {
-        let response = self
-            .post(route)
-            .send_json(body)
-            .map_err(|_| None)?;
+    fn request_with_code(
+        &self,
+        route: &str,
+        body: &Value,
+    ) -> std::result::Result<Value, Option<String>> {
+        let response = self.post(route).send_json(body).map_err(|_| None)?;
         let status = response.status().as_u16();
         let text = response
             .into_body()
@@ -648,9 +822,10 @@ impl DesktopAccountClient {
         keypair: &crate::keys::Ed25519Keypair,
     ) -> DeviceAuthorizationDecision {
         if input.authorized_targets.is_empty()
-            || input.authorized_targets.iter().any(|t| {
-                t.tenant_id != input.tenant_id || t.route_id != input.route_id
-            })
+            || input
+                .authorized_targets
+                .iter()
+                .any(|t| t.tenant_id != input.tenant_id || t.route_id != input.route_id)
         {
             return DeviceAuthorizationDecision::Revoked;
         }
@@ -718,24 +893,29 @@ impl DesktopAccountClient {
                 return DeviceAuthorizationDecision::Revoked;
             }
         }
-        if target.scopes.iter().any(|s| !current_scopes.contains(s.as_str()))
+        if target
+            .scopes
+            .iter()
+            .any(|s| !current_scopes.contains(s.as_str()))
             || input.scope.is_some_and(|s| !current_scopes.contains(s))
         {
             return DeviceAuthorizationDecision::Revoked;
         }
-        DeviceAuthorizationDecision::Current(response)
+        DeviceAuthorizationDecision::Current(Box::new(response))
     }
 
     /// Prepare an account-managed vault writer rotation.
     pub fn prepare_vault_writer_rotation(&self, request: &Value) -> Result<Value> {
         let response = self.request(ROUTE_DESKTOP_WRITER_PREPARE, request)?;
         let ok = is_plain_object(&response)
-            && response.get("operationId").and_then(|v| v.as_str()) == request.get("operationId").and_then(|v| v.as_str())
+            && response.get("operationId").and_then(|v| v.as_str())
+                == request.get("operationId").and_then(|v| v.as_str())
             && response.get("account").is_some_and(is_binding)
             && response.get("target").is_some_and(is_action_target)
-            && response.get("expiresAt").and_then(|v| v.as_str()).is_some_and(|s| {
-                chrono::DateTime::parse_from_rfc3339(s).is_ok()
-            });
+            && response
+                .get("expiresAt")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok());
         if !ok {
             return Err(entry_error(
                 "account_vault_rotation_invalid",
@@ -749,11 +929,18 @@ impl DesktopAccountClient {
     pub fn complete_vault_writer_rotation(&self, request: &Value) -> Result<Value> {
         let response = self.request(ROUTE_DESKTOP_WRITER_COMPLETE, request)?;
         let ok = is_plain_object(&response)
-            && matches!(response.get("state").and_then(|v| v.as_str()), Some("pending") | Some("complete"))
+            && matches!(
+                response.get("state").and_then(|v| v.as_str()),
+                Some("pending") | Some("complete")
+            )
             && response.get("account").is_some_and(is_binding)
-            && response.get("operationId").and_then(|v| v.as_str()) == request.get("operationId").and_then(|v| v.as_str())
+            && response.get("operationId").and_then(|v| v.as_str())
+                == request.get("operationId").and_then(|v| v.as_str())
             && response.get("vaultId").and_then(|v| v.as_str()).is_some()
-            && response.get("generation").and_then(|v| v.as_u64()).is_some_and(|g| g >= 1);
+            && response
+                .get("generation")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|g| g >= 1);
         if !ok {
             return Err(entry_error(
                 "account_vault_rotation_invalid",
@@ -799,7 +986,7 @@ pub enum TransactionPoll {
     Expired,
     Consumed,
     Complete {
-        account: AccountAuthorityBinding,
+        account: Box<AccountAuthorityBinding>,
         /// Presentational account email — display only, never an identity input.
         account_email: Option<String>,
         purpose: String,
@@ -808,7 +995,7 @@ pub enum TransactionPoll {
         /// The step-up permit id (step_up only).
         permit_id: Option<String>,
         action_purpose: Option<String>,
-        target: Option<AccountActionTarget>,
+        target: Option<Box<AccountActionTarget>>,
     },
 }
 
@@ -829,7 +1016,10 @@ fn parse_poll_response(value: &Value) -> Option<TransactionPoll> {
             if !is_opaque_id(&binding.account_id) || binding.auth_epoch < 1 {
                 return None;
             }
-            let account_email = account.get("email").and_then(|e| e.as_str()).map(String::from);
+            let account_email = account
+                .get("email")
+                .and_then(|e| e.as_str())
+                .map(String::from);
             match value.get("purpose")?.as_str()? {
                 "login" => {
                     let credential = value.get("deviceSessionCredential")?.as_str()?;
@@ -840,7 +1030,7 @@ fn parse_poll_response(value: &Value) -> Option<TransactionPoll> {
                         return None;
                     }
                     Some(TransactionPoll::Complete {
-                        account: binding,
+                        account: Box::new(binding),
                         account_email: account_email.clone(),
                         purpose: "login".into(),
                         device_session_credential: Some(credential.to_string()),
@@ -862,13 +1052,15 @@ fn parse_poll_response(value: &Value) -> Option<TransactionPoll> {
                         return None;
                     }
                     Some(TransactionPoll::Complete {
-                        account: binding,
+                        account: Box::new(binding),
                         account_email: account_email.clone(),
                         purpose: "step_up".into(),
                         device_session_credential: None,
                         permit_id: Some(permit_id.to_string()),
                         action_purpose: Some(action_purpose.to_string()),
-                        target: serde_json::from_value(value.get("target")?.clone()).ok(),
+                        target: serde_json::from_value(value.get("target")?.clone())
+                            .ok()
+                            .map(Box::new),
                     })
                 }
                 _ => None,

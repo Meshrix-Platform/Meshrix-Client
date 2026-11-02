@@ -6,7 +6,7 @@
 const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 pub fn encode_base32(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() * 8 + 4) / 5);
+    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
     let mut buffer: u32 = 0;
     let mut bits = 0u8;
     for &byte in data {
@@ -23,13 +23,13 @@ pub fn encode_base32(data: &[u8]) -> String {
     out
 }
 
-pub fn decode_base32(text: &str) -> Result<Vec<u8>, ()> {
+pub fn decode_base32(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 5 / 8);
     let mut buffer: u32 = 0;
     let mut bits = 0u8;
     for ch in text.chars() {
         let ch = ch.to_ascii_lowercase();
-        let idx = ALPHABET.iter().position(|&a| a as char == ch).ok_or(())? as u32;
+        let idx = ALPHABET.iter().position(|&a| a as char == ch)? as u32;
         buffer = (buffer << 5) | idx;
         bits += 5;
         if bits >= 8 {
@@ -40,9 +40,9 @@ pub fn decode_base32(text: &str) -> Result<Vec<u8>, ()> {
     // `bits >= 5` means a dangling symbol remainder; non-zero low bits are
     // non-canonical padding. Both are rejected by the TS decoder.
     if bits >= 5 || (bits > 0 && ((buffer << (8 - bits)) & 0xff) != 0) {
-        return Err(());
+        return None;
     }
-    Ok(out)
+    Some(out)
 }
 
 #[cfg(test)]
@@ -61,11 +61,11 @@ mod tests {
 
     #[test]
     fn rejects_bad_chars_and_padding() {
-        assert!(decode_base32("abc0").is_err());
-        assert!(decode_base32("abc1").is_err());
-        assert!(decode_base32("abc8").is_err());
+        assert!(decode_base32("abc0").is_none());
+        assert!(decode_base32("abc1").is_none());
+        assert!(decode_base32("abc8").is_none());
         // Non-canonical trailing bits.
-        assert!(decode_base32("ab").is_err() || decode_base32("ab").unwrap().len() == 1);
+        assert!(decode_base32("ab").is_none() || decode_base32("ab").unwrap().len() == 1);
         assert!(decode_base32("").unwrap().is_empty());
     }
 }

@@ -112,8 +112,7 @@ fn profile_ids_survive_peer_host_restart() {
             .await
             .unwrap()
             .into_iter()
-            .filter(|card| card.callable)
-            .next()
+            .find(|card| card.callable)
             .expect("A4AA publishes callable card descriptors");
         let profile = host.profile_enroll(&card.id).await.unwrap();
         let profile_id = profile.id.clone();

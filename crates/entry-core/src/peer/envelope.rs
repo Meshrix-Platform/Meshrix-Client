@@ -12,10 +12,20 @@ use crate::peer::types::{
 };
 
 fn malformed() -> crate::error::EntryError {
-    entry_error("peer_envelope_malformed", "The peer envelope is malformed or out of bounds.")
+    entry_error(
+        "peer_envelope_malformed",
+        "The peer envelope is malformed or out of bounds.",
+    )
 }
 
-const ENVELOPE_KEYS: &[&str] = &["format", "version", "senderPeerId", "senderDeviceId", "messageType", "body"];
+const ENVELOPE_KEYS: &[&str] = &[
+    "format",
+    "version",
+    "senderPeerId",
+    "senderDeviceId",
+    "messageType",
+    "body",
+];
 
 /// Cipher message kinds carried inside the envelope — `prekey` for the first
 /// message of a session (carries the X3DH/PQXDH preamble), `signal` after.
@@ -56,8 +66,12 @@ impl PeerEnvelope {
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        let text = serde_json::to_string(&self.to_json())
-            .map_err(|_| entry_error("peer_envelope_malformed", "The peer envelope cannot be encoded."))?;
+        let text = serde_json::to_string(&self.to_json()).map_err(|_| {
+            entry_error(
+                "peer_envelope_malformed",
+                "The peer envelope cannot be encoded.",
+            )
+        })?;
         if text.len() > PEER_MAX_ENVELOPE_BYTES {
             return Err(entry_error(
                 "peer_envelope_too_large",
@@ -70,9 +84,7 @@ impl PeerEnvelope {
     /// Strict exact-key parse. Every field type-checked and bounded.
     pub fn from_json(value: &Value) -> Result<Self> {
         let obj = value.as_object().ok_or_else(malformed)?;
-        if obj.len() != ENVELOPE_KEYS.len()
-            || !ENVELOPE_KEYS.iter().all(|k| obj.contains_key(*k))
-        {
+        if obj.len() != ENVELOPE_KEYS.len() || !ENVELOPE_KEYS.iter().all(|k| obj.contains_key(*k)) {
             return Err(malformed());
         }
         if obj["format"].as_str() != Some(PEER_ENVELOPE_FORMAT)
@@ -80,7 +92,10 @@ impl PeerEnvelope {
         {
             return Err(malformed());
         }
-        let sender_peer_id = obj["senderPeerId"].as_str().ok_or_else(malformed)?.to_string();
+        let sender_peer_id = obj["senderPeerId"]
+            .as_str()
+            .ok_or_else(malformed)?
+            .to_string();
         assert_peer_id(&sender_peer_id)?;
         let sender_device_id = obj["senderDeviceId"]
             .as_u64()
@@ -93,11 +108,17 @@ impl PeerEnvelope {
             _ => return Err(malformed()),
         };
         let body_str = obj["body"].as_str().ok_or_else(malformed)?;
-        let body = b64u_decode(body_str, PEER_MAX_CIPHERTEXT_BYTES * 4 / 3 + 8).map_err(|_| malformed())?;
+        let body = b64u_decode(body_str, PEER_MAX_CIPHERTEXT_BYTES * 4 / 3 + 8)
+            .map_err(|_| malformed())?;
         if body.is_empty() || body.len() > PEER_MAX_CIPHERTEXT_BYTES {
             return Err(malformed());
         }
-        Ok(Self { sender_peer_id, sender_device_id, message_type, body })
+        Ok(Self {
+            sender_peer_id,
+            sender_device_id,
+            message_type,
+            body,
+        })
     }
 
     pub fn parse_bytes(raw: &[u8]) -> Result<Self> {

@@ -5,15 +5,15 @@
 //! crypto execution to the peer runtime's dedicated single thread.
 
 pub mod application;
-pub mod application_journal;
 pub mod application_engine;
+pub mod application_journal;
 pub mod bridge;
 pub mod bundle;
 pub mod client;
 pub mod client_store;
 pub mod envelope;
-pub mod identity;
 pub mod host;
+pub mod identity;
 pub mod overlay;
 pub mod runtime;
 pub mod session;
@@ -21,6 +21,7 @@ pub mod store;
 pub mod types;
 pub mod wire;
 
+pub use crate::wire::recovery::peer_id_for_route_device;
 pub use bundle::{generate_peer_prekey_bundle, PeerPreKeyBundle};
 pub use envelope::{PeerEnvelope, PeerEnvelopeMessageType};
 pub use identity::{
@@ -34,12 +35,12 @@ pub use session::{
 };
 pub use store::{FilePeerCryptoStore, PeerCryptoStore, PeerIdentityBinding};
 pub use types::{is_peer_id, PEER_DEVICE_ID};
-pub use crate::wire::recovery::peer_id_for_route_device;
 pub mod router;
 
 pub use application::{
     AcpAgentSummary, AcpPermissionResolution, PeerApplicationAddress,
     PeerApplicationDiscoveryRecord, PeerApplicationRecord, PeerApplicationRouteAuthority,
+    PeerApplicationSubmit,
 };
 pub use client::PeerRouteIdentity;
 pub use host::{PeerAttachRequest, PeerHost, PeerHostEvent, PeerHostOptions};

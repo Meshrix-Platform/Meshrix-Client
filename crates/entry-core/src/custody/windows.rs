@@ -36,12 +36,15 @@ impl WindowsDpapiCustodyAdapter {
             };
             let mut output = CRYPT_INTEGER_BLOB::default();
             CryptProtectData(&mut input, None, None, None, None, 0, &mut output).map_err(|e| {
-                entry_error("custody_unavailable", format!("CryptProtectData failed: {e}"))
+                entry_error(
+                    "custody_unavailable",
+                    format!("CryptProtectData failed: {e}"),
+                )
             })?;
             let blob = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
-                output.pbData as *mut core::ffi::c_void,
-            )));
+            let _ = windows::Win32::Foundation::LocalFree(Some(
+                windows::Win32::Foundation::HLOCAL(output.pbData as *mut core::ffi::c_void),
+            ));
             Ok(blob)
         }
     }
@@ -53,16 +56,18 @@ impl WindowsDpapiCustodyAdapter {
                 pbData: blob.as_ptr() as *mut u8,
             };
             let mut output = CRYPT_INTEGER_BLOB::default();
-            CryptUnprotectData(&mut input, None, None, None, None, 0, &mut output).map_err(|_| {
-                entry_error(
-                    "custody_payload_invalid",
-                    "The DPAPI blob could not be unprotected on this account.",
-                )
-            })?;
+            CryptUnprotectData(&mut input, None, None, None, None, 0, &mut output).map_err(
+                |_| {
+                    entry_error(
+                        "custody_payload_invalid",
+                        "The DPAPI blob could not be unprotected on this account.",
+                    )
+                },
+            )?;
             let secret = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
-                output.pbData as *mut core::ffi::c_void,
-            )));
+            let _ = windows::Win32::Foundation::LocalFree(Some(
+                windows::Win32::Foundation::HLOCAL(output.pbData as *mut core::ffi::c_void),
+            ));
             Ok(secret)
         }
     }
@@ -82,7 +87,10 @@ impl CustodyAdapter for WindowsDpapiCustodyAdapter {
         if !self.available() {
             return Err(entry_error(
                 "custody_unavailable",
-                format!("DPAPI custody directory {} is not writable.", self.data_dir.display()),
+                format!(
+                    "DPAPI custody directory {} is not writable.",
+                    self.data_dir.display()
+                ),
             ));
         }
         let blob = Self::protect(secret)?;

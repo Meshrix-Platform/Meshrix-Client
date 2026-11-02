@@ -194,12 +194,16 @@ impl FileEndpointIdentityStore {
             )
         })?;
         if raw.len() > MAX_STATE_BYTES {
-            return Err(invalid("The private endpoint identity state exceeds its size bound."));
+            return Err(invalid(
+                "The private endpoint identity state exceeds its size bound.",
+            ));
         }
         let parsed: IdentitySnapshot = serde_json::from_str(&raw)
             .map_err(|_| invalid("The private endpoint identity state is malformed."))?;
         if parsed.schema_version != SCHEMA_VERSION {
-            return Err(invalid("The private endpoint identity state does not match its schema."));
+            return Err(invalid(
+                "The private endpoint identity state does not match its schema.",
+            ));
         }
         let devices = parsed
             .devices
@@ -232,17 +236,41 @@ impl FileEndpointIdentityStore {
             || operations.len() > MAX_OPERATIONS
             || grants.len() > MAX_OPERATIONS
         {
-            return Err(invalid("The private endpoint identity state exceeds its record bound."));
+            return Err(invalid(
+                "The private endpoint identity state exceeds its record bound.",
+            ));
         }
         fn unique(records: &[String]) -> bool {
-            records.iter().collect::<std::collections::HashSet<_>>().len() == records.len()
+            records
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == records.len()
         }
-        if !unique(&devices.iter().map(|d| d.device_id.clone()).collect::<Vec<_>>())
-            || !unique(&invitations.iter().map(|i| i.invite_id.clone()).collect::<Vec<_>>())
-            || !unique(&operations.iter().map(|o| o.bootstrap_id.clone()).collect::<Vec<_>>())
-            || !unique(&grants.iter().map(|g| g.operation_id.clone()).collect::<Vec<_>>())
-        {
-            return Err(invalid("Persisted endpoint identity records contain duplicate identifiers."));
+        if !unique(
+            &devices
+                .iter()
+                .map(|d| d.device_id.clone())
+                .collect::<Vec<_>>(),
+        ) || !unique(
+            &invitations
+                .iter()
+                .map(|i| i.invite_id.clone())
+                .collect::<Vec<_>>(),
+        ) || !unique(
+            &operations
+                .iter()
+                .map(|o| o.bootstrap_id.clone())
+                .collect::<Vec<_>>(),
+        ) || !unique(
+            &grants
+                .iter()
+                .map(|g| g.operation_id.clone())
+                .collect::<Vec<_>>(),
+        ) {
+            return Err(invalid(
+                "Persisted endpoint identity records contain duplicate identifiers.",
+            ));
         }
         for (tenant, rev) in &parsed.revocation_revisions {
             if !is_opaque(tenant) {
@@ -263,7 +291,10 @@ impl FileEndpointIdentityStore {
     fn write_snapshot(&self, snapshot: &ValidatedSnapshot) -> Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|_| {
-                entry_error("private_endpoint_state_write_failed", "The identity state directory could not be created.")
+                entry_error(
+                    "private_endpoint_state_write_failed",
+                    "The identity state directory could not be created.",
+                )
             })?;
             #[cfg(unix)]
             {
@@ -300,7 +331,12 @@ impl FileEndpointIdentityStore {
                 .collect(),
             revocation_revisions: snapshot.revisions.clone(),
         })
-        .map_err(|_| entry_error("private_endpoint_state_write_failed", "The identity state could not be encoded."))?;
+        .map_err(|_| {
+            entry_error(
+                "private_endpoint_state_write_failed",
+                "The identity state could not be encoded.",
+            )
+        })?;
         if payload.len() > MAX_STATE_BYTES {
             return Err(entry_error(
                 "private_endpoint_state_capacity",
@@ -328,15 +364,23 @@ struct ValidatedSnapshot {
 
 fn atomic_write(path: &std::path::Path, body: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, body)
-        .map_err(|_| entry_error("private_endpoint_state_write_failed", "A record could not be staged."))?;
+    std::fs::write(&tmp, body).map_err(|_| {
+        entry_error(
+            "private_endpoint_state_write_failed",
+            "A record could not be staged.",
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|_| entry_error("private_endpoint_state_write_failed", "A record could not be committed."))
+    std::fs::rename(&tmp, path).map_err(|_| {
+        entry_error(
+            "private_endpoint_state_write_failed",
+            "A record could not be committed.",
+        )
+    })
 }
 
 fn instant(value: &Value) -> bool {
@@ -374,13 +418,16 @@ fn parse_device(value: &Value) -> Result<EndpointDeviceRecord> {
         }
     }
     if let Some(peer_identity) = &record.entry_peer_identity {
-        let expected = peer_id_for_route_device(&record.tenant_id, &record.route_id, &record.device_id);
+        let expected =
+            peer_id_for_route_device(&record.tenant_id, &record.route_id, &record.device_id);
         let ok = match expected.as_deref() {
             Some(peer_id) => {
-                is_pairing_peer_identity(&serde_json::to_value(peer_identity).unwrap_or(Value::Null), Some(peer_id))
-                    && b64u_decode(&peer_identity.identity_key, 64)
-                        .map(|raw| raw.len() == 33)
-                        .unwrap_or(false)
+                is_pairing_peer_identity(
+                    &serde_json::to_value(peer_identity).unwrap_or(Value::Null),
+                    Some(peer_id),
+                ) && b64u_decode(&peer_identity.identity_key, 64)
+                    .map(|raw| raw.len() == 33)
+                    .unwrap_or(false)
             }
             None => false,
         };
@@ -402,7 +449,10 @@ fn parse_recovery_authority(value: &Value) -> Result<RecoveryAuthorityRecord> {
     let record: RecoveryAuthorityRecord = serde_json::from_value(value.clone())
         .map_err(|_| invalid("A persisted recovery authority is invalid."))?;
     if !is_opaque(&record.recovery_key_id)
-        || !matches!(record.state.as_str(), "active" | "rotating" | "revoked" | "superseded")
+        || !matches!(
+            record.state.as_str(),
+            "active" | "rotating" | "revoked" | "superseded"
+        )
     {
         return Err(invalid("A persisted recovery authority is invalid."));
     }
@@ -426,7 +476,7 @@ fn parse_invitation(value: &Value) -> Result<EndpointInvitationRecord> {
         && record
             .consumed_by_operation_id
             .as_deref()
-            .map_or(true, is_opaque))
+            .is_none_or(is_opaque))
     {
         return Err(invalid("A persisted pairing invite is invalid."));
     }
@@ -443,15 +493,29 @@ fn parse_pairing_operation(value: &Value) -> Result<EndpointPairingOperationReco
         && is_binding(&serde_json::to_value(&record.account).unwrap_or(Value::Null))
         && is_action_target(&serde_json::to_value(&record.target).unwrap_or(Value::Null))
         && instant(&Value::from(record.expires_at.clone()))
-        && matches!(record.state.as_str(), "challenged" | "authorized" | "enrolled" | "revoked"))
+        && matches!(
+            record.state.as_str(),
+            "challenged" | "authorized" | "enrolled" | "revoked"
+        ))
     {
         return Err(invalid("A persisted pairing operation is invalid."));
     }
-    if record.operation_id.as_deref().map_or(false, |v| !is_opaque(v))
-        || record.permit_id.as_deref().map_or(false, |v| !is_account_step_up_permit_id(v))
-        || record.capability_grant_ref.as_deref().map_or(false, |v| !is_opaque(v))
+    if record
+        .operation_id
+        .as_deref()
+        .is_some_and(|v| !is_opaque(v))
+        || record
+            .permit_id
+            .as_deref()
+            .is_some_and(|v| !is_account_step_up_permit_id(v))
+        || record
+            .capability_grant_ref
+            .as_deref()
+            .is_some_and(|v| !is_opaque(v))
     {
-        return Err(invalid("A persisted pairing operation reference is invalid."));
+        return Err(invalid(
+            "A persisted pairing operation reference is invalid.",
+        ));
     }
     Ok(record)
 }
@@ -500,9 +564,10 @@ impl EndpointIdentityStore {
             durable: Some(durable),
         };
         for device in snapshot.devices {
-            store
-                .by_fingerprint
-                .insert(device.paired_identity_fingerprint.clone(), device.device_id.clone());
+            store.by_fingerprint.insert(
+                device.paired_identity_fingerprint.clone(),
+                device.device_id.clone(),
+            );
             store.devices.insert(device.device_id.clone(), device);
         }
         for record in snapshot.recoveries {
@@ -542,19 +607,28 @@ impl EndpointIdentityStore {
     }
 
     fn persist(&self) -> Result<()> {
-        let Some(durable) = &self.durable else { return Ok(()) };
+        let Some(durable) = &self.durable else {
+            return Ok(());
+        };
         durable.write_snapshot(&ValidatedSnapshot {
             devices: self.devices.values().cloned().collect(),
             recoveries: self.recovery_authorities.values().cloned().collect(),
             invitations: self.invitations.values().cloned().collect(),
             operations: self.pairing_operations.values().cloned().collect(),
             grants: self.grant_operations.values().cloned().collect(),
-            revisions: self.revocation_revisions.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            revisions: self
+                .revocation_revisions
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
         })
     }
 
     pub fn revocation_revision(&self, tenant_id: &str) -> u64 {
-        self.revocation_revisions.get(tenant_id).copied().unwrap_or(0)
+        self.revocation_revisions
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn device(&self, device_id: &str) -> Option<&EndpointDeviceRecord> {
@@ -581,11 +655,17 @@ impl EndpointIdentityStore {
         route_id: &str,
         scope: &str,
     ) -> bool {
-        let Some(device) = self.devices.get(device_id) else { return false };
+        let Some(device) = self.devices.get(device_id) else {
+            return false;
+        };
         if device.revoked
             || device.tenant_id != tenant_id
             || device.route_id != route_id
-            || device.account_binding.as_ref().map(|b| b.account_id.as_str()) != Some(account.account_id.as_str())
+            || device
+                .account_binding
+                .as_ref()
+                .map(|b| b.account_id.as_str())
+                != Some(account.account_id.as_str())
             || device.account_binding.as_ref().map(|b| b.auth_epoch) != Some(account.auth_epoch)
         {
             return false;
@@ -601,7 +681,9 @@ impl EndpointIdentityStore {
     pub fn account_devices(&self, account_id: &str) -> Vec<EndpointDeviceRecord> {
         self.devices
             .values()
-            .filter(|d| d.account_binding.as_ref().map(|b| b.account_id.as_str()) == Some(account_id))
+            .filter(|d| {
+                d.account_binding.as_ref().map(|b| b.account_id.as_str()) == Some(account_id)
+            })
             .cloned()
             .collect()
     }
@@ -652,7 +734,8 @@ impl EndpointIdentityStore {
             if existing.device_id != record.device_id
                 || existing.account.account_id != record.account.account_id
                 || existing.account.auth_epoch != record.account.auth_epoch
-                || serde_json::to_value(&existing.target).ok() != serde_json::to_value(&record.target).ok()
+                || serde_json::to_value(&existing.target).ok()
+                    != serde_json::to_value(&record.target).ok()
                 || order(&record.state) < order(&existing.state)
                 || (existing.state == "revoked" && record.state != "revoked")
             {
@@ -662,7 +745,8 @@ impl EndpointIdentityStore {
                 ));
             }
         }
-        self.grant_operations.insert(record.operation_id.clone(), record);
+        self.grant_operations
+            .insert(record.operation_id.clone(), record);
         self.persist()
     }
 
@@ -683,7 +767,8 @@ impl EndpointIdentityStore {
                 "revoked" => 3,
                 _ => 4,
             };
-            let same_identity = |a: &Option<PairingPeerIdentity>, b: &Option<PairingPeerIdentity>| {
+            let same_identity = |a: &Option<PairingPeerIdentity>,
+                                 b: &Option<PairingPeerIdentity>| {
                 serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
             };
             if existing.entry_session_id != record.entry_session_id
@@ -691,7 +776,10 @@ impl EndpointIdentityStore {
                 || existing.target.grant_ref != record.target.grant_ref
                 || existing.entry_peer_identity.is_some()
                     && !same_identity(&existing.entry_peer_identity, &record.entry_peer_identity)
-                || !same_identity(&existing.endpoint_peer_identity, &record.endpoint_peer_identity)
+                || !same_identity(
+                    &existing.endpoint_peer_identity,
+                    &record.endpoint_peer_identity,
+                )
                 || (existing.operation_id.is_some()
                     && record.operation_id.is_some()
                     && existing.operation_id != record.operation_id)
@@ -704,18 +792,34 @@ impl EndpointIdentityStore {
                 ));
             }
         }
-        self.pairing_operations.insert(record.bootstrap_id.clone(), record);
+        self.pairing_operations
+            .insert(record.bootstrap_id.clone(), record);
         self.persist()
     }
 
     /// Enroll a fresh device under a validated endpoint trust binding.
     /// Monotonic: re-enrollment advances admission generation and never
     /// resurrects a revoked device.
-    pub fn enroll(&mut self, device_id: &str, route_id: &str, tenant_id: &str, trust_binding: &Value) -> Result<EndpointDeviceRecord> {
+    pub fn enroll(
+        &mut self,
+        device_id: &str,
+        route_id: &str,
+        tenant_id: &str,
+        trust_binding: &Value,
+    ) -> Result<EndpointDeviceRecord> {
         let binding = trust_binding.as_object().ok_or_else(|| {
-            entry_error("trust_binding_invalid", "Endpoint trust binding does not satisfy the wire contract.")
+            entry_error(
+                "trust_binding_invalid",
+                "Endpoint trust binding does not satisfy the wire contract.",
+            )
         })?;
-        let get_str = |k: &str| binding.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let get_str = |k: &str| {
+            binding
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         let existing = self.devices.get(device_id).cloned();
         if existing.as_ref().map(|d| d.revoked) == Some(true) {
             return Err(entry_error(
@@ -734,9 +838,19 @@ impl EndpointIdentityStore {
             paired_identity_fingerprint: get_str("pairedIdentityFingerprint"),
             principal_ref: get_str("endpointPrincipalRef"),
             capability_grant_ref: get_str("capabilityGrantRef"),
-            bound_recovery_key_id: binding.get("boundRecoveryKeyId").and_then(Value::as_str).map(str::to_string),
-            trust_generation: binding.get("trustGeneration").and_then(Value::as_u64).unwrap_or(0),
-            admission_generation: existing.as_ref().map(|d| d.admission_generation).unwrap_or(0) + 1,
+            bound_recovery_key_id: binding
+                .get("boundRecoveryKeyId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            trust_generation: binding
+                .get("trustGeneration")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            admission_generation: existing
+                .as_ref()
+                .map(|d| d.admission_generation)
+                .unwrap_or(0)
+                + 1,
             revoked: false,
             // Account and peer state belong to the enrolled key identity; they
             // survive re-enrollment only while the paired key itself is unchanged.
@@ -746,14 +860,18 @@ impl EndpointIdentityStore {
                 .and_then(|d| d.account_binding.clone()),
             account_scopes: existing.as_ref().and_then(|d| {
                 if d.paired_identity_key == get_str("pairedIdentityKey") {
-                    d.account_binding.as_ref().and_then(|_| d.account_scopes.clone())
+                    d.account_binding
+                        .as_ref()
+                        .and_then(|_| d.account_scopes.clone())
                 } else {
                     None
                 }
             }),
             account_grants: existing.as_ref().and_then(|d| {
                 if d.paired_identity_key == get_str("pairedIdentityKey") {
-                    d.account_binding.as_ref().and_then(|_| d.account_grants.clone())
+                    d.account_binding
+                        .as_ref()
+                        .and_then(|_| d.account_grants.clone())
                 } else {
                     None
                 }
@@ -774,25 +892,39 @@ impl EndpointIdentityStore {
                 ));
             }
         }
-        self.by_fingerprint
-            .insert(record.paired_identity_fingerprint.clone(), record.device_id.clone());
-        self.devices.insert(record.device_id.clone(), record.clone());
-        self.revocation_revisions.insert(tenant_id.to_string(), current_revision);
+        self.by_fingerprint.insert(
+            record.paired_identity_fingerprint.clone(),
+            record.device_id.clone(),
+        );
+        self.devices
+            .insert(record.device_id.clone(), record.clone());
+        self.revocation_revisions
+            .insert(tenant_id.to_string(), current_revision);
         self.persist()?;
         Ok(record)
     }
 
     /// Bind the endpoint's account authority result to its enrolled identity.
-    pub fn bind_account_endpoint(&mut self, device_id: &str, account: &AccountAuthorityBinding) -> Result<EndpointDeviceRecord> {
+    pub fn bind_account_endpoint(
+        &mut self,
+        device_id: &str,
+        account: &AccountAuthorityBinding,
+    ) -> Result<EndpointDeviceRecord> {
         let Some(existing) = self.devices.get(device_id).cloned() else {
-            return Err(entry_error("account_endpoint_binding_invalid", "Managed endpoint account binding is unavailable."));
+            return Err(entry_error(
+                "account_endpoint_binding_invalid",
+                "Managed endpoint account binding is unavailable.",
+            ));
         };
         if existing.role != "endpoint"
             || existing.revoked
             || account.account_id.is_empty()
             || account.auth_epoch < 1
         {
-            return Err(entry_error("account_endpoint_binding_invalid", "Managed endpoint account binding is unavailable."));
+            return Err(entry_error(
+                "account_endpoint_binding_invalid",
+                "Managed endpoint account binding is unavailable.",
+            ));
         }
         if let Some(bound) = &existing.account_binding {
             if bound.account_id != account.account_id || bound.auth_epoch > account.auth_epoch {
@@ -822,20 +954,26 @@ impl EndpointIdentityStore {
         revocation_revision: u64,
     ) -> Result<EndpointDeviceRecord> {
         let Some(existing) = self.devices.get(device_id).cloned() else {
-            return Err(entry_error("account_endpoint_claim_invalid", "A verified current endpoint claim is required."));
+            return Err(entry_error(
+                "account_endpoint_claim_invalid",
+                "A verified current endpoint claim is required.",
+            ));
         };
         if existing.role != "endpoint"
             || account.account_id.is_empty()
             || account.auth_epoch < 1
             || admission_generation < 1
-            || existing
-                .account_binding
-                .as_ref()
-                .is_some_and(|b| b.account_id != account.account_id || b.auth_epoch > account.auth_epoch)
+            || existing.account_binding.as_ref().is_some_and(|b| {
+                b.account_id != account.account_id || b.auth_epoch > account.auth_epoch
+            })
         {
-            return Err(entry_error("account_endpoint_claim_invalid", "A verified current endpoint claim is required."));
+            return Err(entry_error(
+                "account_endpoint_claim_invalid",
+                "A verified current endpoint claim is required.",
+            ));
         }
-        let changed_epoch = existing.account_binding.as_ref().map(|b| b.auth_epoch) != Some(account.auth_epoch);
+        let changed_epoch =
+            existing.account_binding.as_ref().map(|b| b.auth_epoch) != Some(account.auth_epoch);
         if changed_epoch {
             self.revoke_account_epoch(&account.account_id, account.auth_epoch);
         }
@@ -849,7 +987,8 @@ impl EndpointIdentityStore {
         }
         activated.revoked = false;
         let tenant = activated.tenant_id.clone();
-        self.devices.insert(device_id.to_string(), activated.clone());
+        self.devices
+            .insert(device_id.to_string(), activated.clone());
         let floor = self.revocation_revision(&tenant).max(revocation_revision);
         self.revocation_revisions.insert(tenant, floor);
         self.persist()?;
@@ -873,21 +1012,40 @@ impl EndpointIdentityStore {
             || target.device_public_key.is_empty()
             || target.scopes.is_empty()
             || target.scopes.iter().any(|s| s.trim().is_empty())
-            || target.scopes.iter().collect::<std::collections::HashSet<_>>().len() != target.scopes.len()
+            || target
+                .scopes
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != target.scopes.len()
         {
-            return Err(entry_error("account_device_binding_invalid", "Account device grant is incomplete."));
+            return Err(entry_error(
+                "account_device_binding_invalid",
+                "Account device grant is incomplete.",
+            ));
         }
         let raw = b64u_decode(&target.device_public_key, 44).map_err(|_| {
-            entry_error("account_device_key_invalid", "Account device public key must be a canonical raw Ed25519 key.")
+            entry_error(
+                "account_device_key_invalid",
+                "Account device public key must be a canonical raw Ed25519 key.",
+            )
         })?;
         if raw.len() != 32 || crate::b64::b64u_encode(&raw) != target.device_public_key {
-            return Err(entry_error("account_device_key_invalid", "Account device public key must be a canonical raw Ed25519 key."));
+            return Err(entry_error(
+                "account_device_key_invalid",
+                "Account device public key must be a canonical raw Ed25519 key.",
+            ));
         }
         if let Some(peer_identity) = entry_peer_identity {
-            let expected = peer_id_for_route_device(&target.tenant_id, &target.route_id, &target.device_id);
+            let expected =
+                peer_id_for_route_device(&target.tenant_id, &target.route_id, &target.device_id);
             let ok = expected.as_deref().is_some_and(|peer_id| {
-                is_pairing_peer_identity(&serde_json::to_value(peer_identity).unwrap_or(Value::Null), Some(peer_id))
-                    && b64u_decode(&peer_identity.identity_key, 64).map(|r| r.len() == 33).unwrap_or(false)
+                is_pairing_peer_identity(
+                    &serde_json::to_value(peer_identity).unwrap_or(Value::Null),
+                    Some(peer_id),
+                ) && b64u_decode(&peer_identity.identity_key, 64)
+                    .map(|r| r.len() == 33)
+                    .unwrap_or(false)
             });
             if !ok {
                 return Err(entry_error(
@@ -917,10 +1075,15 @@ impl EndpointIdentityStore {
         }
         let prior_grants: Vec<AccountGrant> = existing
             .as_ref()
-            .filter(|e| e.account_binding.as_ref().map(|b| b.auth_epoch) == Some(account.auth_epoch))
+            .filter(|e| {
+                e.account_binding.as_ref().map(|b| b.auth_epoch) == Some(account.auth_epoch)
+            })
             .and_then(|e| e.account_grants.clone())
             .unwrap_or_default();
-        if let Some(prior) = prior_grants.iter().find(|g| g.grant_ref == target.grant_ref) {
+        if let Some(prior) = prior_grants
+            .iter()
+            .find(|g| g.grant_ref == target.grant_ref)
+        {
             let mut prior_scopes = prior.scopes.clone();
             prior_scopes.sort();
             prior_scopes.dedup();
@@ -934,7 +1097,12 @@ impl EndpointIdentityStore {
                 ));
             }
             if entry_peer_identity.is_some()
-                && serde_json::to_value(existing.as_ref().and_then(|e| e.entry_peer_identity.clone())).ok()
+                && serde_json::to_value(
+                    existing
+                        .as_ref()
+                        .and_then(|e| e.entry_peer_identity.clone()),
+                )
+                .ok()
                     != serde_json::to_value(entry_peer_identity.cloned()).ok()
             {
                 return Err(entry_error(
@@ -953,7 +1121,10 @@ impl EndpointIdentityStore {
                 s
             },
         });
-        let mut scopes: Vec<String> = account_grants.iter().flat_map(|g| g.scopes.clone()).collect();
+        let mut scopes: Vec<String> = account_grants
+            .iter()
+            .flat_map(|g| g.scopes.clone())
+            .collect();
         scopes.sort();
         scopes.dedup();
         let principal_ref = existing
@@ -976,16 +1147,26 @@ impl EndpointIdentityStore {
             paired_identity_fingerprint: fingerprint.clone(),
             principal_ref,
             capability_grant_ref: target.grant_ref.clone(),
-            bound_recovery_key_id: existing.as_ref().and_then(|e| e.bound_recovery_key_id.clone()),
-            trust_generation: existing.as_ref().map(|e| e.trust_generation + 1).unwrap_or(1),
-            admission_generation: existing.as_ref().map(|e| e.admission_generation + 1).unwrap_or(1),
+            bound_recovery_key_id: existing
+                .as_ref()
+                .and_then(|e| e.bound_recovery_key_id.clone()),
+            trust_generation: existing
+                .as_ref()
+                .map(|e| e.trust_generation + 1)
+                .unwrap_or(1),
+            admission_generation: existing
+                .as_ref()
+                .map(|e| e.admission_generation + 1)
+                .unwrap_or(1),
             revoked: false,
             account_binding: Some(account.clone()),
             account_scopes: Some(scopes),
             account_grants: Some(account_grants),
             entry_peer_identity: match entry_peer_identity {
                 Some(identity) => Some(identity.clone()),
-                None => existing.as_ref().and_then(|e| e.entry_peer_identity.clone()),
+                None => existing
+                    .as_ref()
+                    .and_then(|e| e.entry_peer_identity.clone()),
             },
         };
         if let Some(collision) = self.by_fingerprint.get(&fingerprint) {
@@ -996,21 +1177,32 @@ impl EndpointIdentityStore {
                 ));
             }
         }
-        self.by_fingerprint.insert(fingerprint, record.device_id.clone());
-        self.devices.insert(record.device_id.clone(), record.clone());
+        self.by_fingerprint
+            .insert(fingerprint, record.device_id.clone());
+        self.devices
+            .insert(record.device_id.clone(), record.clone());
         let rev = self.revocation_revision(&target.tenant_id);
-        self.revocation_revisions.insert(target.tenant_id.clone(), rev);
+        self.revocation_revisions
+            .insert(target.tenant_id.clone(), rev);
         self.persist()?;
         Ok(record)
     }
 
     /// Remove persisted grants from earlier account epochs.
-    pub fn revoke_account_epoch(&mut self, account_id: &str, current_epoch: u64) -> Vec<EndpointDeviceRecord> {
+    pub fn revoke_account_epoch(
+        &mut self,
+        account_id: &str,
+        current_epoch: u64,
+    ) -> Vec<EndpointDeviceRecord> {
         let mut revoked = Vec::new();
         let ids: Vec<String> = self.devices.keys().cloned().collect();
         for device_id in ids {
-            let Some(current) = self.devices.get(&device_id).cloned() else { continue };
-            let Some(binding) = &current.account_binding else { continue };
+            let Some(current) = self.devices.get(&device_id).cloned() else {
+                continue;
+            };
+            let Some(binding) = &current.account_binding else {
+                continue;
+            };
             if binding.account_id != account_id || binding.auth_epoch >= current_epoch {
                 continue;
             }
@@ -1094,20 +1286,24 @@ impl EndpointIdentityStore {
 
     /// `admit` — exhaustive relay-admission evaluation; every refusal names
     /// its reason distinctly.
-    pub fn admit(
-        &self,
-        tenant_id: &str,
-        device_id: &str,
-        route_id: &str,
-        role: &str,
-        mode: &str,
-        admission_generation: u64,
-        revocation_revision: u64,
-    ) -> EndpointAdmission {
+    pub fn admit(&self, admission: &crate::wire::session::RelayAdmission) -> EndpointAdmission {
+        let tenant_id = admission.tenant_id.as_str();
+        let device_id = admission.device_id.as_str();
+        let route_id = admission.route_id.as_str();
+        let role = admission.role.as_str();
+        let mode = admission.mode.as_str();
+        let admission_generation = admission.admission_generation;
+        let revocation_revision = admission.revocation_revision;
         let Some(device) = self.devices.get(device_id) else {
-            return EndpointAdmission { admitted: false, refusal: Some("unknown_device") };
+            return EndpointAdmission {
+                admitted: false,
+                refusal: Some("unknown_device"),
+            };
         };
-        let refuse = |r: &'static str| EndpointAdmission { admitted: false, refusal: Some(r) };
+        let refuse = |r: &'static str| EndpointAdmission {
+            admitted: false,
+            refusal: Some(r),
+        };
         if device.tenant_id != tenant_id {
             return refuse("cross_tenant");
         }
@@ -1129,7 +1325,10 @@ impl EndpointIdentityStore {
         if revocation_revision < self.revocation_revision(&device.tenant_id) {
             return refuse("stale_revocation_revision");
         }
-        EndpointAdmission { admitted: true, refusal: None }
+        EndpointAdmission {
+            admitted: true,
+            refusal: None,
+        }
     }
 
     pub fn recovery_authority(&self, recovery_key_id: &str) -> Option<&RecoveryAuthorityRecord> {
@@ -1157,8 +1356,10 @@ impl EndpointIdentityStore {
                 || current.generation > generation
                 || (current.account_binding.is_some()
                     && account_binding.is_some()
-                    && (current.account_binding.as_ref().unwrap().account_id != account_binding.as_ref().unwrap().account_id
-                        || current.account_binding.as_ref().unwrap().auth_epoch != account_binding.as_ref().unwrap().auth_epoch))
+                    && (current.account_binding.as_ref().unwrap().account_id
+                        != account_binding.as_ref().unwrap().account_id
+                        || current.account_binding.as_ref().unwrap().auth_epoch
+                            != account_binding.as_ref().unwrap().auth_epoch))
             {
                 return Err(entry_error(
                     "recovery_authority_conflict",
@@ -1171,19 +1372,26 @@ impl EndpointIdentityStore {
             principal_ref: principal_ref.to_string(),
             public_key: public_key.to_string(),
             generation,
-            state: existing.as_ref().map(|e| e.state.clone()).unwrap_or_else(|| "active".to_string()),
+            state: existing
+                .as_ref()
+                .map(|e| e.state.clone())
+                .unwrap_or_else(|| "active".to_string()),
             account_binding: existing
                 .as_ref()
                 .and_then(|e| e.account_binding.clone())
                 .or(account_binding),
         };
-        self.recovery_authorities.insert(recovery_key_id.to_string(), record.clone());
+        self.recovery_authorities
+            .insert(recovery_key_id.to_string(), record.clone());
         self.persist()?;
         Ok(record)
     }
 
     /// Bind already-configured local recovery authorities on first claim.
-    pub fn bind_recovery_authorities_to_account(&mut self, account: &AccountAuthorityBinding) -> Result<Vec<RecoveryAuthorityRecord>> {
+    pub fn bind_recovery_authorities_to_account(
+        &mut self,
+        account: &AccountAuthorityBinding,
+    ) -> Result<Vec<RecoveryAuthorityRecord>> {
         let mut updated = Vec::new();
         let mut conflicts = false;
         for current in self.recovery_authorities.values_mut() {
@@ -1198,7 +1406,10 @@ impl EndpointIdentityStore {
             updated.push(current.clone());
         }
         if conflicts {
-            return Err(entry_error("recovery_authority_conflict", "Recovery authority belongs to another account."));
+            return Err(entry_error(
+                "recovery_authority_conflict",
+                "Recovery authority belongs to another account.",
+            ));
         }
         if !updated.is_empty() {
             self.persist()?;
@@ -1206,7 +1417,11 @@ impl EndpointIdentityStore {
         Ok(updated)
     }
 
-    pub fn set_recovery_authority_state(&mut self, recovery_key_id: &str, state: &str) -> Option<RecoveryAuthorityRecord> {
+    pub fn set_recovery_authority_state(
+        &mut self,
+        recovery_key_id: &str,
+        state: &str,
+    ) -> Option<RecoveryAuthorityRecord> {
         let current = self.recovery_authorities.get_mut(recovery_key_id)?;
         current.state = state.to_string();
         let record = current.clone();
@@ -1225,13 +1440,23 @@ impl EndpointIdentityStore {
         candidate_generation: u64,
     ) -> EndpointRotationDecision {
         let Some(incumbent) = self.recovery_authorities.get(recovery_key_id).cloned() else {
-            return EndpointRotationDecision { accepted: false, refusal: Some("authority_revoked") };
+            return EndpointRotationDecision {
+                accepted: false,
+                refusal: Some("authority_revoked"),
+            };
         };
         if incumbent.state == "revoked" {
-            return EndpointRotationDecision { accepted: false, refusal: Some("authority_revoked") };
+            return EndpointRotationDecision {
+                accepted: false,
+                refusal: Some("authority_revoked"),
+            };
         }
-        if candidate_generation <= incumbent.generation || current_generation < incumbent.generation {
-            return EndpointRotationDecision { accepted: false, refusal: Some("stale_generation") };
+        if candidate_generation <= incumbent.generation || current_generation < incumbent.generation
+        {
+            return EndpointRotationDecision {
+                accepted: false,
+                refusal: Some("stale_generation"),
+            };
         }
         self.set_recovery_authority_state(recovery_key_id, "rotating");
         self.recovery_authorities.insert(
@@ -1246,7 +1471,10 @@ impl EndpointIdentityStore {
             },
         );
         let _ = self.persist();
-        EndpointRotationDecision { accepted: true, refusal: None }
+        EndpointRotationDecision {
+            accepted: true,
+            refusal: None,
+        }
     }
 
     pub fn complete_recovery_rotation(&mut self, recovery_key_id: &str) {

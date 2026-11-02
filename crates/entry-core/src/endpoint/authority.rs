@@ -56,7 +56,9 @@ pub mod routes {
 }
 
 fn target_digest(target: &AccountActionTarget) -> String {
-    b64u_encode(&Sha256::digest(canonical_account_action_target(target).as_bytes()))
+    b64u_encode(&Sha256::digest(
+        canonical_account_action_target(target).as_bytes(),
+    ))
 }
 
 /// `AccountManagedRouteBinding` — the route owner row for this endpoint key.
@@ -74,11 +76,17 @@ pub struct ManagedRouteBinding {
 }
 
 fn is_managed_route(value: &Value) -> bool {
-    let Some(o) = value.as_object() else { return false };
-    o.get("accountId").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+    let Some(o) = value.as_object() else {
+        return false;
+    };
+    o.get("accountId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
         && o.get("tenantId").and_then(Value::as_str).is_some()
         && o.get("routeId").and_then(Value::as_str).is_some()
-        && o.get("authEpoch").and_then(Value::as_u64).is_some_and(|n| n > 0)
+        && o.get("authEpoch")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
         && o.get("endpointDeviceId").and_then(Value::as_str).is_some()
         && o.get("endpointPublicKey").and_then(Value::as_str).is_some()
         && o.get("endpointPinRef").and_then(Value::as_str).is_some()
@@ -103,17 +111,22 @@ pub struct PendingPairing {
 }
 
 fn is_pending_pairing(value: &Value) -> bool {
-    let Some(o) = value.as_object() else { return false };
+    let Some(o) = value.as_object() else {
+        return false;
+    };
     o.get("bootstrapId").and_then(Value::as_str).is_some()
         && crate::wire::account::is_binding(o.get("account").unwrap_or(&Value::Null))
         && o.get("tenantId").and_then(Value::as_str).is_some()
         && o.get("routeId").and_then(Value::as_str).is_some()
         && o.get("entryDeviceId").and_then(Value::as_str).is_some()
-        && o.get("entryDevicePublicKey").and_then(Value::as_str).is_some()
+        && o.get("entryDevicePublicKey")
+            .and_then(Value::as_str)
+            .is_some()
         && o.get("endpointDeviceId").and_then(Value::as_str).is_some()
         && o.get("endpointPinRef").and_then(Value::as_str).is_some()
         && o.get("expiresAt").and_then(Value::as_str).is_some()
-        && o.get("target").is_some_and(|t| t.is_null() || crate::wire::account::is_action_target(t))
+        && o.get("target")
+            .is_some_and(|t| t.is_null() || crate::wire::account::is_action_target(t))
 }
 
 /// `AccountDeviceCurrentBindingResponse`.
@@ -126,18 +139,26 @@ pub struct CurrentBindingResponse {
 }
 
 fn is_current_binding_response(value: &Value) -> bool {
-    let Some(o) = value.as_object() else { return false };
+    let Some(o) = value.as_object() else {
+        return false;
+    };
     if !crate::wire::account::is_binding(o.get("account").unwrap_or(&Value::Null)) {
         return false;
     }
-    let Some(scopes) = o.get("authorizedScopes").and_then(Value::as_array) else { return false };
+    let Some(scopes) = o.get("authorizedScopes").and_then(Value::as_array) else {
+        return false;
+    };
     if !scopes.iter().all(|s| s.is_string()) {
         return false;
     }
     match o.get("target") {
         Some(Value::Null) => true,
-        Some(t) => crate::wire::account::is_action_target(t)
-            && t.get("deviceId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+        Some(t) => {
+            crate::wire::account::is_action_target(t)
+                && t.get("deviceId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        }
         None => false,
     }
 }
@@ -176,7 +197,9 @@ pub enum StepUpConsume {
 
 fn parse_step_up_consume(value: &Value) -> StepUpConsume {
     let Some(o) = value.as_object() else {
-        return StepUpConsume::Refused { reason: "permit_missing".into() };
+        return StepUpConsume::Refused {
+            reason: "permit_missing".into(),
+        };
     };
     match o.get("consumed").and_then(Value::as_bool) {
         Some(true) => StepUpConsume::Consumed {
@@ -189,7 +212,9 @@ fn parse_step_up_consume(value: &Value) -> StepUpConsume {
                 .unwrap_or("permit_missing")
                 .to_string(),
         },
-        None => StepUpConsume::Refused { reason: "permit_missing".into() },
+        None => StepUpConsume::Refused {
+            reason: "permit_missing".into(),
+        },
     }
 }
 
@@ -247,7 +272,10 @@ impl EndpointAuthorityClient {
         // stricter than the desktop client's normalization.
         let normalized = normalize_account_origin(origin)?;
         let url = url::Url::parse(&normalized).map_err(|_| {
-            authority_error("account_authority_origin_invalid", "Account authority origin must be an HTTPS origin without a path or credentials.")
+            authority_error(
+                "account_authority_origin_invalid",
+                "Account authority origin must be an HTTPS origin without a path or credentials.",
+            )
         })?;
         if url.scheme() != "https"
             || !url.username().is_empty()
@@ -280,38 +308,102 @@ impl EndpointAuthorityClient {
         let transcript = {
             // Reuse the wire transcript over the unsigned proof body.
             let p = AccountDeviceAuthorityProof {
-                purpose: unsigned.get("purpose").and_then(Value::as_str).unwrap_or("").to_string(),
+                purpose: unsigned
+                    .get("purpose")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 tenant_id: self.tenant_id.clone(),
                 route_id: self.route_id.clone(),
                 device_id: self.device_id.clone(),
-                nonce: unsigned.get("nonce").and_then(Value::as_str).unwrap_or("").to_string(),
-                bootstrap_id: unsigned.get("bootstrapId").and_then(Value::as_str).map(str::to_string),
-                endpoint_pin_ref: unsigned.get("endpointPinRef").and_then(Value::as_str).map(str::to_string),
-                claim_id: unsigned.get("claimId").and_then(Value::as_str).map(str::to_string),
-                permit_id: unsigned.get("permitId").and_then(Value::as_str).map(str::to_string),
-                operation_id: unsigned.get("operationId").and_then(Value::as_str).map(str::to_string),
-                peer_device_id: unsigned.get("peerDeviceId").and_then(Value::as_str).map(str::to_string),
-                request_digest: unsigned.get("requestDigest").and_then(Value::as_str).map(str::to_string),
-                target_digest: unsigned.get("targetDigest").and_then(Value::as_str).map(str::to_string),
+                nonce: unsigned
+                    .get("nonce")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                bootstrap_id: unsigned
+                    .get("bootstrapId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                endpoint_pin_ref: unsigned
+                    .get("endpointPinRef")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                claim_id: unsigned
+                    .get("claimId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                permit_id: unsigned
+                    .get("permitId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                operation_id: unsigned
+                    .get("operationId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                peer_device_id: unsigned
+                    .get("peerDeviceId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                request_digest: unsigned
+                    .get("requestDigest")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                target_digest: unsigned
+                    .get("targetDigest")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 signature: String::new(),
             };
             account_device_authority_transcript(&p)
         };
         let signature = b64u_encode(&(self.signer)(transcript.as_bytes())?);
         Ok(AccountDeviceAuthorityProof {
-            purpose: unsigned.get("purpose").and_then(Value::as_str).unwrap_or("").to_string(),
+            purpose: unsigned
+                .get("purpose")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             tenant_id: self.tenant_id.clone(),
             route_id: self.route_id.clone(),
             device_id: self.device_id.clone(),
-            nonce: unsigned.get("nonce").and_then(Value::as_str).unwrap_or("").to_string(),
-            bootstrap_id: unsigned.get("bootstrapId").and_then(Value::as_str).map(str::to_string),
-            endpoint_pin_ref: unsigned.get("endpointPinRef").and_then(Value::as_str).map(str::to_string),
-            claim_id: unsigned.get("claimId").and_then(Value::as_str).map(str::to_string),
-            permit_id: unsigned.get("permitId").and_then(Value::as_str).map(str::to_string),
-            operation_id: unsigned.get("operationId").and_then(Value::as_str).map(str::to_string),
-            peer_device_id: unsigned.get("peerDeviceId").and_then(Value::as_str).map(str::to_string),
-            request_digest: unsigned.get("requestDigest").and_then(Value::as_str).map(str::to_string),
-            target_digest: unsigned.get("targetDigest").and_then(Value::as_str).map(str::to_string),
+            nonce: unsigned
+                .get("nonce")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            bootstrap_id: unsigned
+                .get("bootstrapId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            endpoint_pin_ref: unsigned
+                .get("endpointPinRef")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            claim_id: unsigned
+                .get("claimId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            permit_id: unsigned
+                .get("permitId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            operation_id: unsigned
+                .get("operationId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            peer_device_id: unsigned
+                .get("peerDeviceId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            request_digest: unsigned
+                .get("requestDigest")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            target_digest: unsigned
+                .get("targetDigest")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             signature,
         })
     }
@@ -337,45 +429,71 @@ impl EndpointAuthorityClient {
                 .header("CF-Access-Client-Secret", &token.client_secret),
             None => request,
         };
-        let response = request
-            .send_json(body)
-            .map_err(|_| authority_error("account_authority_unavailable", "Account authority could not be reached."))?;
+        let response = request.send_json(body).map_err(|_| {
+            authority_error(
+                "account_authority_unavailable",
+                "Account authority could not be reached.",
+            )
+        })?;
         let status = response.status().as_u16();
         let text = response
             .into_body()
             .with_config()
             .limit(MAX_RESPONSE_BYTES)
             .read_to_string()
-            .map_err(|_| authority_error("account_authority_response_invalid", "Account authority returned an invalid response."))?;
-        let parsed: Value = serde_json::from_str(&text)
-            .map_err(|_| authority_error("account_authority_response_invalid", "Account authority returned an invalid response."))?;
+            .map_err(|_| {
+                authority_error(
+                    "account_authority_response_invalid",
+                    "Account authority returned an invalid response.",
+                )
+            })?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|_| {
+            authority_error(
+                "account_authority_response_invalid",
+                "Account authority returned an invalid response.",
+            )
+        })?;
         if !(200..300).contains(&status) {
             let code = parsed
                 .get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(|c| c.as_str())
                 .unwrap_or("account_authority_refused");
-            return Err(authority_error(code, "Account authority refused the endpoint request."));
+            return Err(authority_error(
+                code,
+                "Account authority refused the endpoint request.",
+            ));
         }
         Ok(parsed)
     }
 
     /// `currentBinding` — fail-closed `None` when the account does not match.
-    pub fn current_binding(&self, account_id: &str, peer_device_id: &str) -> Result<Option<AccountAuthorityBinding>> {
+    pub fn current_binding(
+        &self,
+        account_id: &str,
+        peer_device_id: &str,
+    ) -> Result<Option<AccountAuthorityBinding>> {
         let proof = self.proof(&json!({
             "purpose": "current_binding",
             "nonce": Self::fresh_nonce(),
             "peerDeviceId": peer_device_id,
         }))?;
-        let value = self.post(&routes::device_current_binding(), &json!({
-            "peerDeviceId": peer_device_id,
-            "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
-        }))?;
+        let value = self.post(
+            &routes::device_current_binding(),
+            &json!({
+                "peerDeviceId": peer_device_id,
+                "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
+            }),
+        )?;
         if !is_current_binding_response(&value) {
             return Ok(None);
         }
-        let parsed: CurrentBindingResponse = serde_json::from_value(value)
-            .map_err(|_| authority_error("account_authority_response_invalid", "Account authority returned an invalid current-binding response."))?;
+        let parsed: CurrentBindingResponse = serde_json::from_value(value).map_err(|_| {
+            authority_error(
+                "account_authority_response_invalid",
+                "Account authority returned an invalid current-binding response.",
+            )
+        })?;
         if parsed.account.account_id != account_id {
             return Ok(None);
         }
@@ -383,21 +501,34 @@ impl EndpointAuthorityClient {
     }
 
     /// `currentDeviceAuthorization` — full response, fail-closed on shape.
-    pub fn current_device_authorization(&self, peer_device_id: &str) -> Result<CurrentBindingResponse> {
+    pub fn current_device_authorization(
+        &self,
+        peer_device_id: &str,
+    ) -> Result<CurrentBindingResponse> {
         let proof = self.proof(&json!({
             "purpose": "current_binding",
             "nonce": Self::fresh_nonce(),
             "peerDeviceId": peer_device_id,
         }))?;
-        let value = self.post(&routes::device_current_binding(), &json!({
-            "peerDeviceId": peer_device_id,
-            "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
-        }))?;
+        let value = self.post(
+            &routes::device_current_binding(),
+            &json!({
+                "peerDeviceId": peer_device_id,
+                "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
+            }),
+        )?;
         if !is_current_binding_response(&value) {
-            return Err(authority_error("account_authority_response_invalid", "Account authority returned an invalid current-binding response."));
+            return Err(authority_error(
+                "account_authority_response_invalid",
+                "Account authority returned an invalid current-binding response.",
+            ));
         }
-        serde_json::from_value(value)
-            .map_err(|_| authority_error("account_authority_response_invalid", "Account authority returned an invalid current-binding response."))
+        serde_json::from_value(value).map_err(|_| {
+            authority_error(
+                "account_authority_response_invalid",
+                "Account authority returned an invalid current-binding response.",
+            )
+        })
     }
 
     /// `managedRoute` — the canonical route owner row for this endpoint key.
@@ -406,15 +537,21 @@ impl EndpointAuthorityClient {
             "purpose": "managed_route",
             "nonce": Self::fresh_nonce(),
         }))?;
-        let value = self.post(&routes::device_managed_route(), &json!({
-            "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
-        }))?;
+        let value = self.post(
+            &routes::device_managed_route(),
+            &json!({
+                "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
+            }),
+        )?;
         let route = value.get("managedRoute").cloned().unwrap_or(Value::Null);
         if !is_managed_route(&route) {
             return Ok(None);
         }
         serde_json::from_value(route).map(Some).map_err(|_| {
-            authority_error("account_authority_response_invalid", "Account authority returned an invalid managed-route response.")
+            authority_error(
+                "account_authority_response_invalid",
+                "Account authority returned an invalid managed-route response.",
+            )
         })
     }
 
@@ -425,10 +562,13 @@ impl EndpointAuthorityClient {
             "nonce": Self::fresh_nonce(),
             "bootstrapId": bootstrap_id,
         }))?;
-        let value = self.post(&routes::device_pending_pairing_inspect(), &json!({
-            "bootstrapId": bootstrap_id,
-            "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
-        }))?;
+        let value = self.post(
+            &routes::device_pending_pairing_inspect(),
+            &json!({
+                "bootstrapId": bootstrap_id,
+                "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
+            }),
+        )?;
         if value.is_null() {
             return Ok(None);
         }
@@ -436,23 +576,33 @@ impl EndpointAuthorityClient {
             return Ok(None);
         }
         serde_json::from_value(value).map(Some).map_err(|_| {
-            authority_error("account_authority_response_invalid", "Account authority returned an invalid pending-pairing response.")
+            authority_error(
+                "account_authority_response_invalid",
+                "Account authority returned an invalid pending-pairing response.",
+            )
         })
     }
 
     /// `publishPairingTarget`.
-    pub fn publish_pairing_target(&self, bootstrap_id: &str, target: &AccountActionTarget) -> Result<Option<PendingPairing>> {
+    pub fn publish_pairing_target(
+        &self,
+        bootstrap_id: &str,
+        target: &AccountActionTarget,
+    ) -> Result<Option<PendingPairing>> {
         let proof = self.proof(&json!({
             "purpose": "publish_pairing_target",
             "nonce": Self::fresh_nonce(),
             "bootstrapId": bootstrap_id,
             "targetDigest": target_digest(target),
         }))?;
-        let value = self.post(&routes::device_pairing_target_publish(), &json!({
-            "bootstrapId": bootstrap_id,
-            "target": serde_json::to_value(target).unwrap_or(Value::Null),
-            "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
-        }))?;
+        let value = self.post(
+            &routes::device_pairing_target_publish(),
+            &json!({
+                "bootstrapId": bootstrap_id,
+                "target": serde_json::to_value(target).unwrap_or(Value::Null),
+                "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
+            }),
+        )?;
         if value.is_null() {
             return Ok(None);
         }
@@ -460,7 +610,10 @@ impl EndpointAuthorityClient {
             return Ok(None);
         }
         serde_json::from_value(value).map(Some).map_err(|_| {
-            authority_error("account_authority_response_invalid", "Account authority returned an invalid pending-pairing response.")
+            authority_error(
+                "account_authority_response_invalid",
+                "Account authority returned an invalid pending-pairing response.",
+            )
         })
     }
 
@@ -474,7 +627,9 @@ impl EndpointAuthorityClient {
         bootstrap_id: Option<&str>,
     ) -> Result<StepUpInspection> {
         if !is_account_step_up_permit_id(permit_id) {
-            return Ok(StepUpInspection::Invalid { reason: "permit_missing".into() });
+            return Ok(StepUpInspection::Invalid {
+                reason: "permit_missing".into(),
+            });
         }
         let mut unsigned = json!({
             "purpose": "inspect_step_up",
@@ -486,16 +641,22 @@ impl EndpointAuthorityClient {
             unsigned["bootstrapId"] = Value::from(id);
         }
         let proof = self.proof(&unsigned)?;
-        let value = self.post(&routes::device_step_up_inspect(), &json!({
-            "account": serde_json::to_value(account).unwrap_or(Value::Null),
-            "permitId": permit_id,
-            "purpose": purpose,
-            "target": serde_json::to_value(target).unwrap_or(Value::Null),
-            "bootstrapId": bootstrap_id,
-            "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
-        }))?;
+        let value = self.post(
+            &routes::device_step_up_inspect(),
+            &json!({
+                "account": serde_json::to_value(account).unwrap_or(Value::Null),
+                "permitId": permit_id,
+                "purpose": purpose,
+                "target": serde_json::to_value(target).unwrap_or(Value::Null),
+                "bootstrapId": bootstrap_id,
+                "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
+            }),
+        )?;
         parse_step_up_inspection(&value).ok_or_else(|| {
-            authority_error("account_authority_response_invalid", "Account authority returned an invalid step-up decision.")
+            authority_error(
+                "account_authority_response_invalid",
+                "Account authority returned an invalid step-up decision.",
+            )
         })
     }
 
@@ -510,7 +671,9 @@ impl EndpointAuthorityClient {
         operation_id: &str,
     ) -> Result<StepUpConsume> {
         if !is_account_step_up_permit_id(permit_id) {
-            return Ok(StepUpConsume::Refused { reason: "permit_missing".into() });
+            return Ok(StepUpConsume::Refused {
+                reason: "permit_missing".into(),
+            });
         }
         let mut unsigned = json!({
             "purpose": "consume_step_up",
@@ -523,15 +686,18 @@ impl EndpointAuthorityClient {
             unsigned["bootstrapId"] = Value::from(id);
         }
         let proof = self.proof(&unsigned)?;
-        let value = self.post(&routes::device_step_up_consume(), &json!({
-            "account": serde_json::to_value(account).unwrap_or(Value::Null),
-            "permitId": permit_id,
-            "purpose": purpose,
-            "target": serde_json::to_value(target).unwrap_or(Value::Null),
-            "bootstrapId": bootstrap_id,
-            "operationId": operation_id,
-            "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
-        }))?;
+        let value = self.post(
+            &routes::device_step_up_consume(),
+            &json!({
+                "account": serde_json::to_value(account).unwrap_or(Value::Null),
+                "permitId": permit_id,
+                "purpose": purpose,
+                "target": serde_json::to_value(target).unwrap_or(Value::Null),
+                "bootstrapId": bootstrap_id,
+                "operationId": operation_id,
+                "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
+            }),
+        )?;
         Ok(parse_step_up_consume(&value))
     }
 
@@ -550,18 +716,27 @@ impl EndpointAuthorityClient {
             "operationId": operation_id,
             "targetDigest": target_digest(target),
         }))?;
-        let value = self.post(&routes::device_pairing_complete(), &json!({
-            "account": serde_json::to_value(account).unwrap_or(Value::Null),
-            "bootstrapId": bootstrap_id,
-            "operationId": operation_id,
-            "target": serde_json::to_value(target).unwrap_or(Value::Null),
-            "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
-        }))?;
+        let value = self.post(
+            &routes::device_pairing_complete(),
+            &json!({
+                "account": serde_json::to_value(account).unwrap_or(Value::Null),
+                "bootstrapId": bootstrap_id,
+                "operationId": operation_id,
+                "target": serde_json::to_value(target).unwrap_or(Value::Null),
+                "proof": serde_json::to_value(&proof).unwrap_or(Value::Null),
+            }),
+        )?;
         let completed = value.get("completed").and_then(Value::as_bool);
         let relay_active = value.get("relayAdmissionActive").and_then(Value::as_bool);
         match (completed, relay_active) {
-            (Some(c), Some(r)) => Ok(PairingCompletion { completed: c, relay_admission_active: r }),
-            _ => Ok(PairingCompletion { completed: false, relay_admission_active: false }),
+            (Some(c), Some(r)) => Ok(PairingCompletion {
+                completed: c,
+                relay_admission_active: r,
+            }),
+            _ => Ok(PairingCompletion {
+                completed: false,
+                relay_admission_active: false,
+            }),
         }
     }
 
@@ -599,14 +774,17 @@ impl EndpointAuthorityClient {
         endpoint_pin_ref: &str,
         desktop_proof: &Value,
     ) -> Result<Value> {
-        self.post(&routes::device_endpoint_claim_prepare(), &json!({
-            "routeId": self.route_id,
-            "endpointDeviceId": self.device_id,
-            "endpointPublicKey": endpoint_public_key,
-            "endpointPinRef": endpoint_pin_ref,
-            "mode": "personal",
-            "desktopProof": desktop_proof,
-        }))
+        self.post(
+            &routes::device_endpoint_claim_prepare(),
+            &json!({
+                "routeId": self.route_id,
+                "endpointDeviceId": self.device_id,
+                "endpointPublicKey": endpoint_public_key,
+                "endpointPinRef": endpoint_pin_ref,
+                "mode": "personal",
+                "desktopProof": desktop_proof,
+            }),
+        )
     }
 
     /// `device/endpoints/claim/complete`.
@@ -618,13 +796,16 @@ impl EndpointAuthorityClient {
         endpoint_proof: &AccountDeviceAuthorityProof,
         desktop_proof: &Value,
     ) -> Result<Value> {
-        self.post(&routes::device_endpoint_claim_complete(), &json!({
-            "claimId": claim_id,
-            "permitId": permit_id,
-            "operationId": operation_id,
-            "endpointProof": serde_json::to_value(endpoint_proof).unwrap_or(Value::Null),
-            "desktopProof": desktop_proof,
-        }))
+        self.post(
+            &routes::device_endpoint_claim_complete(),
+            &json!({
+                "claimId": claim_id,
+                "permitId": permit_id,
+                "operationId": operation_id,
+                "endpointProof": serde_json::to_value(endpoint_proof).unwrap_or(Value::Null),
+                "desktopProof": desktop_proof,
+            }),
+        )
     }
 }
 

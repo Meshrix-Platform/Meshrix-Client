@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WORKSPACE_DIR = path.resolve(SCRIPT_DIR, "..");
-const REPOSITORY_DIR = path.resolve(WORKSPACE_DIR, "../..");
+const REPOSITORY_DIR = WORKSPACE_DIR;
 const CARGO_MANIFEST = path.join(WORKSPACE_DIR, "Cargo.toml");
 const README_TEMPLATE = path.join(WORKSPACE_DIR, "packaging", "macos", "README.md");
 const FONT_LICENSE = path.join(WORKSPACE_DIR, "crates", "entry-gui", "assets", "fonts", "INTER-LICENSE.txt");
@@ -59,7 +59,7 @@ export function linkedLibraryEntries(loadCommands, binaryPath) {
 function usage() {
   return [
     "Usage:",
-    "  node apps/entry-native/tools/package-macos.mjs --input-dir <build-output> --output-dir <archive-output>",
+    "  node tools/package-macos.mjs --input-dir <build-output> --output-dir <archive-output>",
     "",
     "The input directory must contain build-manifest.json from build-macos.mjs.",
     "Packaging requires lipo, otool and vtool from the host Xcode command-line tools."

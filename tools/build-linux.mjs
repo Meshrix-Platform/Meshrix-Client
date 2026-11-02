@@ -24,7 +24,7 @@ import { loadNativeReleaseConfig, nativeTargets } from "./native-release-config.
 const scriptPath = fileURLToPath(import.meta.url);
 const toolsDir = path.dirname(scriptPath);
 const nativeDir = path.resolve(toolsDir, "..");
-const repoRoot = path.resolve(nativeDir, "../..");
+const repoRoot = nativeDir;
 const targetRoot = path.join(nativeDir, "target");
 const buildRoot = path.join(targetRoot, "linux-build");
 const cargoHome = path.join(buildRoot, "public-cargo-home");
@@ -52,7 +52,7 @@ function printHelp() {
     [
       "Build the Meshrix Entry Linux CLI/TUI and GUI binaries for x86_64 and aarch64.",
       "",
-      "Usage: node apps/entry-native/tools/build-linux.mjs [--host]",
+      "Usage: node tools/build-linux.mjs [--host]",
       "",
       "--host builds both binaries for the current Linux GNU host using public locked",
       "dependencies. Requires Rust/Cargo, a C compiler, protoc and GUI development",
@@ -60,7 +60,7 @@ function printHelp() {
       "dist/linux-host; these are host-linked outputs, NOT portable release archives.",
       "",
       "Without --host, the command uses the local Linux Docker builder and writes",
-      "build-manifest.json plus the four binaries under apps/entry-native/dist/linux.",
+      "build-manifest.json plus the four binaries under dist/linux.",
       "Packaging is separate. The Docker daemon must be local and Linux on either",
       "aarch64 or x86_64; the builder image follows the daemon's native architecture.",
       "Both modes consume the same public registry dependencies and committed Cargo.lock.",
@@ -235,7 +235,7 @@ cd /tmp
 // code, so it is the single phase that may use the container's network.
 export function fetchCommand(jobs) {
   return `${containerEnvironment(jobs)}
-cargo fetch --manifest-path /workspace/apps/entry-native/Cargo.toml --locked
+cargo fetch --manifest-path /workspace/Cargo.toml --locked
 `;
 }
 
@@ -244,7 +244,7 @@ cargo fetch --manifest-path /workspace/apps/entry-native/Cargo.toml --locked
 // dependency code cannot fetch new inputs or transmit staged contents.
 export function builderCommand(jobs, hostArch) {
   const cargoBuild = (target) =>
-    `cargo zigbuild --manifest-path /workspace/apps/entry-native/Cargo.toml -p ${target.packageName} --release --locked --offline --target ${target.buildTarget}`;
+    `cargo zigbuild --manifest-path /workspace/Cargo.toml -p ${target.packageName} --release --locked --offline --target ${target.buildTarget}`;
   const buildOrder = [
     targetMatrix.find((target) => target.component === "cli-tui" && target.arch === "aarch64"),
     targetMatrix.find((target) => target.component === "cli-tui" && target.arch === "x86_64"),
@@ -260,7 +260,7 @@ export function builderCommand(jobs, hostArch) {
   });
 
   return `${containerEnvironment(jobs)}
-cargo metadata --manifest-path /workspace/apps/entry-native/Cargo.toml --locked --offline --format-version 1 > /build-state/public-dependencies.json
+cargo metadata --manifest-path /workspace/Cargo.toml --locked --offline --format-version 1 > /build-state/public-dependencies.json
 ${commands.join("\n")}
 `;
 }
@@ -269,7 +269,7 @@ ${commands.join("\n")}
 // Mounting the full working tree would let third-party build code read
 // ignored files, other lanes and any local-only data present in the
 // checkout. The macOS builder stages the shared `assets/` tree the same way.
-export async function stageWorkspace(stageDir, pathspec = ["apps/entry-native"], rootDir = repoRoot) {
+export async function stageWorkspace(stageDir, pathspec = ["."], rootDir = repoRoot) {
   const realRoot = await realpath(rootDir);
   const listing = await capture("git", ["ls-files", "-z", "--", ...pathspec], { cwd: rootDir });
   for (const relative of listing.split("\0").filter(Boolean)) {
@@ -588,7 +588,7 @@ function hostSandboxCommand({ stageDir, stateDir, jobs, rustTarget, toolchainDir
     "--setenv", "TMPDIR", "/tmp",
     "--setenv", "PATH", `${pathDirs.join(":")}:/usr/local/bin:/usr/bin:/bin`,
     "--setenv", "CARGO_BUILD_JOBS", jobs,
-    "--chdir", "/workspace/apps/entry-native",
+    "--chdir", "/workspace",
     "--",
     "cargo", "build", "--release", "--locked", "--offline", "--bins", "--target", rustTarget,
   ];

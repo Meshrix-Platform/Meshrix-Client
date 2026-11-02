@@ -69,7 +69,9 @@ pub fn canonical_json_of<T: serde::Serialize>(value: &T) -> crate::Result<String
 /// Build a `serde_json::Map` whose iteration order follows canonical key order.
 /// serde_json preserves insertion order by default (with `preserve_order`),
 /// so callers constructing wire objects should insert keys in sorted order.
-pub fn sorted_map(pairs: impl IntoIterator<Item = (impl Into<String>, Value)>) -> Map<String, Value> {
+pub fn sorted_map(
+    pairs: impl IntoIterator<Item = (impl Into<String>, Value)>,
+) -> Map<String, Value> {
     let mut items: Vec<(String, Value)> = pairs.into_iter().map(|(k, v)| (k.into(), v)).collect();
     items.sort_by(|a, b| {
         let av: Vec<u16> = a.0.encode_utf16().collect();
@@ -87,7 +89,10 @@ mod tests {
     #[test]
     fn sorts_keys_recursively() {
         let v = json!({"b":1,"a":{"d":2,"c":3},"z":[{"y":1,"x":2}]});
-        assert_eq!(canonical_json(&v), r#"{"a":{"c":3,"d":2},"b":1,"z":[{"x":2,"y":1}]}"#);
+        assert_eq!(
+            canonical_json(&v),
+            r#"{"a":{"c":3,"d":2},"b":1,"z":[{"x":2,"y":1}]}"#
+        );
     }
 
     #[test]

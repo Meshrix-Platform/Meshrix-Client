@@ -1,14 +1,35 @@
-# Meshrix Entry — native client
+# Meshrix Client — native client workspace
 
-The maintained Meshrix Entry client is Rust-native: one workspace and three
-crates provide the core library, CLI/TUI and egui desktop app. The native
-client uses A4AA for Agent adaptation and AwP for behavior profiles.
+The maintained Meshrix Entry client is Rust-native: one workspace and four
+crates provide the core library, the embeddable SDK, the CLI/TUI and the
+egui desktop app. The native client uses A4AA for Agent adaptation and AwP
+for behavior profiles. This repository is the client's standalone home —
+it was extracted from the Meshrix.js monorepo's `apps/entry-native` tree
+with its history intact; the wire-contract source of truth remains
+`packages/contracts` in [Meshrix.js](https://github.com/Meshrix-Platform/Meshrix.js).
 
 | Crate | Binary | Purpose |
 |---|---|---|
 | `meshrix-entry-core` | (lib) | Identity, custody, recovery, pairing, relay sessions, account client, MCP bridge, A4AA/AwP Agent runtime |
+| `meshrix-client` | (lib) | Embeddable SDK for headless consumers: `enroll_device`, `MeshrixClient::open/invoke/query/close` — governed-operation invocation without product internals |
 | `meshrix-entry-cli` | `meshrix-entry` | clap CLI + ratatui TUI dashboard |
 | `meshrix-entry-gui` | `meshrix-entry-gui` | egui desktop shell (account, pairing, connections, recovery, events) |
+
+## SDK surface
+
+```rust
+let enrolled = meshrix_client::enroll_device(&custody, None)?;
+// → hand enrolled.registration_record() to your registration ceremony;
+//   it returns the ClientConfig fields (relay, route, admission…).
+let client = meshrix_client::MeshrixClient::open(config).await?;
+let outcome = client.invoke("release.intent", serde_json::json!({...})).await?;
+let ledger = client.query(&operation_id).await?;   // after reconnect/ambiguity
+client.close("done");
+```
+
+`invoke` is deliberately the whole business surface: operation names and
+payloads belong to the embedder, while enrollment, custody, admission,
+correlation and operation recovery stay inside the client stack.
 
 ## Build
 
@@ -30,9 +51,9 @@ CLI/TUI and GUI from public locked dependencies, without Docker or sibling
 source repositories:
 
 ```sh
-node apps/entry-native/tools/build-linux.mjs --host
-# → apps/entry-native/dist/linux-host/meshrix-entry
-# → apps/entry-native/dist/linux-host/meshrix-entry-gui
+node tools/build-linux.mjs --host
+# → dist/linux-host/meshrix-entry
+# → dist/linux-host/meshrix-entry-gui
 ```
 
 Install a native GNU Rust/Cargo toolchain, a C compiler, Protobuf `protoc`
@@ -68,10 +89,10 @@ integrated native workspace. Packaging is a separate step that consumes the
 build manifest rather than guessing Cargo output paths:
 
 ```sh
-node apps/entry-native/tools/build-linux.mjs
-node apps/entry-native/tools/package-linux.mjs \
-  --input-dir apps/entry-native/dist/linux \
-  --output-dir apps/entry-native/dist/linux/packages
+node tools/build-linux.mjs
+node tools/package-linux.mjs \
+  --input-dir dist/linux \
+  --output-dir dist/linux/packages
 ```
 
 The CLI/TUI artifacts target musl for x86_64 and aarch64. GUI artifacts target
@@ -106,10 +127,10 @@ local macOS host (aarch64 or x86_64) and cross-compiles the other
 architecture through the installed Rust targets:
 
 ```sh
-node apps/entry-native/tools/build-macos.mjs
-node apps/entry-native/tools/package-macos.mjs \
-  --input-dir apps/entry-native/dist/macos \
-  --output-dir apps/entry-native/dist/macos/packages
+node tools/build-macos.mjs
+node tools/package-macos.mjs \
+  --input-dir dist/macos \
+  --output-dir dist/macos/packages
 ```
 
 Both artifacts are thin single-architecture Mach-O executables linked only
@@ -126,7 +147,7 @@ references are recorded per archive by the macOS artifact verification.
 From the repository root, run the native workspace checks independently:
 
 ```sh
-cargo test --manifest-path apps/entry-native/Cargo.toml --workspace --all-targets --locked --no-fail-fast
+cargo test --manifest-path Cargo.toml --workspace --all-targets --locked --no-fail-fast
 ```
 
 ## Environment

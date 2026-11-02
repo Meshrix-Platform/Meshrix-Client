@@ -53,7 +53,10 @@ pub struct HttpsVaultTransport {
 impl HttpsVaultTransport {
     pub fn new(base_url: &str) -> Result<Self> {
         let normalized = base_url.trim_end_matches('/');
-        if !normalized.starts_with("https://") && !normalized.starts_with("http://127.0.0.1") && !normalized.starts_with("http://localhost") {
+        if !normalized.starts_with("https://")
+            && !normalized.starts_with("http://127.0.0.1")
+            && !normalized.starts_with("http://localhost")
+        {
             return Err(entry_error(
                 "vault_transport_error",
                 "The vault service URL must be HTTPS (loopback HTTP allowed for fixtures).",
@@ -80,13 +83,15 @@ impl VaultTransport for HttpsVaultTransport {
             .content_type("application/json")
             .send_json(message)
             .map_err(|e| {
-                entry_error("vault_transport_error", "Vault request could not be completed.")
-                    .caused_by(e)
+                entry_error(
+                    "vault_transport_error",
+                    "Vault request could not be completed.",
+                )
+                .caused_by(e)
             })?;
-        let body_text = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| entry_error("vault_transport_error", "Vault response could not be read.").caused_by(e))?;
+        let body_text = response.body_mut().read_to_string().map_err(|e| {
+            entry_error("vault_transport_error", "Vault response could not be read.").caused_by(e)
+        })?;
         let status = response.status().as_u16();
         let body = if body_text.is_empty() {
             Value::Null
@@ -116,14 +121,19 @@ impl<T: VaultTransport> RecoveryVaultClient<T> {
 
     /// Fetch the committed snapshot using only recovery-key possession — no
     /// device credential, session or account login is involved.
-    pub fn fetch_snapshot(&self, vault_id: &str, recovery_key: &VaultSigningMaterial) -> Result<VaultFetchOutcome> {
+    pub fn fetch_snapshot(
+        &self,
+        vault_id: &str,
+        recovery_key: &VaultSigningMaterial,
+    ) -> Result<VaultFetchOutcome> {
         let nonce = (self.nonce_factory)();
         let issued_at = Self::issued_now();
-        let signature = b64u_encode(
-            &recovery_key
-                .keypair
-                .sign(&vault_fetch_transcript(vault_id, recovery_key.key_id, &nonce, &issued_at)),
-        );
+        let signature = b64u_encode(&recovery_key.keypair.sign(&vault_fetch_transcript(
+            vault_id,
+            recovery_key.key_id,
+            &nonce,
+            &issued_at,
+        )));
         let fetch_proof = json!({
             "keyId": recovery_key.key_id,
             "nonce": nonce,
@@ -185,7 +195,8 @@ impl<T: VaultTransport> RecoveryVaultClient<T> {
             "snapshotDigest": snapshot_digest,
             "signature": signature,
         });
-        let message = create_vault_write(vault_id, expected_revision, snapshot.clone(), &write_auth);
+        let message =
+            create_vault_write(vault_id, expected_revision, snapshot.clone(), &write_auth);
         let (status, body) = self.transport.post(vault_id, &message)?;
         if status == 429 || status == 503 {
             return Ok(VaultWriteOutcome::Refused { retryable: true });
@@ -196,7 +207,11 @@ impl<T: VaultTransport> RecoveryVaultClient<T> {
                 committed_revision,
                 ..
             }) if id == vault_id => {
-                if !vault_write_committed(expected_revision, &parse_vault_write_result(&body).unwrap(), vault_id) {
+                if !vault_write_committed(
+                    expected_revision,
+                    &parse_vault_write_result(&body).unwrap(),
+                    vault_id,
+                ) {
                     return Ok(VaultWriteOutcome::InvalidResponse);
                 }
                 Ok(VaultWriteOutcome::Committed { committed_revision })

@@ -77,7 +77,10 @@ pub struct FrameIo {
 /// Create the (io, handle, outbound-drain) triple. `outbound` receives raw
 /// TLS record bytes — one send per AsyncWrite call — the actor encodes them
 /// as base64url frame payloads.
-pub fn frame_io(max_buffered: usize, outbound_capacity: usize) -> (FrameIo, FrameIoHandle, mpsc::Receiver<Vec<u8>>) {
+pub fn frame_io(
+    max_buffered: usize,
+    outbound_capacity: usize,
+) -> (FrameIo, FrameIoHandle, mpsc::Receiver<Vec<u8>>) {
     let shared = Arc::new(Mutex::new(Shared {
         inbound: VecDeque::new(),
         inbound_bytes: 0,
@@ -86,18 +89,28 @@ pub fn frame_io(max_buffered: usize, outbound_capacity: usize) -> (FrameIo, Fram
     }));
     let (outbound_tx, outbound_rx) = mpsc::channel(outbound_capacity.max(8));
     (
-        FrameIo { shared: shared.clone(), outbound: PollSender::new(outbound_tx) },
-        FrameIoHandle { shared, max_buffered },
+        FrameIo {
+            shared: shared.clone(),
+            outbound: PollSender::new(outbound_tx),
+        },
+        FrameIoHandle {
+            shared,
+            max_buffered,
+        },
         outbound_rx,
     )
 }
 
 pub fn frame_io_default() -> (FrameIo, FrameIoHandle, mpsc::Receiver<Vec<u8>>) {
-    frame_io(limits::MAX_OUTSTANDING_BYTES as usize, 256)
+    frame_io(limits::MAX_OUTSTANDING_BYTES, 256)
 }
 
 impl AsyncRead for FrameIo {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         let mut shared = self.shared.lock().unwrap();
         if shared.inbound_bytes > 0 {
             let n = shared.inbound_bytes.min(buf.remaining());
@@ -118,20 +131,33 @@ impl AsyncRead for FrameIo {
 }
 
 impl AsyncWrite for FrameIo {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         if this.shared.lock().unwrap().closed {
-            return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay frame stream closed")));
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "relay frame stream closed",
+            )));
         }
         match this.outbound.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
                 let n = buf.len();
                 match this.outbound.send_item(buf.to_vec()) {
                     Ok(()) => Poll::Ready(Ok(n)),
-                    Err(_) => Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay frame sink closed"))),
+                    Err(_) => Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "relay frame sink closed",
+                    ))),
                 }
             }
-            Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay frame sink closed"))),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "relay frame sink closed",
+            ))),
             Poll::Pending => Poll::Pending,
         }
     }

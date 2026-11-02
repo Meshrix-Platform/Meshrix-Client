@@ -183,7 +183,7 @@ pub fn ellipsize(ui: &Ui, text: &str, role: Role, max_width: f32) -> String {
     let chars: Vec<char> = text.chars().collect();
     let (mut lo, mut hi) = (0usize, chars.len());
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if fits(&chars[..mid].iter().collect::<String>()) <= budget {
             lo = mid;
         } else {
@@ -548,7 +548,10 @@ pub fn paint_icon(p: &egui::Painter, kind: Icon, center: Pos2, size: f32, color:
             let pin = size * 0.15;
             for d in [-size * 0.15, size * 0.15] {
                 p.line_segment(
-                    [Pos2::new(c.x + d, r.top() - pin), Pos2::new(c.x + d, r.top())],
+                    [
+                        Pos2::new(c.x + d, r.top() - pin),
+                        Pos2::new(c.x + d, r.top()),
+                    ],
                     s,
                 );
                 p.line_segment(
@@ -559,7 +562,10 @@ pub fn paint_icon(p: &egui::Painter, kind: Icon, center: Pos2, size: f32, color:
                     s,
                 );
                 p.line_segment(
-                    [Pos2::new(r.left() - pin, c.y + d), Pos2::new(r.left(), c.y + d)],
+                    [
+                        Pos2::new(r.left() - pin, c.y + d),
+                        Pos2::new(r.left(), c.y + d),
+                    ],
                     s,
                 );
                 p.line_segment(
@@ -637,7 +643,11 @@ pub fn paint_icon(p: &egui::Painter, kind: Icon, center: Pos2, size: f32, color:
 
 /// Square glyph button for toolbars and section headers.
 pub fn iconbtn(ui: &mut Ui, t: &Tokens, kind: Icon, enabled: bool) -> Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), sense);
     if enabled && resp.hovered() {
         let fill = if ui.input(|i| i.pointer.primary_down()) {
@@ -701,7 +711,11 @@ pub fn srow(
                 i,
                 Pos2::new(x + 6.5, cy),
                 13.0,
-                if selected { t.accent } else { t.secondary_label },
+                if selected {
+                    t.accent
+                } else {
+                    t.secondary_label
+                },
             );
             x += 22.0;
         }
@@ -712,12 +726,15 @@ pub fn srow(
     // The title must yield to the right-aligned tail and stop at the row
     // edge — measure and tail-elide instead of letting paint run past the
     // clip rect.
-    let title_budget =
-        (rect.right() - 10.0 - galley.size().x - dot_w - 8.0 - x).max(24.0);
+    let title_budget = (rect.right() - 10.0 - galley.size().x - dot_w - 8.0 - x).max(24.0);
     let title = ellipsize(
         ui,
         title,
-        if selected { Role::Headline } else { Role::BodyMedium },
+        if selected {
+            Role::Headline
+        } else {
+            Role::BodyMedium
+        },
         title_budget,
     );
     p.text(
@@ -744,20 +761,22 @@ pub fn srow(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.widget_info(|| {
-        WidgetInfo::labeled(WidgetType::SelectableLabel, selected, title.clone())
-    });
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::SelectableLabel, selected, title.clone()));
     resp
 }
 
 /// Text-only accent action used in group headers and row footers.
 pub fn link_btn(ui: &mut Ui, t: &Tokens, text: &str, enabled: bool) -> Response {
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), Role::Footnote.font(), t.accent));
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) =
-        ui.allocate_exact_size(galley.size() + Vec2::new(10.0, 4.0), sense);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(10.0, 4.0), sense);
     if enabled && resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), t.accent_soft);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), t.accent_soft);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     ui.painter().galley(

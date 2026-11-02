@@ -88,9 +88,19 @@ fn parse_connection(value: &Value) -> Option<BundleConnection> {
     if !has_exact_keys(
         value,
         &[
-            "admissionGeneration", "connectionId", "displayLabel", "endpointSpkiPin", "mode",
-            "principalRef", "recoveryAuthority", "relayService", "revocationRevision", "routeId",
-            "tenantId", "trustGeneration", "vaultId",
+            "admissionGeneration",
+            "connectionId",
+            "displayLabel",
+            "endpointSpkiPin",
+            "mode",
+            "principalRef",
+            "recoveryAuthority",
+            "relayService",
+            "revocationRevision",
+            "routeId",
+            "tenantId",
+            "trustGeneration",
+            "vaultId",
         ],
     ) {
         return None;
@@ -122,7 +132,12 @@ pub fn parse_entry_recovery_bundle(value: &Value) -> Option<EntryRecoveryBundle>
     if !has_exact_keys(
         value,
         &[
-            "connections", "createdAt", "displayLabel", "kind", "pairingPreferences", "profileRef",
+            "connections",
+            "createdAt",
+            "displayLabel",
+            "kind",
+            "pairingPreferences",
+            "profileRef",
             "schemaVersion",
         ],
     ) {
@@ -199,7 +214,10 @@ pub fn build_entry_recovery_bundle(
     };
     let as_json = candidate.to_json();
     let parsed = parse_entry_recovery_bundle(&as_json).ok_or_else(|| {
-        entry_error("snapshot_malformed", "Recovery bundle does not satisfy the entry schema.")
+        entry_error(
+            "snapshot_malformed",
+            "Recovery bundle does not satisfy the entry schema.",
+        )
     })?;
     assert_bundle_recoverable(&as_json)?;
     Ok(parsed)
@@ -228,7 +246,11 @@ pub fn merge_recovery_bundles(
     let remote_time = chrono::DateTime::parse_from_rfc3339(&remote.created_at)
         .map(|d| d.timestamp_millis())
         .unwrap_or(0);
-    let winner = if local_time >= remote_time { local } else { remote };
+    let winner = if local_time >= remote_time {
+        local
+    } else {
+        remote
+    };
     build_entry_recovery_bundle(
         &winner.profile_ref,
         &winner.display_label,

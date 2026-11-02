@@ -14,7 +14,7 @@ use meshrix_entry_core::recovery::service::{
 use meshrix_entry_core::recovery::session::RecoveryEndpointPort;
 use meshrix_entry_core::recovery::sync::{InMemorySnapshotJournal, SnapshotSynchronizer};
 use meshrix_entry_core::recovery::vault::{RecoveryVaultClient, VaultTransport};
-use meshrix_entry_core::service::{EntryService, ServiceConfig, FileCustodyOpts};
+use meshrix_entry_core::service::{EntryService, FileCustodyOpts, ServiceConfig};
 use meshrix_entry_core::wire::recovery::{
     create_recovery_challenge, create_recovery_result_enrolled, parse_recovery_proof,
     parse_recovery_request,
@@ -165,7 +165,7 @@ async fn recover_fresh_profile_enrolls_from_text_alone() {
         route_id: "route.test".into(),
         tenant_id: "tenant.test".into(),
         mode: "personal".into(),
-        endpoint_spki_pin: format!("spki.test-{}", std::process::id()).into(),
+        endpoint_spki_pin: format!("spki.test-{}", std::process::id()),
         principal_ref: "principal.test".into(),
         relay_service: "https://relay.test".into(),
         vault_id: vault_id.into(),
@@ -249,7 +249,7 @@ async fn recover_fresh_profile_requires_route_selection_for_multiple() {
         route_id: route.into(),
         tenant_id: "tenant.test".into(),
         mode: "personal".into(),
-        endpoint_spki_pin: format!("spki.test-{}", std::process::id()).into(),
+        endpoint_spki_pin: format!("spki.test-{}", std::process::id()),
         principal_ref: "principal.test".into(),
         relay_service: "https://relay.test".into(),
         vault_id: vault_id.into(),
@@ -270,7 +270,8 @@ async fn recover_fresh_profile_requires_route_selection_for_multiple() {
             RecoveryVaultClient::new(SharedVault(vault.clone())),
             InMemorySnapshotJournal::new(),
         );
-        sync.publish(vault_id, &bundle, &material, 1, None, &[]).unwrap();
+        sync.publish(vault_id, &bundle, &material, 1, None, &[])
+            .unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
     let custody = file_custody(dir.path());
@@ -291,7 +292,7 @@ async fn recover_fresh_profile_requires_route_selection_for_multiple() {
 #[tokio::test(flavor = "current_thread")]
 async fn recover_fresh_profile_reports_missing_snapshot() {
     let vault_id = format!("vault.import-{}", std::process::id());
-        let key = generate_recovery_key(Some(vault_id)).unwrap();
+    let key = generate_recovery_key(Some(vault_id)).unwrap();
     let text = format_recovery_text(&key).unwrap();
     let vault = std::sync::Arc::new(FakeVault {
         inner: Mutex::new(HashMap::new()),
@@ -329,7 +330,7 @@ async fn import_recovery_text_requires_access_provisioner() {
     )
     .unwrap();
     let vault_id = format!("vault.import-{}", std::process::id());
-        let key = generate_recovery_key(Some(vault_id)).unwrap();
+    let key = generate_recovery_key(Some(vault_id)).unwrap();
     let text = format_recovery_text(&key).unwrap();
     let err = service
         .import_recovery_text(&text, Some("https://svc.test"), None)
@@ -348,7 +349,11 @@ async fn import_recovery_text_propagates_access_refusal() {
             &self,
             _vault_id: &str,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = meshrix_entry_core::Result<RecoveryAccessOutcome>> + Send + '_>,
+            Box<
+                dyn std::future::Future<Output = meshrix_entry_core::Result<RecoveryAccessOutcome>>
+                    + Send
+                    + '_,
+            >,
         > {
             Box::pin(async move {
                 Ok(RecoveryAccessOutcome::Refused {
@@ -371,7 +376,7 @@ async fn import_recovery_text_propagates_access_refusal() {
     )
     .unwrap();
     let vault_id = format!("vault.import-{}", std::process::id());
-        let key = generate_recovery_key(Some(vault_id)).unwrap();
+    let key = generate_recovery_key(Some(vault_id)).unwrap();
     let text = format_recovery_text(&key).unwrap();
     let err = service
         .import_recovery_text(&text, Some("https://svc.test"), Some(&Refused))

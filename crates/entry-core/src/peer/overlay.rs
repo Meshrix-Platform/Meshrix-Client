@@ -29,9 +29,7 @@ fn mutation_key(mutation: &PeerCryptoMutation) -> String {
         | PeerCryptoMutation::DeleteSession(address_key) => {
             serde_json::json!(["session", address_key]).to_string()
         }
-        PeerCryptoMutation::SavePreKey(r) => {
-            serde_json::json!(["preKey", r.id]).to_string()
-        }
+        PeerCryptoMutation::SavePreKey(r) => serde_json::json!(["preKey", r.id]).to_string(),
         PeerCryptoMutation::DeletePreKey(id) => serde_json::json!(["preKey", id]).to_string(),
         PeerCryptoMutation::SaveSignedPreKey { id, .. }
         | PeerCryptoMutation::DeleteSignedPreKey(id) => {
@@ -178,10 +176,10 @@ impl PeerCryptoStore for OverlayStore {
         let mut keys: Vec<String> = self.base.borrow().list_session_keys()?;
         for (_, mutation) in self.writes.borrow().iter() {
             match mutation {
-                PeerCryptoMutation::SaveSession { address_key, .. } => {
-                    if !keys.contains(address_key) {
-                        keys.push(address_key.clone());
-                    }
+                PeerCryptoMutation::SaveSession { address_key, .. }
+                    if !keys.contains(address_key) =>
+                {
+                    keys.push(address_key.clone());
                 }
                 PeerCryptoMutation::DeleteSession(address_key) => {
                     keys.retain(|k| k != address_key);
@@ -218,7 +216,10 @@ impl PeerCryptoStore for OverlayStore {
             match mutation {
                 PeerCryptoMutation::SavePreKey(r) => {
                     records.retain(|e| e.id != r.id);
-                    records.push(StoredPreKeyEntry { id: r.id, state: r.state });
+                    records.push(StoredPreKeyEntry {
+                        id: r.id,
+                        state: r.state,
+                    });
                 }
                 PeerCryptoMutation::DeletePreKey(id) => records.retain(|e| e.id != *id),
                 _ => {}
@@ -254,10 +255,8 @@ impl PeerCryptoStore for OverlayStore {
         let mut ids: Vec<u32> = self.base.borrow().list_signed_pre_keys()?;
         for (_, mutation) in self.writes.borrow().iter() {
             match mutation {
-                PeerCryptoMutation::SaveSignedPreKey { id, .. } => {
-                    if !ids.contains(id) {
-                        ids.push(*id);
-                    }
+                PeerCryptoMutation::SaveSignedPreKey { id, .. } if !ids.contains(id) => {
+                    ids.push(*id);
                 }
                 PeerCryptoMutation::DeleteSignedPreKey(id) => ids.retain(|i| i != id),
                 _ => {}
@@ -292,7 +291,10 @@ impl PeerCryptoStore for OverlayStore {
             match mutation {
                 PeerCryptoMutation::SaveKyberPreKey(r) => {
                     records.retain(|e| e.id != r.id);
-                    records.push(StoredPreKeyEntry { id: r.id, state: r.state });
+                    records.push(StoredPreKeyEntry {
+                        id: r.id,
+                        state: r.state,
+                    });
                 }
                 PeerCryptoMutation::DeleteKyberPreKey(id) => records.retain(|e| e.id != *id),
                 _ => {}
@@ -309,7 +311,7 @@ impl PeerCryptoStore for OverlayStore {
     }
 
     fn save_counters(&self, counters: &PeerCryptoCounters) -> Result<()> {
-        self.stage(PeerCryptoMutation::Counters(counters.clone()));
+        self.stage(PeerCryptoMutation::Counters(*counters));
         Ok(())
     }
 
@@ -324,7 +326,9 @@ impl PeerCryptoStore for OverlayStore {
         self.base.borrow().apply_prepared_operation()
     }
     fn finalize_prepared_operation(&self, message_id: &str, kind: &str) -> Result<()> {
-        self.base.borrow().finalize_prepared_operation(message_id, kind)
+        self.base
+            .borrow()
+            .finalize_prepared_operation(message_id, kind)
     }
 }
 

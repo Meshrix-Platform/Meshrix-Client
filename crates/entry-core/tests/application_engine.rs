@@ -482,12 +482,14 @@ fn submit_completes_with_result() {
                     .engine
                     .submit(
                         addr_a(),
-                        None,
-                        None,
-                        "agent-1".to_string(),
-                        "hello".to_string(),
-                        Some("gpt-6.1-sol".to_string()),
-                        Some("low".to_string()),
+                        PeerApplicationSubmit {
+                            operation_id: None,
+                            caller_agent_id: None,
+                            target_agent_id: "agent-1".to_string(),
+                            prompt: "hello".to_string(),
+                            model: Some("gpt-6.1-sol".to_string()),
+                            effort: Some("low".to_string()),
+                        },
                     )
                     .await
                     .unwrap();
@@ -498,12 +500,14 @@ fn submit_completes_with_result() {
                     .engine
                     .submit(
                         addr_a(),
-                        Some(record.operation_id.clone()),
-                        None,
-                        "agent-1".to_string(),
-                        "hello".to_string(),
-                        Some("gpt-6.1-sol".to_string()),
-                        Some("low".to_string()),
+                        PeerApplicationSubmit {
+                            operation_id: Some(record.operation_id.clone()),
+                            caller_agent_id: None,
+                            target_agent_id: "agent-1".to_string(),
+                            prompt: "hello".to_string(),
+                            model: Some("gpt-6.1-sol".to_string()),
+                            effort: Some("low".to_string()),
+                        },
                     )
                     .await
                     .unwrap();
@@ -512,12 +516,14 @@ fn submit_completes_with_result() {
                     .engine
                     .submit(
                         addr_a(),
-                        Some(record.operation_id.clone()),
-                        None,
-                        "agent-1".to_string(),
-                        "hello".to_string(),
-                        Some("gpt-6.1-sol".to_string()),
-                        Some("high".to_string()),
+                        PeerApplicationSubmit {
+                            operation_id: Some(record.operation_id.clone()),
+                            caller_agent_id: None,
+                            target_agent_id: "agent-1".to_string(),
+                            prompt: "hello".to_string(),
+                            model: Some("gpt-6.1-sol".to_string()),
+                            effort: Some("high".to_string()),
+                        },
                     )
                     .await;
                 assert!(conflicting_effort.is_err());
@@ -601,12 +607,14 @@ fn permission_roundtrip_resolves_execution() {
                     .engine
                     .submit(
                         addr_a(),
-                        None,
-                        None,
-                        "agent-1".to_string(),
-                        "hi".to_string(),
-                        Some("gpt-6.1-sol".to_string()),
-                        Some("low".to_string()),
+                        PeerApplicationSubmit {
+                            operation_id: None,
+                            caller_agent_id: None,
+                            target_agent_id: "agent-1".to_string(),
+                            prompt: "hi".to_string(),
+                            model: Some("gpt-6.1-sol".to_string()),
+                            effort: Some("low".to_string()),
+                        },
                     )
                     .await
                     .unwrap();
@@ -655,12 +663,14 @@ fn cancel_stops_receiver_execution() {
                     .engine
                     .submit(
                         addr_a(),
-                        None,
-                        None,
-                        "agent-1".to_string(),
-                        "work".to_string(),
-                        None,
-                        None,
+                        PeerApplicationSubmit {
+                            operation_id: None,
+                            caller_agent_id: None,
+                            target_agent_id: "agent-1".to_string(),
+                            prompt: "work".to_string(),
+                            model: None,
+                            effort: None,
+                        },
                     )
                     .await
                     .unwrap();
@@ -754,12 +764,14 @@ fn result_survives_caller_restart() {
                     .engine
                     .submit(
                         addr_a(),
-                        None,
-                        None,
-                        "agent-1".to_string(),
-                        "hi".to_string(),
-                        Some("gpt-6.1-sol".to_string()),
-                        Some("low".to_string()),
+                        PeerApplicationSubmit {
+                            operation_id: None,
+                            caller_agent_id: None,
+                            target_agent_id: "agent-1".to_string(),
+                            prompt: "hi".to_string(),
+                            model: Some("gpt-6.1-sol".to_string()),
+                            effort: Some("low".to_string()),
+                        },
                     )
                     .await
                     .unwrap();

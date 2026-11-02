@@ -44,8 +44,13 @@ fn conflict_error(detail: &str) -> EntryError {
 pub const PEER_CLIENT_STORE_RECORD_VERSION: u64 = 2;
 
 pub const PEER_OUTBOX_STATES: &[&str] = &["pending", "delivered", "conflict"];
-pub const PEER_INBOX_DISPATCH_STATES: &[&str] =
-    &["pending", "accepted_by_agent", "rejected", "skipped", "failed"];
+pub const PEER_INBOX_DISPATCH_STATES: &[&str] = &[
+    "pending",
+    "accepted_by_agent",
+    "rejected",
+    "skipped",
+    "failed",
+];
 
 pub fn peer_outbox_state_is_terminal(state: &str) -> bool {
     state == "delivered" || state == "conflict"
@@ -219,7 +224,10 @@ pub trait PeerClientStore {
     fn allocate_inbox_sequence(&self, scope: &PeerClientRouteScope) -> Result<u64>;
     fn allocate_history_sequence(&self, scope: &PeerClientRouteScope) -> Result<u64>;
 
-    fn load_outbox_entry(&self, identity: &PeerMessageIdentity) -> Result<Option<StoredOutboxEntry>>;
+    fn load_outbox_entry(
+        &self,
+        identity: &PeerMessageIdentity,
+    ) -> Result<Option<StoredOutboxEntry>>;
     fn save_outbox_entry(&self, entry: &StoredOutboxEntry) -> Result<()>;
     fn list_pending_outbox_page(
         &self,
@@ -357,17 +365,26 @@ impl PeerClientStore for InMemoryPeerClientStore {
         Ok(self.next(&format!("history:{}", scope_key(scope))))
     }
 
-    fn load_outbox_entry(&self, identity: &PeerMessageIdentity) -> Result<Option<StoredOutboxEntry>> {
+    fn load_outbox_entry(
+        &self,
+        identity: &PeerMessageIdentity,
+    ) -> Result<Option<StoredOutboxEntry>> {
         Ok(self.outbox.borrow().get(&identity_key(identity)).cloned())
     }
     fn save_outbox_entry(&self, entry: &StoredOutboxEntry) -> Result<()> {
         self.outbox
             .borrow_mut()
             .insert(identity_key(&entry.identity), entry.clone());
-        self.advance(&format!("outbox:{}", scope_key(&PeerClientRouteScope {
-            tenant_id: entry.identity.tenant_id.clone(),
-            route_id: entry.identity.route_id.clone(),
-        })), entry.sequence);
+        self.advance(
+            &format!(
+                "outbox:{}",
+                scope_key(&PeerClientRouteScope {
+                    tenant_id: entry.identity.tenant_id.clone(),
+                    route_id: entry.identity.route_id.clone(),
+                })
+            ),
+            entry.sequence,
+        );
         Ok(())
     }
     fn list_pending_outbox_page(
@@ -376,9 +393,19 @@ impl PeerClientStore for InMemoryPeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredOutboxEntry>> {
         let store = self.outbox.borrow();
-        Ok(in_scope(store.values().cloned(), scope, query,
+        Ok(in_scope(
+            store.values().cloned(),
+            scope,
+            query,
             |e| e.state == "pending",
-            |e| (e.identity.tenant_id.as_str(), e.identity.route_id.as_str(), e.sequence)))
+            |e| {
+                (
+                    e.identity.tenant_id.as_str(),
+                    e.identity.route_id.as_str(),
+                    e.sequence,
+                )
+            },
+        ))
     }
     fn list_outbox_history_page(
         &self,
@@ -386,9 +413,19 @@ impl PeerClientStore for InMemoryPeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredOutboxEntry>> {
         let store = self.outbox.borrow();
-        Ok(in_scope(store.values().cloned(), scope, query,
+        Ok(in_scope(
+            store.values().cloned(),
+            scope,
+            query,
             |e| e.state != "pending",
-            |e| (e.identity.tenant_id.as_str(), e.identity.route_id.as_str(), e.sequence)))
+            |e| {
+                (
+                    e.identity.tenant_id.as_str(),
+                    e.identity.route_id.as_str(),
+                    e.sequence,
+                )
+            },
+        ))
     }
 
     fn load_inbox_entry(&self, identity: &PeerMessageIdentity) -> Result<Option<StoredInboxEntry>> {
@@ -398,10 +435,16 @@ impl PeerClientStore for InMemoryPeerClientStore {
         self.inbox
             .borrow_mut()
             .insert(identity_key(&entry.identity), entry.clone());
-        self.advance(&format!("inbox:{}", scope_key(&PeerClientRouteScope {
-            tenant_id: entry.identity.tenant_id.clone(),
-            route_id: entry.identity.route_id.clone(),
-        })), entry.sequence);
+        self.advance(
+            &format!(
+                "inbox:{}",
+                scope_key(&PeerClientRouteScope {
+                    tenant_id: entry.identity.tenant_id.clone(),
+                    route_id: entry.identity.route_id.clone(),
+                })
+            ),
+            entry.sequence,
+        );
         Ok(())
     }
     fn list_pending_inbox_page(
@@ -410,9 +453,19 @@ impl PeerClientStore for InMemoryPeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredInboxEntry>> {
         let store = self.inbox.borrow();
-        Ok(in_scope(store.values().cloned(), scope, query,
+        Ok(in_scope(
+            store.values().cloned(),
+            scope,
+            query,
             |e| e.dispatch == "pending",
-            |e| (e.identity.tenant_id.as_str(), e.identity.route_id.as_str(), e.sequence)))
+            |e| {
+                (
+                    e.identity.tenant_id.as_str(),
+                    e.identity.route_id.as_str(),
+                    e.sequence,
+                )
+            },
+        ))
     }
     fn list_pending_delivery_ack_page(
         &self,
@@ -420,9 +473,19 @@ impl PeerClientStore for InMemoryPeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredInboxEntry>> {
         let store = self.inbox.borrow();
-        Ok(in_scope(store.values().cloned(), scope, query,
+        Ok(in_scope(
+            store.values().cloned(),
+            scope,
+            query,
             |e| e.delivery_ack.is_none(),
-            |e| (e.identity.tenant_id.as_str(), e.identity.route_id.as_str(), e.sequence)))
+            |e| {
+                (
+                    e.identity.tenant_id.as_str(),
+                    e.identity.route_id.as_str(),
+                    e.sequence,
+                )
+            },
+        ))
     }
     fn list_inbox_history_page(
         &self,
@@ -430,19 +493,35 @@ impl PeerClientStore for InMemoryPeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredInboxEntry>> {
         let store = self.inbox.borrow();
-        Ok(in_scope(store.values().cloned(), scope, query,
+        Ok(in_scope(
+            store.values().cloned(),
+            scope,
+            query,
             |e| e.dispatch != "pending",
-            |e| (e.identity.tenant_id.as_str(), e.identity.route_id.as_str(), e.sequence)))
+            |e| {
+                (
+                    e.identity.tenant_id.as_str(),
+                    e.identity.route_id.as_str(),
+                    e.sequence,
+                )
+            },
+        ))
     }
 
     fn save_peer_history_entry(&self, entry: &StoredPeerHistoryEntry) -> Result<()> {
         self.history
             .borrow_mut()
             .insert(entry.evidence_id.clone(), entry.clone());
-        self.advance(&format!("history:{}", scope_key(&PeerClientRouteScope {
-            tenant_id: entry.tenant_id.clone(),
-            route_id: entry.route_id.clone(),
-        })), entry.sequence);
+        self.advance(
+            &format!(
+                "history:{}",
+                scope_key(&PeerClientRouteScope {
+                    tenant_id: entry.tenant_id.clone(),
+                    route_id: entry.route_id.clone(),
+                })
+            ),
+            entry.sequence,
+        );
         Ok(())
     }
     fn list_peer_history_page(
@@ -451,9 +530,13 @@ impl PeerClientStore for InMemoryPeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredPeerHistoryEntry>> {
         let store = self.history.borrow();
-        Ok(in_scope(store.values().cloned(), scope, query,
+        Ok(in_scope(
+            store.values().cloned(),
+            scope,
+            query,
             |_| true,
-            |e| (e.tenant_id.as_str(), e.route_id.as_str(), e.sequence)))
+            |e| (e.tenant_id.as_str(), e.route_id.as_str(), e.sequence),
+        ))
     }
 }
 
@@ -468,7 +551,8 @@ fn is_opaque_id(value: &str) -> bool {
     let b = value.as_bytes();
     (2..=127).contains(&b.len())
         && b[0].is_ascii_alphanumeric()
-        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'-'))
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'-'))
 }
 
 fn is_peer_id(value: &str) -> bool {
@@ -504,7 +588,9 @@ fn valid_record_id(value: &str) -> bool {
     b.len() == 81
         && b[..16].iter().all(|c| c.is_ascii_digit())
         && b[16] == b'-'
-        && b[17..].iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        && b[17..]
+            .iter()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 fn parse_index_name(value: &str) -> Option<(u64, String)> {
@@ -566,7 +652,8 @@ fn parse_outbox(value: &Value, what: &str) -> Result<StoredOutboxEntry> {
         || entry.sequence < 1
         || !PEER_OUTBOX_STATES.contains(&entry.state.as_str())
         || !is_peer_id(&entry.peer_id)
-        || parse_peer_envelope(&serde_json::to_value(&entry.envelope).unwrap_or(Value::Null)).is_none()
+        || parse_peer_envelope(&serde_json::to_value(&entry.envelope).unwrap_or(Value::Null))
+            .is_none()
         || identity != entry.identity
     {
         return Err(store_error(&format!("{what} is malformed.")));
@@ -581,8 +668,12 @@ fn parse_inbox(value: &Value, what: &str) -> Result<StoredInboxEntry> {
     if entry.version != PEER_CLIENT_STORE_RECORD_VERSION
         || entry.sequence < 1
         || !PEER_INBOX_DISPATCH_STATES.contains(&entry.dispatch.as_str())
-        || entry.sender_peer_id.as_deref().is_some_and(|p| !is_peer_id(p))
-        || parse_peer_envelope(&serde_json::to_value(&entry.envelope).unwrap_or(Value::Null)).is_none()
+        || entry
+            .sender_peer_id
+            .as_deref()
+            .is_some_and(|p| !is_peer_id(p))
+        || parse_peer_envelope(&serde_json::to_value(&entry.envelope).unwrap_or(Value::Null))
+            .is_none()
         || entry.plaintext.as_deref().is_some_and(|p| p.is_empty())
         || identity != entry.identity
     {
@@ -644,7 +735,7 @@ pub fn assert_private_storage_capacity(root: &Path, additional_bytes: usize) -> 
             "A durable client record exceeds the supported encoded size.",
         ));
     }
-    let percentage_reserve = (additional_bytes as u64 + 9) / 10;
+    let percentage_reserve = (additional_bytes as u64).div_ceil(10);
     let reserve = percentage_reserve.max(MINIMUM_FREE_SPACE_RESERVE_BYTES);
     let required = additional_bytes as u64 + reserve;
     match available_bytes(root) {
@@ -770,7 +861,8 @@ fn atomic_write(path: &Path, body: &[u8]) -> Result<()> {
         ensure_private_dir(parent)?;
     }
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, body).map_err(|_| store_error("A client store record could not be written."))?;
+    fs::write(&tmp, body)
+        .map_err(|_| store_error("A client store record could not be written."))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -780,7 +872,8 @@ fn atomic_write(path: &Path, body: &[u8]) -> Result<()> {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(|_| store_error("A client store directory could not be created."))?;
+    fs::create_dir_all(path)
+        .map_err(|_| store_error("A client store directory could not be created."))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -795,12 +888,15 @@ fn read_json(path: &Path, label: &str) -> Result<Option<Value>> {
             .map(Some)
             .map_err(|_| store_error(&format!("Client store record {label} cannot be parsed."))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(store_error(&format!("Client store record {label} could not be read."))),
+        Err(_) => Err(store_error(&format!(
+            "Client store record {label} could not be read."
+        ))),
     }
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<()> {
-    let body = serde_json::to_vec(value).map_err(|_| store_error("A client store record could not be encoded."))?;
+    let body = serde_json::to_vec(value)
+        .map_err(|_| store_error("A client store record could not be encoded."))?;
     let mut body = body;
     body.push(b'\n');
     atomic_write(path, &body)
@@ -818,19 +914,37 @@ impl FilePeerClientStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         if root.as_os_str().is_empty() {
-            return Err(store_error("FilePeerClientStore requires a root directory path."));
+            return Err(store_error(
+                "FilePeerClientStore requires a root directory path.",
+            ));
         }
         let data = root.join(DATA_DIR);
         ensure_private_dir(&root)?;
         ensure_private_dir(&data)?;
         for dir in [
-            "meta", "outbox", "inbox", "history", "sequence", "migration", "outbox-by-id",
-            "outbox-pending", "outbox-history", "inbox-by-id", "inbox-pending",
-            "inbox-ack-pending", "inbox-history", "peer-history", "peer-history-by-id",
+            "meta",
+            "outbox",
+            "inbox",
+            "history",
+            "sequence",
+            "migration",
+            "outbox-by-id",
+            "outbox-pending",
+            "outbox-history",
+            "inbox-by-id",
+            "inbox-pending",
+            "inbox-ack-pending",
+            "inbox-history",
+            "peer-history",
+            "peer-history-by-id",
         ] {
             ensure_private_dir(&data.join(dir))?;
         }
-        Ok(Self { root, data, bound_route: RefCell::new(None) })
+        Ok(Self {
+            root,
+            data,
+            bound_route: RefCell::new(None),
+        })
     }
 
     pub fn root_dir(&self) -> &Path {
@@ -841,16 +955,31 @@ impl FilePeerClientStore {
         self.data.join(dir).join(scope_digest(scope))
     }
 
-    fn record_file(&self, kind: RecordKind, scope: &PeerClientRouteScope, record_id: &str) -> Result<PathBuf> {
+    fn record_file(
+        &self,
+        kind: RecordKind,
+        scope: &PeerClientRouteScope,
+        record_id: &str,
+    ) -> Result<PathBuf> {
         if !valid_record_id(record_id) {
-            return Err(store_error("A client store record identifier is malformed."));
+            return Err(store_error(
+                "A client store record identifier is malformed.",
+            ));
         }
-        Ok(self.scope_dir(kind.dir(), scope).join(format!("{record_id}.json")))
+        Ok(self
+            .scope_dir(kind.dir(), scope)
+            .join(format!("{record_id}.json")))
     }
 
-    fn index_bucket_dir(&self, kind: IndexKind, scope: &PeerClientRouteScope, sequence: u64) -> PathBuf {
+    fn index_bucket_dir(
+        &self,
+        kind: IndexKind,
+        scope: &PeerClientRouteScope,
+        sequence: u64,
+    ) -> PathBuf {
         let bucket = (sequence.saturating_sub(1)) / INDEX_BUCKET_SIZE;
-        self.scope_dir(kind.dir(), scope).join(format!("{bucket:010}"))
+        self.scope_dir(kind.dir(), scope)
+            .join(format!("{bucket:010}"))
     }
 
     fn id_index_file(&self, kind_dir: &str, identity: &PeerMessageIdentity) -> PathBuf {
@@ -875,13 +1004,17 @@ impl FilePeerClientStore {
     }
 
     fn sequence_file(&self, scope: &PeerClientRouteScope) -> PathBuf {
-        self.data.join("sequence").join(format!("{}.json", scope_digest(scope)))
+        self.data
+            .join("sequence")
+            .join(format!("{}.json", scope_digest(scope)))
     }
 
     fn read_sequence_counts(&self, scope: &PeerClientRouteScope) -> Result<HashMap<String, u64>> {
         let file = self.sequence_file(scope);
         let value = self.read(&file, "sequence")?;
-        let Some(value) = value else { return Ok(HashMap::new()) };
+        let Some(value) = value else {
+            return Ok(HashMap::new());
+        };
         let obj = value.as_object().ok_or_else(|| {
             store_error("The local sequence metadata is malformed; its original data was retained.")
         })?;
@@ -889,7 +1022,9 @@ impl FilePeerClientStore {
         for lane in ["outbox", "inbox", "history"] {
             if let Some(v) = obj.get(lane) {
                 let n = v.as_u64().ok_or_else(|| {
-                    store_error("The local sequence metadata is malformed; its original data was retained.")
+                    store_error(
+                        "The local sequence metadata is malformed; its original data was retained.",
+                    )
                 })?;
                 counts.insert(lane.to_string(), n);
             }
@@ -928,7 +1063,10 @@ impl FilePeerClientStore {
     /* ------------------------------- binding -------------------------------- */
 
     fn bind_route(&self, route: &PeerClientRouteIdentity) -> Result<()> {
-        if !is_opaque_id(&route.tenant_id) || !is_opaque_id(&route.route_id) || !is_opaque_id(&route.device_id) {
+        if !is_opaque_id(&route.tenant_id)
+            || !is_opaque_id(&route.route_id)
+            || !is_opaque_id(&route.device_id)
+        {
             return Err(store_error("A bound route identity is malformed."));
         }
         {
@@ -949,9 +1087,12 @@ impl FilePeerClientStore {
         match persisted {
             Some(value) => {
                 let ok = value.get("version").and_then(Value::as_u64) == Some(1)
-                    && value.get("tenantId").and_then(Value::as_str) == Some(route.tenant_id.as_str())
-                    && value.get("routeId").and_then(Value::as_str) == Some(route.route_id.as_str())
-                    && value.get("deviceId").and_then(Value::as_str) == Some(route.device_id.as_str());
+                    && value.get("tenantId").and_then(Value::as_str)
+                        == Some(route.tenant_id.as_str())
+                    && value.get("routeId").and_then(Value::as_str)
+                        == Some(route.route_id.as_str())
+                    && value.get("deviceId").and_then(Value::as_str)
+                        == Some(route.device_id.as_str());
                 if !ok {
                     return Err(store_error(
                         "The file store belongs to a different tenant, route or device.",
@@ -959,12 +1100,15 @@ impl FilePeerClientStore {
                 }
             }
             None => {
-                self.write(&binding_file, &json!({
-                    "version": 1,
-                    "tenantId": route.tenant_id,
-                    "routeId": route.route_id,
-                    "deviceId": route.device_id,
-                }))?;
+                self.write(
+                    &binding_file,
+                    &json!({
+                        "version": 1,
+                        "tenantId": route.tenant_id,
+                        "routeId": route.route_id,
+                        "deviceId": route.device_id,
+                    }),
+                )?;
             }
         }
         *self.bound_route.borrow_mut() = Some(route.clone());
@@ -975,10 +1119,11 @@ impl FilePeerClientStore {
     }
 
     fn bound(&self) -> Result<PeerClientRouteIdentity> {
-        self.bound_route
-            .borrow()
-            .clone()
-            .ok_or_else(|| store_error("The file store must be bound to an authenticated route before message access."))
+        self.bound_route.borrow().clone().ok_or_else(|| {
+            store_error(
+                "The file store must be bound to an authenticated route before message access.",
+            )
+        })
     }
 
     fn assert_bound_identity(
@@ -991,10 +1136,14 @@ impl FilePeerClientStore {
             || !is_opaque_id(&identity.recipient_device_id)
             || !is_opaque_id(&identity.message_id)
         {
-            return Err(store_error("A message identity contains a malformed wire identifier."));
+            return Err(store_error(
+                "A message identity contains a malformed wire identifier.",
+            ));
         }
         if identity.tenant_id != route.tenant_id || identity.route_id != route.route_id {
-            return Err(store_error("A message identity does not belong to the bound route."));
+            return Err(store_error(
+                "A message identity does not belong to the bound route.",
+            ));
         }
         let local = if local_field == "senderDeviceId" {
             &identity.sender_device_id
@@ -1015,7 +1164,9 @@ impl FilePeerClientStore {
             return Err(store_error("A route scope is malformed."));
         }
         if scope.tenant_id != route.tenant_id || scope.route_id != route.route_id {
-            return Err(store_error("The file store is already bound to a different route."));
+            return Err(store_error(
+                "The file store is already bound to a different route.",
+            ));
         }
         Ok(())
     }
@@ -1040,20 +1191,32 @@ impl FilePeerClientStore {
         }
         self.recover_sequence_high_water(scope)?;
         self.migrate_legacy(scope, &route.device_id)?;
-        self.write(&marker_file, &json!({
-            "version": 1,
-            "routeScope": scope_key(scope),
-            "deviceId": route.device_id,
-            "complete": true,
-        }))
+        self.write(
+            &marker_file,
+            &json!({
+                "version": 1,
+                "routeScope": scope_key(scope),
+                "deviceId": route.device_id,
+                "complete": true,
+            }),
+        )
     }
 
-    fn index_buckets(&self, kind: IndexKind, scope: &PeerClientRouteScope, first_bucket: u64) -> Result<Vec<u64>> {
+    fn index_buckets(
+        &self,
+        kind: IndexKind,
+        scope: &PeerClientRouteScope,
+        first_bucket: u64,
+    ) -> Result<Vec<u64>> {
         let dir = self.scope_dir(kind.dir(), scope);
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(store_error("A client store index directory could not be listed.")),
+            Err(_) => {
+                return Err(store_error(
+                    "A client store index directory could not be listed.",
+                ))
+            }
         };
         let mut buckets: Vec<u64> = entries
             .filter_map(|e| e.ok())
@@ -1081,7 +1244,9 @@ impl FilePeerClientStore {
             for kind in kinds {
                 let buckets = self.index_buckets(*kind, scope, 0)?;
                 for bucket in buckets.iter().rev() {
-                    let dir = self.scope_dir(kind.dir(), scope).join(format!("{bucket:010}"));
+                    let dir = self
+                        .scope_dir(kind.dir(), scope)
+                        .join(format!("{bucket:010}"));
                     let names = match fs::read_dir(&dir) {
                         Ok(n) => n,
                         Err(_) => continue,
@@ -1127,7 +1292,10 @@ impl FilePeerClientStore {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return Err(store_error("A client store index could not be listed.")),
             };
-            for name in names.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_str().map(str::to_string)) {
+            for name in names
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            {
                 if let Some((seq, digest)) = parse_index_name(&name) {
                     if seq == pointer.sequence && digest != pointer.record_id[17..] {
                         return Err(conflict_error(
@@ -1156,7 +1324,11 @@ impl FilePeerClientStore {
                     .filter_map(|e| e.file_name().to_str().map(str::to_string))
                     .collect(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return Err(store_error("A legacy record directory could not be listed.")),
+                Err(_) => {
+                    return Err(store_error(
+                        "A legacy record directory could not be listed.",
+                    ))
+                }
             };
             names.sort();
             for name in names {
@@ -1165,13 +1337,18 @@ impl FilePeerClientStore {
                 }
                 let source_file = folder.join(&name);
                 let original = self.read(&source_file, &format!("legacy {dir}/{name}"))?;
-                let raw = original.clone().filter(Value::is_object).unwrap_or_else(|| {
-                    json!({ "legacyJsonValue": original })
-                });
+                let raw = original
+                    .clone()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({ "legacyJsonValue": original }));
                 let canonical = serde_json::to_string(&original).unwrap_or_default();
-                let evidence_id = format!("legacy.{source}.{}", digest(&format!("{name}\n{canonical}")));
+                let evidence_id = format!(
+                    "legacy.{source}.{}",
+                    digest(&format!("{name}\n{canonical}"))
+                );
                 if self.find_history_evidence(scope, &evidence_id)?.is_none() {
-                    let sequence = self.reserved_history_sequence(scope, &evidence_id)?
+                    let sequence = self
+                        .reserved_history_sequence(scope, &evidence_id)?
                         .unwrap_or(self.allocate_without_migration(scope, "history")?);
                     let receipts = raw
                         .get("receipts")
@@ -1182,7 +1359,11 @@ impl FilePeerClientStore {
                         .into_iter()
                         .filter(Value::is_object)
                         .collect();
-                    let gap = if source == "legacy_gap" { Some(&raw) } else { None };
+                    let gap = if source == "legacy_gap" {
+                        Some(&raw)
+                    } else {
+                        None
+                    };
                     let former_gap = gap.and_then(|g| {
                         let from = g.get("fromSeq").and_then(Value::as_u64)?;
                         let to = g.get("toSeq").and_then(Value::as_u64)?;
@@ -1195,7 +1376,9 @@ impl FilePeerClientStore {
                             to_seq: to,
                             cause: cause.to_string(),
                             message_ids: g.get("messageIds").and_then(Value::as_array).map(|a| {
-                                a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
                             }),
                         })
                     });
@@ -1206,13 +1389,19 @@ impl FilePeerClientStore {
                         tenant_id: scope.tenant_id.clone(),
                         route_id: scope.route_id.clone(),
                         source: source.to_string(),
-                        message_id: raw.get("messageId").and_then(Value::as_str).map(str::to_string),
+                        message_id: raw
+                            .get("messageId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         device_id: raw
                             .get("peerDeviceId")
                             .or_else(|| raw.get("senderDeviceId"))
                             .and_then(Value::as_str)
                             .map(str::to_string),
-                        former_position: raw.get("position").and_then(Value::as_u64).filter(|p| *p > 0),
+                        former_position: raw
+                            .get("position")
+                            .and_then(Value::as_u64)
+                            .filter(|p| *p > 0),
                         former_gap,
                         former_state: raw
                             .get("state")
@@ -1231,22 +1420,36 @@ impl FilePeerClientStore {
                 if source == "legacy_outbox"
                     && ["pending", "accepted", "received", "accepted_by_agent"]
                         .contains(&raw.get("state").and_then(Value::as_str).unwrap_or(""))
-                    && raw.get("messageId").and_then(Value::as_str).is_some_and(is_opaque_id)
-                    && raw.get("peerDeviceId").and_then(Value::as_str).is_some_and(is_opaque_id)
-                    && raw.get("peerId").and_then(Value::as_str).is_some_and(is_peer_id)
-                    && raw.get("envelope").and_then(|e| parse_peer_envelope(e)).is_some()
+                    && raw
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_opaque_id)
+                    && raw
+                        .get("peerDeviceId")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_opaque_id)
+                    && raw
+                        .get("peerId")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_peer_id)
+                    && raw.get("envelope").and_then(parse_peer_envelope).is_some()
                 {
                     let identity = PeerMessageIdentity {
                         tenant_id: scope.tenant_id.clone(),
                         route_id: scope.route_id.clone(),
                         sender_device_id: local_device_id.to_string(),
-                        recipient_device_id: raw["peerDeviceId"].as_str().unwrap_or_default().to_string(),
+                        recipient_device_id: raw["peerDeviceId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
                         message_id: raw["messageId"].as_str().unwrap_or_default().to_string(),
                     };
                     match self.load_outbox_direct(&identity)? {
                         Some(existing) => {
-                            let raw_env: PeerWireEnvelope = serde_json::from_value(raw["envelope"].clone())
-                                .map_err(|_| store_error("A legacy outbox envelope is malformed."))?;
+                            let raw_env: PeerWireEnvelope =
+                                serde_json::from_value(raw["envelope"].clone()).map_err(|_| {
+                                    store_error("A legacy outbox envelope is malformed.")
+                                })?;
                             if existing.peer_id != raw["peerId"].as_str().unwrap_or_default()
                                 || !same_envelope(&existing.envelope, &raw_env)
                             {
@@ -1257,7 +1460,8 @@ impl FilePeerClientStore {
                             self.ensure_outbox_indexes(&existing, None, false)?;
                         }
                         None => {
-                            let sequence = self.reserved_sequence("outbox-by-id", &identity)?
+                            let sequence = self
+                                .reserved_sequence("outbox-by-id", &identity)?
                                 .unwrap_or(self.allocate_without_migration(scope, "outbox")?);
                             let now = iso_now();
                             let entry = StoredOutboxEntry {
@@ -1266,12 +1470,16 @@ impl FilePeerClientStore {
                                 sequence,
                                 peer_id: raw["peerId"].as_str().unwrap_or_default().to_string(),
                                 state: "pending".to_string(),
-                                envelope: serde_json::from_value(raw["envelope"].clone())
-                                    .map_err(|_| store_error("A legacy outbox envelope is malformed."))?,
+                                envelope: serde_json::from_value(raw["envelope"].clone()).map_err(
+                                    |_| store_error("A legacy outbox envelope is malformed."),
+                                )?,
                                 attempts: raw.get("attempts").and_then(Value::as_u64).unwrap_or(0),
                                 last_forwarded: None,
                                 delivery_ack: None,
-                                last_error: raw.get("lastError").and_then(Value::as_str).map(str::to_string),
+                                last_error: raw
+                                    .get("lastError")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
                                 created_at: raw
                                     .get("createdAt")
                                     .and_then(Value::as_str)
@@ -1287,24 +1495,35 @@ impl FilePeerClientStore {
                         }
                     }
                 } else if source == "legacy_inbox"
-                    && raw.get("messageId").and_then(Value::as_str).is_some_and(is_opaque_id)
-                    && raw.get("senderDeviceId").and_then(Value::as_str).is_some_and(is_opaque_id)
+                    && raw
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_opaque_id)
+                    && raw
+                        .get("senderDeviceId")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_opaque_id)
                     && raw
                         .get("senderPeerId")
                         .is_none_or(|v| v.is_null() || v.as_str().is_some_and(is_peer_id))
-                    && raw.get("envelope").and_then(|e| parse_peer_envelope(e)).is_some()
+                    && raw.get("envelope").and_then(parse_peer_envelope).is_some()
                 {
                     let identity = PeerMessageIdentity {
                         tenant_id: scope.tenant_id.clone(),
                         route_id: scope.route_id.clone(),
-                        sender_device_id: raw["senderDeviceId"].as_str().unwrap_or_default().to_string(),
+                        sender_device_id: raw["senderDeviceId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
                         recipient_device_id: local_device_id.to_string(),
                         message_id: raw["messageId"].as_str().unwrap_or_default().to_string(),
                     };
                     match self.load_inbox_direct(&identity)? {
                         Some(existing) => {
-                            let raw_env: PeerWireEnvelope = serde_json::from_value(raw["envelope"].clone())
-                                .map_err(|_| store_error("A legacy inbox envelope is malformed."))?;
+                            let raw_env: PeerWireEnvelope =
+                                serde_json::from_value(raw["envelope"].clone()).map_err(|_| {
+                                    store_error("A legacy inbox envelope is malformed.")
+                                })?;
                             if !same_envelope(&existing.envelope, &raw_env) {
                                 return Err(conflict_error(
                                     "A legacy inbox identity conflicts with a different durable ciphertext; its source record was retained.",
@@ -1313,24 +1532,39 @@ impl FilePeerClientStore {
                             self.ensure_inbox_indexes(&existing, None, false)?;
                         }
                         None => {
-                            let sequence = self.reserved_sequence("inbox-by-id", &identity)?
+                            let sequence = self
+                                .reserved_sequence("inbox-by-id", &identity)?
                                 .unwrap_or(self.allocate_without_migration(scope, "inbox")?);
                             let now = iso_now();
-                            let plaintext = raw.get("plaintext").and_then(Value::as_str).map(str::to_string);
+                            let plaintext = raw
+                                .get("plaintext")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
                             let dispatch = match raw.get("dispatch").and_then(Value::as_str) {
-                                Some(d @ ("accepted_by_agent" | "rejected" | "skipped")) => d.to_string(),
-                                Some("pending" | "failed") if plaintext.is_some() => "pending".to_string(),
+                                Some(d @ ("accepted_by_agent" | "rejected" | "skipped")) => {
+                                    d.to_string()
+                                }
+                                Some("pending" | "failed") if plaintext.is_some() => {
+                                    "pending".to_string()
+                                }
                                 _ => "failed".to_string(),
                             };
                             let entry = StoredInboxEntry {
                                 identity: identity.clone(),
                                 version: PEER_CLIENT_STORE_RECORD_VERSION,
                                 sequence,
-                                sender_peer_id: raw.get("senderPeerId").and_then(Value::as_str).map(str::to_string),
-                                envelope: serde_json::from_value(raw["envelope"].clone())
-                                    .map_err(|_| store_error("A legacy inbox envelope is malformed."))?,
+                                sender_peer_id: raw
+                                    .get("senderPeerId")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                                envelope: serde_json::from_value(raw["envelope"].clone()).map_err(
+                                    |_| store_error("A legacy inbox envelope is malformed."),
+                                )?,
                                 plaintext,
-                                decrypt_error: raw.get("decryptError").and_then(Value::as_str).map(str::to_string),
+                                decrypt_error: raw
+                                    .get("decryptError")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
                                 dispatch,
                                 // Legacy unsigned mailbox receipts never become delivery proof.
                                 delivery_ack: None,
@@ -1373,19 +1607,32 @@ impl FilePeerClientStore {
         evidence_id: &str,
     ) -> Result<Option<StoredPeerHistoryEntry>> {
         let id = digest(evidence_id);
-        let file = self.data.join("peer-history-by-id").join(scope_digest(scope)).join(format!("{id}.json"));
+        let file = self
+            .data
+            .join("peer-history-by-id")
+            .join(scope_digest(scope))
+            .join(format!("{id}.json"));
         let Some(pointer) = self.read(&file, &format!("history-by-id/{id}"))? else {
             return Ok(None);
         };
-        let pointer: IndexPointer = serde_json::from_value(pointer)
-            .map_err(|_| store_error("A historical Peer evidence pointer is malformed; its source record was retained."))?;
+        let pointer: IndexPointer = serde_json::from_value(pointer).map_err(|_| {
+            store_error(
+                "A historical Peer evidence pointer is malformed; its source record was retained.",
+            )
+        })?;
         if !valid_record_id(&pointer.record_id)
             || pointer.sequence < 1
             || pointer.record_id != format!("{}-{id}", sequence_name(pointer.sequence))
         {
-            return Err(store_error("A historical Peer evidence pointer is malformed; its source record was retained."));
+            return Err(store_error(
+                "A historical Peer evidence pointer is malformed; its source record was retained.",
+            ));
         }
-        let Some(value) = self.read(&self.record_file(RecordKind::History, scope, &pointer.record_id)?, "history record")? else {
+        let Some(value) = self.read(
+            &self.record_file(RecordKind::History, scope, &pointer.record_id)?,
+            "history record",
+        )?
+        else {
             return Ok(None);
         };
         let entry = parse_history(&value, "history record")?;
@@ -1394,16 +1641,27 @@ impl FilePeerClientStore {
             || entry.tenant_id != scope.tenant_id
             || entry.route_id != scope.route_id
         {
-            return Err(store_error("A historical Peer evidence pointer resolves to a different immutable record."));
+            return Err(store_error(
+                "A historical Peer evidence pointer resolves to a different immutable record.",
+            ));
         }
         Ok(Some(entry))
     }
 
-    fn reserved_history_sequence(&self, scope: &PeerClientRouteScope, evidence_id: &str) -> Result<Option<u64>> {
-        Ok(self.find_history_evidence(scope, evidence_id)?.map(|e| e.sequence))
+    fn reserved_history_sequence(
+        &self,
+        scope: &PeerClientRouteScope,
+        evidence_id: &str,
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .find_history_evidence(scope, evidence_id)?
+            .map(|e| e.sequence))
     }
 
-    fn load_outbox_direct(&self, identity: &PeerMessageIdentity) -> Result<Option<StoredOutboxEntry>> {
+    fn load_outbox_direct(
+        &self,
+        identity: &PeerMessageIdentity,
+    ) -> Result<Option<StoredOutboxEntry>> {
         let id = identity_digest(identity);
         let file = self.id_index_file("outbox-by-id", identity);
         let Some(pointer) = self.read(&file, &format!("outbox-by-id/{id}"))? else {
@@ -1416,20 +1674,33 @@ impl FilePeerClientStore {
             || pointer.sequence < 1
             || pointer.record_id != format!("{}-{id}", sequence_name(pointer.sequence))
         {
-            return Err(store_error("A durable outbox identity pointer is malformed; its record was retained."));
+            return Err(store_error(
+                "A durable outbox identity pointer is malformed; its record was retained.",
+            ));
         }
         let scope = scope_of(identity);
-        let Some(value) = self.read(&self.record_file(RecordKind::Outbox, &scope, &pointer.record_id)?, "outbox record")? else {
+        let Some(value) = self.read(
+            &self.record_file(RecordKind::Outbox, &scope, &pointer.record_id)?,
+            "outbox record",
+        )?
+        else {
             return Ok(None);
         };
         let entry = parse_outbox(&value, "outbox record")?;
-        if entry.sequence != pointer.sequence || identity_key(&entry.identity) != identity_key(identity) {
-            return Err(store_error("A durable outbox identity pointer resolves to a different immutable record."));
+        if entry.sequence != pointer.sequence
+            || identity_key(&entry.identity) != identity_key(identity)
+        {
+            return Err(store_error(
+                "A durable outbox identity pointer resolves to a different immutable record.",
+            ));
         }
         Ok(Some(entry))
     }
 
-    fn load_inbox_direct(&self, identity: &PeerMessageIdentity) -> Result<Option<StoredInboxEntry>> {
+    fn load_inbox_direct(
+        &self,
+        identity: &PeerMessageIdentity,
+    ) -> Result<Option<StoredInboxEntry>> {
         let id = identity_digest(identity);
         let file = self.id_index_file("inbox-by-id", identity);
         let Some(pointer) = self.read(&file, &format!("inbox-by-id/{id}"))? else {
@@ -1442,31 +1713,48 @@ impl FilePeerClientStore {
             || pointer.sequence < 1
             || pointer.record_id != format!("{}-{id}", sequence_name(pointer.sequence))
         {
-            return Err(store_error("A durable inbox identity pointer is malformed; its record was retained."));
+            return Err(store_error(
+                "A durable inbox identity pointer is malformed; its record was retained.",
+            ));
         }
         let scope = scope_of(identity);
-        let Some(value) = self.read(&self.record_file(RecordKind::Inbox, &scope, &pointer.record_id)?, "inbox record")? else {
+        let Some(value) = self.read(
+            &self.record_file(RecordKind::Inbox, &scope, &pointer.record_id)?,
+            "inbox record",
+        )?
+        else {
             return Ok(None);
         };
         let entry = parse_inbox(&value, "inbox record")?;
-        if entry.sequence != pointer.sequence || identity_key(&entry.identity) != identity_key(identity) {
-            return Err(store_error("A durable inbox identity pointer resolves to a different immutable record."));
+        if entry.sequence != pointer.sequence
+            || identity_key(&entry.identity) != identity_key(identity)
+        {
+            return Err(store_error(
+                "A durable inbox identity pointer resolves to a different immutable record.",
+            ));
         }
         Ok(Some(entry))
     }
 
-    fn reserved_sequence(&self, kind_dir: &str, identity: &PeerMessageIdentity) -> Result<Option<u64>> {
+    fn reserved_sequence(
+        &self,
+        kind_dir: &str,
+        identity: &PeerMessageIdentity,
+    ) -> Result<Option<u64>> {
         let id = identity_digest(identity);
         let file = self.id_index_file(kind_dir, identity);
         let Some(pointer) = self.read(&file, "id reservation")? else {
             return Ok(None);
         };
-        let pointer: IndexPointer = serde_json::from_value(pointer)
-            .map_err(|_| store_error("A durable id reservation is malformed; its record was retained."))?;
+        let pointer: IndexPointer = serde_json::from_value(pointer).map_err(|_| {
+            store_error("A durable id reservation is malformed; its record was retained.")
+        })?;
         if pointer.sequence < 1
             || pointer.record_id != format!("{}-{id}", sequence_name(pointer.sequence))
         {
-            return Err(store_error("A durable id reservation is malformed; its record was retained."));
+            return Err(store_error(
+                "A durable id reservation is malformed; its record was retained.",
+            ));
         }
         Ok(Some(pointer.sequence))
     }
@@ -1483,7 +1771,8 @@ impl FilePeerClientStore {
     }
 
     fn write_pointer(&self, file: &Path, pointer: &IndexPointer) -> Result<()> {
-        let value = serde_json::to_value(pointer).map_err(|_| store_error("A client store pointer could not be encoded."))?;
+        let value = serde_json::to_value(pointer)
+            .map_err(|_| store_error("A client store pointer could not be encoded."))?;
         let current = self.read(file, "index pointer")?;
         if current.as_ref() == Some(&value) {
             return Ok(());
@@ -1499,8 +1788,7 @@ impl FilePeerClientStore {
         present: bool,
     ) -> Result<()> {
         if !valid_record_id(&pointer.record_id)
-            || parse_index_name(&format!("{}.json", pointer.record_id))
-                .map(|(seq, _)| seq)
+            || parse_index_name(&format!("{}.json", pointer.record_id)).map(|(seq, _)| seq)
                 != Some(pointer.sequence)
         {
             return Err(store_error("A client store index pointer is malformed."));
@@ -1524,12 +1812,25 @@ impl FilePeerClientStore {
     ) -> Result<()> {
         let scope = scope_of(&entry.identity);
         let pointer = supplied.unwrap_or_else(|| self.pointer_for(&entry.identity, entry.sequence));
-        self.write_pointer(&self.id_index_file("outbox-by-id", &entry.identity), &pointer)?;
+        self.write_pointer(
+            &self.id_index_file("outbox-by-id", &entry.identity),
+            &pointer,
+        )?;
         if !publishing || entry.state == "pending" {
-            self.sync_index(IndexKind::OutboxPending, &scope, &pointer, entry.state == "pending")?;
+            self.sync_index(
+                IndexKind::OutboxPending,
+                &scope,
+                &pointer,
+                entry.state == "pending",
+            )?;
         }
         if !publishing || entry.state != "pending" {
-            self.sync_index(IndexKind::OutboxHistory, &scope, &pointer, entry.state != "pending")?;
+            self.sync_index(
+                IndexKind::OutboxHistory,
+                &scope,
+                &pointer,
+                entry.state != "pending",
+            )?;
         }
         self.advance_sequence(&scope, "outbox", entry.sequence)
     }
@@ -1542,39 +1843,69 @@ impl FilePeerClientStore {
     ) -> Result<()> {
         let scope = scope_of(&entry.identity);
         let pointer = supplied.unwrap_or_else(|| self.pointer_for(&entry.identity, entry.sequence));
-        self.write_pointer(&self.id_index_file("inbox-by-id", &entry.identity), &pointer)?;
+        self.write_pointer(
+            &self.id_index_file("inbox-by-id", &entry.identity),
+            &pointer,
+        )?;
         let pending = entry.dispatch == "pending" && entry.plaintext.is_some();
         if !publishing || pending {
             self.sync_index(IndexKind::InboxPending, &scope, &pointer, pending)?;
         }
         if !publishing || entry.delivery_ack.is_none() {
-            self.sync_index(IndexKind::InboxAckPending, &scope, &pointer, entry.delivery_ack.is_none())?;
+            self.sync_index(
+                IndexKind::InboxAckPending,
+                &scope,
+                &pointer,
+                entry.delivery_ack.is_none(),
+            )?;
         }
         if !publishing || entry.dispatch != "pending" {
-            self.sync_index(IndexKind::InboxHistory, &scope, &pointer, entry.dispatch != "pending")?;
+            self.sync_index(
+                IndexKind::InboxHistory,
+                &scope,
+                &pointer,
+                entry.dispatch != "pending",
+            )?;
         }
         self.advance_sequence(&scope, "inbox", entry.sequence)
     }
 
-    fn ensure_history_indexes(&self, entry: &StoredPeerHistoryEntry, supplied: Option<IndexPointer>) -> Result<()> {
+    fn ensure_history_indexes(
+        &self,
+        entry: &StoredPeerHistoryEntry,
+        supplied: Option<IndexPointer>,
+    ) -> Result<()> {
         let scope = PeerClientRouteScope {
             tenant_id: entry.tenant_id.clone(),
             route_id: entry.route_id.clone(),
         };
         let pointer = supplied.unwrap_or(IndexPointer {
             sequence: entry.sequence,
-            record_id: format!("{}-{}", sequence_name(entry.sequence), digest(&entry.evidence_id)),
+            record_id: format!(
+                "{}-{}",
+                sequence_name(entry.sequence),
+                digest(&entry.evidence_id)
+            ),
             identity: None,
             scope: None,
         });
         let id = digest(&entry.evidence_id);
-        let file = self.data.join("peer-history-by-id").join(scope_digest(&scope)).join(format!("{id}.json"));
+        let file = self
+            .data
+            .join("peer-history-by-id")
+            .join(scope_digest(&scope))
+            .join(format!("{id}.json"));
         self.write_pointer(&file, &pointer)?;
         self.sync_index(IndexKind::PeerHistory, &scope, &pointer, true)?;
         self.advance_sequence(&scope, "history", entry.sequence)
     }
 
-    fn write_outbox_entry(&self, entry: &StoredOutboxEntry, check_capacity: bool, check_sequence: bool) -> Result<()> {
+    fn write_outbox_entry(
+        &self,
+        entry: &StoredOutboxEntry,
+        check_capacity: bool,
+        check_sequence: bool,
+    ) -> Result<()> {
         if check_capacity {
             self.assert_record_capacity(entry)?;
         }
@@ -1585,14 +1916,23 @@ impl FilePeerClientStore {
         }
         self.ensure_outbox_indexes(entry, Some(pointer.clone()), true)?;
         let file = self.record_file(RecordKind::Outbox, &scope, &pointer.record_id)?;
-        self.write(&file, &serde_json::to_value(entry).map_err(|_| store_error("A durable outbox record could not be encoded."))?)?;
+        self.write(
+            &file,
+            &serde_json::to_value(entry)
+                .map_err(|_| store_error("A durable outbox record could not be encoded."))?,
+        )?;
         if entry.state != "pending" {
             self.sync_index(IndexKind::OutboxPending, &scope, &pointer, false)?;
         }
         Ok(())
     }
 
-    fn write_inbox_entry(&self, entry: &StoredInboxEntry, check_capacity: bool, check_sequence: bool) -> Result<()> {
+    fn write_inbox_entry(
+        &self,
+        entry: &StoredInboxEntry,
+        check_capacity: bool,
+        check_sequence: bool,
+    ) -> Result<()> {
         if check_capacity {
             self.assert_record_capacity(entry)?;
         }
@@ -1603,7 +1943,11 @@ impl FilePeerClientStore {
         }
         self.ensure_inbox_indexes(entry, Some(pointer.clone()), true)?;
         let file = self.record_file(RecordKind::Inbox, &scope, &pointer.record_id)?;
-        self.write(&file, &serde_json::to_value(entry).map_err(|_| store_error("A durable inbox record could not be encoded."))?)?;
+        self.write(
+            &file,
+            &serde_json::to_value(entry)
+                .map_err(|_| store_error("A durable inbox record could not be encoded."))?,
+        )?;
         if entry.dispatch != "pending" || entry.plaintext.is_none() {
             self.sync_index(IndexKind::InboxPending, &scope, &pointer, false)?;
         }
@@ -1624,14 +1968,30 @@ impl FilePeerClientStore {
         };
         let pointer = IndexPointer {
             sequence: entry.sequence,
-            record_id: format!("{}-{}", sequence_name(entry.sequence), digest(&entry.evidence_id)),
+            record_id: format!(
+                "{}-{}",
+                sequence_name(entry.sequence),
+                digest(&entry.evidence_id)
+            ),
             identity: None,
             scope: None,
         };
         self.assert_sequence_available(RecordKind::History, &scope, &pointer)?;
         self.ensure_history_indexes(entry, Some(pointer))?;
-        let file = self.record_file(RecordKind::History, &scope, &format!("{}-{}", sequence_name(entry.sequence), digest(&entry.evidence_id)))?;
-        self.write(&file, &serde_json::to_value(entry).map_err(|_| store_error("A durable history record could not be encoded."))?)
+        let file = self.record_file(
+            RecordKind::History,
+            &scope,
+            &format!(
+                "{}-{}",
+                sequence_name(entry.sequence),
+                digest(&entry.evidence_id)
+            ),
+        )?;
+        self.write(
+            &file,
+            &serde_json::to_value(entry)
+                .map_err(|_| store_error("A durable history record could not be encoded."))?,
+        )
     }
 
     /* -------------------------------- listing ------------------------------- */
@@ -1661,7 +2021,9 @@ impl FilePeerClientStore {
             if items.len() >= limit {
                 break;
             }
-            let dir = self.scope_dir(kind.dir(), scope).join(format!("{bucket:010}"));
+            let dir = self
+                .scope_dir(kind.dir(), scope)
+                .join(format!("{bucket:010}"));
             let mut names: Vec<String> = match fs::read_dir(&dir) {
                 Ok(entries) => entries
                     .filter_map(|e| e.ok())
@@ -1694,8 +2056,8 @@ impl FilePeerClientStore {
                 let parsed = parse(&value, &record_id)?;
                 let expected_digest = match record_kind {
                     RecordKind::History => {
-                        let raw: StoredPeerHistoryEntry =
-                            serde_json::from_value(value.clone()).unwrap_or_else(|_| StoredPeerHistoryEntry {
+                        let raw: StoredPeerHistoryEntry = serde_json::from_value(value.clone())
+                            .unwrap_or_else(|_| StoredPeerHistoryEntry {
                                 sequence: 0,
                                 version: 0,
                                 evidence_id: String::new(),
@@ -1714,14 +2076,15 @@ impl FilePeerClientStore {
                         digest(&raw.evidence_id)
                     }
                     _ => {
-                        let parsed_id = serde_json::from_value::<PeerMessageIdentity>(value.clone())
-                            .unwrap_or_else(|_| PeerMessageIdentity {
-                                tenant_id: String::new(),
-                                route_id: String::new(),
-                                sender_device_id: String::new(),
-                                recipient_device_id: String::new(),
-                                message_id: String::new(),
-                            });
+                        let parsed_id =
+                            serde_json::from_value::<PeerMessageIdentity>(value.clone())
+                                .unwrap_or_else(|_| PeerMessageIdentity {
+                                    tenant_id: String::new(),
+                                    route_id: String::new(),
+                                    sender_device_id: String::new(),
+                                    recipient_device_id: String::new(),
+                                    message_id: String::new(),
+                                });
                         identity_digest(&parsed_id)
                     }
                 };
@@ -1784,18 +2147,21 @@ impl FilePeerClientStore {
     ) -> Result<()> {
         match record_kind {
             RecordKind::Outbox => {
-                let entry: StoredOutboxEntry = serde_json::from_value(serde_json::to_value(value).unwrap_or(Value::Null))
-                    .map_err(|_| store_error("A durable outbox record is malformed."))?;
+                let entry: StoredOutboxEntry =
+                    serde_json::from_value(serde_json::to_value(value).unwrap_or(Value::Null))
+                        .map_err(|_| store_error("A durable outbox record is malformed."))?;
                 self.ensure_outbox_indexes(&entry, Some(pointer.clone()), false)
             }
             RecordKind::Inbox => {
-                let entry: StoredInboxEntry = serde_json::from_value(serde_json::to_value(value).unwrap_or(Value::Null))
-                    .map_err(|_| store_error("A durable inbox record is malformed."))?;
+                let entry: StoredInboxEntry =
+                    serde_json::from_value(serde_json::to_value(value).unwrap_or(Value::Null))
+                        .map_err(|_| store_error("A durable inbox record is malformed."))?;
                 self.ensure_inbox_indexes(&entry, Some(pointer.clone()), false)
             }
             RecordKind::History => {
-                let entry: StoredPeerHistoryEntry = serde_json::from_value(serde_json::to_value(value).unwrap_or(Value::Null))
-                    .map_err(|_| store_error("A durable history record is malformed."))?;
+                let entry: StoredPeerHistoryEntry =
+                    serde_json::from_value(serde_json::to_value(value).unwrap_or(Value::Null))
+                        .map_err(|_| store_error("A durable history record is malformed."))?;
                 self.ensure_history_indexes(&entry, Some(pointer.clone()))
             }
         }
@@ -1920,12 +2286,15 @@ impl PeerClientStore for FilePeerClientStore {
         let mut next = serde_json::Map::new();
         if let Some(obj) = legacy.as_object() {
             for (k, v) in obj {
-                if !["version", "v", "localBundle", "peers", "bundleObservations"].contains(&k.as_str()) {
+                if !["version", "v", "localBundle", "peers", "bundleObservations"]
+                    .contains(&k.as_str())
+                {
                     next.insert(k.clone(), v.clone());
                 }
             }
         }
-        let meta_value = serde_json::to_value(meta).map_err(|_| store_error("The client metadata could not be encoded."))?;
+        let meta_value = serde_json::to_value(meta)
+            .map_err(|_| store_error("The client metadata could not be encoded."))?;
         if let Some(obj) = meta_value.as_object() {
             for (k, v) in obj {
                 next.insert(k.clone(), v.clone());
@@ -1948,14 +2317,21 @@ impl PeerClientStore for FilePeerClientStore {
         self.allocate(scope, "history")
     }
 
-    fn load_outbox_entry(&self, identity: &PeerMessageIdentity) -> Result<Option<StoredOutboxEntry>> {
+    fn load_outbox_entry(
+        &self,
+        identity: &PeerMessageIdentity,
+    ) -> Result<Option<StoredOutboxEntry>> {
         self.assert_bound_identity(identity, "senderDeviceId")?;
         self.ensure_migrated(&scope_of(identity))?;
         self.load_outbox_direct(identity)
     }
 
     fn save_outbox_entry(&self, entry: &StoredOutboxEntry) -> Result<()> {
-        let checked = parse_outbox(&serde_json::to_value(entry).map_err(|_| store_error("The outbox entry could not be encoded."))?, "outbox entry")?;
+        let checked = parse_outbox(
+            &serde_json::to_value(entry)
+                .map_err(|_| store_error("The outbox entry could not be encoded."))?,
+            "outbox entry",
+        )?;
         let scope = scope_of(&checked.identity);
         self.assert_bound_identity(&checked.identity, "senderDeviceId")?;
         self.ensure_migrated(&scope)?;
@@ -1983,7 +2359,9 @@ impl PeerClientStore for FilePeerClientStore {
                         &serde_json::to_value(&checked.delivery_ack).unwrap_or(Value::Null),
                     )
                 {
-                    return Err(conflict_error("A durable outbox receipt cannot be replaced."));
+                    return Err(conflict_error(
+                        "A durable outbox receipt cannot be replaced.",
+                    ));
                 }
                 if same_json(
                     &serde_json::to_value(&existing).unwrap_or(Value::Null),
@@ -2012,8 +2390,14 @@ impl PeerClientStore for FilePeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredOutboxEntry>> {
         self.assert_bound_scope(scope)?;
-        self.list_indexed(IndexKind::OutboxPending, RecordKind::Outbox, scope, query,
-            |e: &StoredOutboxEntry| e.state == "pending", parse_outbox)
+        self.list_indexed(
+            IndexKind::OutboxPending,
+            RecordKind::Outbox,
+            scope,
+            query,
+            |e: &StoredOutboxEntry| e.state == "pending",
+            parse_outbox,
+        )
     }
 
     fn list_outbox_history_page(
@@ -2022,8 +2406,14 @@ impl PeerClientStore for FilePeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredOutboxEntry>> {
         self.assert_bound_scope(scope)?;
-        self.list_indexed(IndexKind::OutboxHistory, RecordKind::Outbox, scope, query,
-            |e: &StoredOutboxEntry| e.state != "pending", parse_outbox)
+        self.list_indexed(
+            IndexKind::OutboxHistory,
+            RecordKind::Outbox,
+            scope,
+            query,
+            |e: &StoredOutboxEntry| e.state != "pending",
+            parse_outbox,
+        )
     }
 
     fn load_inbox_entry(&self, identity: &PeerMessageIdentity) -> Result<Option<StoredInboxEntry>> {
@@ -2033,7 +2423,11 @@ impl PeerClientStore for FilePeerClientStore {
     }
 
     fn save_inbox_entry(&self, entry: &StoredInboxEntry) -> Result<()> {
-        let checked = parse_inbox(&serde_json::to_value(entry).map_err(|_| store_error("The inbox entry could not be encoded."))?, "inbox entry")?;
+        let checked = parse_inbox(
+            &serde_json::to_value(entry)
+                .map_err(|_| store_error("The inbox entry could not be encoded."))?,
+            "inbox entry",
+        )?;
         let scope = scope_of(&checked.identity);
         self.assert_bound_identity(&checked.identity, "recipientDeviceId")?;
         self.ensure_migrated(&scope)?;
@@ -2055,7 +2449,9 @@ impl PeerClientStore for FilePeerClientStore {
                     ));
                 }
                 if existing.dispatch != "pending" && checked.dispatch != existing.dispatch {
-                    return Err(conflict_error("A settled inbox dispatch state cannot be replaced."));
+                    return Err(conflict_error(
+                        "A settled inbox dispatch state cannot be replaced.",
+                    ));
                 }
                 if existing.delivery_ack.is_some()
                     && !same_json(
@@ -2063,7 +2459,9 @@ impl PeerClientStore for FilePeerClientStore {
                         &serde_json::to_value(&checked.delivery_ack).unwrap_or(Value::Null),
                     )
                 {
-                    return Err(conflict_error("A durable inbox receipt cannot be replaced."));
+                    return Err(conflict_error(
+                        "A durable inbox receipt cannot be replaced.",
+                    ));
                 }
                 if same_json(
                     &serde_json::to_value(&existing).unwrap_or(Value::Null),
@@ -2092,8 +2490,14 @@ impl PeerClientStore for FilePeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredInboxEntry>> {
         self.assert_bound_scope(scope)?;
-        self.list_indexed(IndexKind::InboxPending, RecordKind::Inbox, scope, query,
-            |e: &StoredInboxEntry| e.dispatch == "pending" && e.plaintext.is_some(), parse_inbox)
+        self.list_indexed(
+            IndexKind::InboxPending,
+            RecordKind::Inbox,
+            scope,
+            query,
+            |e: &StoredInboxEntry| e.dispatch == "pending" && e.plaintext.is_some(),
+            parse_inbox,
+        )
     }
 
     fn list_pending_delivery_ack_page(
@@ -2102,8 +2506,14 @@ impl PeerClientStore for FilePeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredInboxEntry>> {
         self.assert_bound_scope(scope)?;
-        self.list_indexed(IndexKind::InboxAckPending, RecordKind::Inbox, scope, query,
-            |e: &StoredInboxEntry| e.delivery_ack.is_none(), parse_inbox)
+        self.list_indexed(
+            IndexKind::InboxAckPending,
+            RecordKind::Inbox,
+            scope,
+            query,
+            |e: &StoredInboxEntry| e.delivery_ack.is_none(),
+            parse_inbox,
+        )
     }
 
     fn list_inbox_history_page(
@@ -2112,12 +2522,22 @@ impl PeerClientStore for FilePeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredInboxEntry>> {
         self.assert_bound_scope(scope)?;
-        self.list_indexed(IndexKind::InboxHistory, RecordKind::Inbox, scope, query,
-            |e: &StoredInboxEntry| e.dispatch != "pending", parse_inbox)
+        self.list_indexed(
+            IndexKind::InboxHistory,
+            RecordKind::Inbox,
+            scope,
+            query,
+            |e: &StoredInboxEntry| e.dispatch != "pending",
+            parse_inbox,
+        )
     }
 
     fn save_peer_history_entry(&self, entry: &StoredPeerHistoryEntry) -> Result<()> {
-        let checked = parse_history(&serde_json::to_value(entry).map_err(|_| store_error("The history entry could not be encoded."))?, "history entry")?;
+        let checked = parse_history(
+            &serde_json::to_value(entry)
+                .map_err(|_| store_error("The history entry could not be encoded."))?,
+            "history entry",
+        )?;
         let scope = PeerClientRouteScope {
             tenant_id: checked.tenant_id.clone(),
             route_id: checked.route_id.clone(),
@@ -2136,7 +2556,9 @@ impl PeerClientStore for FilePeerClientStore {
                 self.ensure_history_indexes(&existing, None)
             }
             None => {
-                if let Some(reserved) = self.reserved_history_sequence(&scope, &checked.evidence_id)? {
+                if let Some(reserved) =
+                    self.reserved_history_sequence(&scope, &checked.evidence_id)?
+                {
                     if reserved != checked.sequence {
                         return Err(conflict_error(
                             "A historical Peer evidence identity already reserves a different local sequence.",
@@ -2154,8 +2576,14 @@ impl PeerClientStore for FilePeerClientStore {
         query: PeerClientPageQuery,
     ) -> Result<PeerClientPage<StoredPeerHistoryEntry>> {
         self.assert_bound_scope(scope)?;
-        self.list_indexed(IndexKind::PeerHistory, RecordKind::History, scope, query,
-            |_| true, parse_history)
+        self.list_indexed(
+            IndexKind::PeerHistory,
+            RecordKind::History,
+            scope,
+            query,
+            |_| true,
+            parse_history,
+        )
     }
 }
 

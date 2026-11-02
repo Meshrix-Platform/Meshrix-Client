@@ -2,15 +2,20 @@
 //! Byte shapes are fixed by the endpoint/vault implementations; the entry is
 //! a separate runtime duplicating them on purpose.
 
-use sha2::{Digest, Sha256};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::canonical::canonical_json;
 
 pub const VAULT_TRANSCRIPT_DOMAIN: &str = "meshrix.private-relay.vault";
 
 /// `vaultFetchTranscript` — UTF-8 "|"-joined fixed field order.
-pub fn vault_fetch_transcript(vault_id: &str, key_id: &str, nonce: &str, issued_at: &str) -> Vec<u8> {
+pub fn vault_fetch_transcript(
+    vault_id: &str,
+    key_id: &str,
+    nonce: &str,
+    issued_at: &str,
+) -> Vec<u8> {
     [
         VAULT_TRANSCRIPT_DOMAIN,
         "vault_fetch",
@@ -56,7 +61,10 @@ pub fn vault_snapshot_digest(snapshot: &Value) -> String {
             .to_string()
     };
     let env = snapshot.get("snapshot").cloned().unwrap_or(Value::Null);
-    let ver = snapshot.get("publicVerifier").cloned().unwrap_or(Value::Null);
+    let ver = snapshot
+        .get("publicVerifier")
+        .cloned()
+        .unwrap_or(Value::Null);
     let joined = [
         VAULT_TRANSCRIPT_DOMAIN.to_string(),
         "vault_snapshot".to_string(),
@@ -66,17 +74,44 @@ pub fn vault_snapshot_digest(snapshot: &Value) -> String {
         get_num("formatVersion"),
         get_num("generation"),
         get_num("revision"),
-        env.get("algorithm").and_then(|v| v.as_str()).unwrap_or("").into(),
-        env.get("nonce").and_then(|v| v.as_str()).unwrap_or("").into(),
-        env.get("byteLength").and_then(|v| v.as_u64()).unwrap_or(0).to_string(),
-        env.get("ciphertext").and_then(|v| v.as_str()).unwrap_or("").into(),
-        ver.get("keyId").and_then(|v| v.as_str()).unwrap_or("").into(),
-        ver.get("algorithm").and_then(|v| v.as_str()).unwrap_or("").into(),
-        ver.get("publicKey").and_then(|v| v.as_str()).unwrap_or("").into(),
+        env.get("algorithm")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .into(),
+        env.get("nonce")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .into(),
+        env.get("byteLength")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .to_string(),
+        env.get("ciphertext")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .into(),
+        ver.get("keyId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .into(),
+        ver.get("algorithm")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .into(),
+        ver.get("publicKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .into(),
     ]
     .join("|");
     let digest = Sha256::digest(joined.as_bytes());
-    format!("sha256:{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    format!(
+        "sha256:{}",
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
 }
 
 /// `recoveryProofTranscript` — canonicalJson of the typed recovery proof the
@@ -95,7 +130,10 @@ pub fn recovery_proof_transcript(
     map.insert("principalRef".into(), principal_ref.into());
     map.insert("generation".into(), generation.into());
     map.insert("freshDeviceId".into(), fresh_device_id.into());
-    map.insert("freshDevicePublicKey".into(), fresh_device_public_key.into());
+    map.insert(
+        "freshDevicePublicKey".into(),
+        fresh_device_public_key.into(),
+    );
     map.insert("purpose".into(), "recover_device".into());
     canonical_json(&Value::Object(map))
 }

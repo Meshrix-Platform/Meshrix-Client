@@ -23,6 +23,12 @@ pub struct MacosKeychainCustodyAdapter {
     service: String,
 }
 
+impl Default for MacosKeychainCustodyAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MacosKeychainCustodyAdapter {
     pub fn new() -> Self {
         Self {
@@ -106,8 +112,12 @@ impl CustodyAdapter for MacosKeychainCustodyAdapter {
                 format!("security find-generic-password failed (exit {code}). {stderr}"),
             ));
         }
-        let secret = b64u_decode(stdout.trim(), 256 * 1024)
-            .map_err(|_| entry_error("custody_payload_invalid", "The Keychain entry is not valid base64."))?;
+        let secret = b64u_decode(stdout.trim(), 256 * 1024).map_err(|_| {
+            entry_error(
+                "custody_payload_invalid",
+                "The Keychain entry is not valid base64.",
+            )
+        })?;
         Ok(Some(secret))
     }
 

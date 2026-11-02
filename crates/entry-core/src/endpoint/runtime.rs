@@ -22,21 +22,18 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 
-use crate::account::{DesktopAccountClient, DesktopAuth};
+use crate::account::{DesktopAccountClient, DesktopAuth, DeviceRevokeRequest};
 use crate::b64::{b64u_decode, b64u_encode};
 use crate::custody::CustodyAdapter;
 use crate::endpoint::authority::{
     CurrentBindingResponse, EndpointAuthorityClient, EndpointSigner, ManagedRouteBinding,
 };
-use crate::endpoint::endpoint::{
-    ChannelPeer, EndpointAuthorityPort, InnerChannelHandle, PersonalEndpointAuthority,
-    PrivateEndpoint,
-};
 use crate::endpoint::identity_store::{EndpointDeviceRecord, EndpointIdentityStore};
-use crate::endpoint::operation_recovery::PermitState;
 use crate::endpoint::pairing::{
-    account_device_authorization_matches, EndpointPairingApplication,
-    EndpointPairingInviteContext,
+    account_device_authorization_matches, EndpointPairingApplication, EndpointPairingInviteContext,
+};
+use crate::endpoint::private_endpoint::{
+    EndpointAuthorityPort, OnInnerChannel, PermitLookup, PersonalEndpointAuthority, PrivateEndpoint,
 };
 use crate::endpoint::recovery_flow::{Ed25519RecoverySigner, EndpointRecoveryAuthority};
 use crate::error::{entry_error, EntryError};
@@ -64,9 +61,7 @@ use crate::wire::account::{
     AccountAuthorityBinding, PairingPeerIdentity,
 };
 use crate::wire::recovery::PRIVATE_RELAY_RECOVERY_SCHEMA_VERSION;
-use crate::wire::session::{
-    parse_session_close, parse_session_rejected, RelayAdmission,
-};
+use crate::wire::session::{parse_session_close, parse_session_rejected, RelayAdmission};
 use crate::Result;
 
 const PROFILE_SCHEMA_VERSION: u32 = 1;
@@ -101,7 +96,8 @@ fn opaque(value: &str) -> bool {
 fn token_ok(value: &str) -> bool {
     let b = value.as_bytes();
     (32..=8192).contains(&b.len())
-        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
 /// `^[A-Za-z0-9_-]{32,8192}(?:\.[A-Za-z0-9_-]{24})?$`
@@ -241,8 +237,12 @@ fn validate_completed_claim(
 
 /// `saveOwnerOnly` — atomic 0600 write inside a 0700 directory.
 fn save_owner_only(path: &std::path::Path, contents: &str) -> Result<()> {
-    let fail =
-        || personal_error("personal_endpoint_state_write_failed", "Personal endpoint state could not be saved safely.");
+    let fail = || {
+        personal_error(
+            "personal_endpoint_state_write_failed",
+            "Personal endpoint state could not be saved safely.",
+        )
+    };
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(dir).map_err(|_| fail())?;
     #[cfg(unix)]
@@ -333,9 +333,16 @@ fn default_profile(relay_service: &url::Url) -> PersonalEndpointProfile {
     }
 }
 
-fn load_profile(path: &std::path::Path, relay_service: &url::Url) -> Result<PersonalEndpointProfile> {
-    let fail =
-        || personal_error("personal_endpoint_state_invalid", "Personal endpoint state is malformed or unsupported.");
+fn load_profile(
+    path: &std::path::Path,
+    relay_service: &url::Url,
+) -> Result<PersonalEndpointProfile> {
+    let fail = || {
+        personal_error(
+            "personal_endpoint_state_invalid",
+            "Personal endpoint state is malformed or unsupported.",
+        )
+    };
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -352,30 +359,27 @@ fn load_profile(path: &std::path::Path, relay_service: &url::Url) -> Result<Pers
     let valid = profile.schema_version == PROFILE_SCHEMA_VERSION
         && opaque(&profile.endpoint_device_id)
         && opaque(&profile.route_id)
-        && profile.peer_store_key.as_deref().map_or(true, opaque)
-        && profile.prior_account_id.as_deref().map_or(true, opaque)
+        && profile.peer_store_key.as_deref().is_none_or(opaque)
+        && profile.prior_account_id.as_deref().is_none_or(opaque)
         && ["unregistered", "enrolled", "revoked"].contains(&profile.state.as_str())
         && (profile.account.is_none() || binding_ok(profile.account.as_ref()))
-        && profile.tenant_id.as_deref().map_or(true, opaque)
-        && profile.vault_id.as_deref().map_or(true, opaque)
-        && profile.endpoint_principal_ref.as_deref().map_or(true, opaque)
-        && profile.capability_grant_ref.as_deref().map_or(true, opaque)
+        && profile.tenant_id.as_deref().is_none_or(opaque)
+        && profile.vault_id.as_deref().is_none_or(opaque)
+        && profile.endpoint_principal_ref.as_deref().is_none_or(opaque)
+        && profile.capability_grant_ref.as_deref().is_none_or(opaque)
         && profile
             .pending_route_revocation_operation_id
             .as_deref()
-            .map_or(true, opaque)
-        && profile
-            .route_revocations
-            .iter()
-            .all(|r| {
-                r.authority_revoked
-                    && opaque(&r.operation_id)
-                    && (r.target == "route" || r.target == "device")
-                    && opaque(&r.tenant_id)
-                    && opaque(&r.route_id)
-                    && opaque(&r.device_id)
-                    && (r.enforcement == "pending" || r.enforcement == "complete")
-            });
+            .is_none_or(opaque)
+        && profile.route_revocations.iter().all(|r| {
+            r.authority_revoked
+                && opaque(&r.operation_id)
+                && (r.target == "route" || r.target == "device")
+                && opaque(&r.tenant_id)
+                && opaque(&r.route_id)
+                && opaque(&r.device_id)
+                && (r.enforcement == "pending" || r.enforcement == "complete")
+        });
     if !valid {
         return Err(fail());
     }
@@ -619,7 +623,8 @@ impl PersonalEndpointRuntime {
             ));
         }
         let data_dir = options.data_dir.join(PRIVATE_PERSONAL_PREFIX);
-        let relay_base = normalize_relay_base(&options.relay_service, options.allow_insecure_loopback)?;
+        let relay_base =
+            normalize_relay_base(&options.relay_service, options.allow_insecure_loopback)?;
         let account_origin = crate::account::normalize_account_origin(&options.account_origin)?;
         let profile_path = data_dir.join(PROFILE_FILE);
         let profile = load_profile(&profile_path, &relay_base)?;
@@ -672,7 +677,11 @@ impl PersonalEndpointRuntime {
     }
 
     pub fn peer_client(&self) -> Option<Rc<PeerClient>> {
-        self.inner.borrow().peer_binding.as_ref().map(|b| b.client.clone())
+        self.inner
+            .borrow()
+            .peer_binding
+            .as_ref()
+            .map(|b| b.client.clone())
     }
 
     /// Claimed `(tenant, route, local endpoint device)` tuple — present once
@@ -716,7 +725,11 @@ impl PersonalEndpointRuntime {
             let inner = self.inner.borrow();
             match inner.profile.state.as_str() {
                 "enrolled" => {
-                    if inner.profile.account.as_ref().map(|a| a.account_id.as_str())
+                    if inner
+                        .profile
+                        .account
+                        .as_ref()
+                        .map(|a| a.account_id.as_str())
                         != Some(input.account.account_id.as_str())
                     {
                         return Err(personal_error(
@@ -770,14 +783,13 @@ impl PersonalEndpointRuntime {
                     Some(device_id.clone()),
                 )?,
             };
-            let keypair =
-                load_device_keypair(&*custody, Some(DEVICE_CUSTODY_PREFIX), &device_id)?
-                    .ok_or_else(|| {
-                        personal_error(
-                            "personal_endpoint_key_unavailable",
-                            "The endpoint signing key is unavailable in local custody.",
-                        )
-                    })?;
+            let keypair = load_device_keypair(&*custody, Some(DEVICE_CUSTODY_PREFIX), &device_id)?
+                .ok_or_else(|| {
+                    personal_error(
+                        "personal_endpoint_key_unavailable",
+                        "The endpoint signing key is unavailable in local custody.",
+                    )
+                })?;
             (identity, Arc::new(keypair))
         };
         {
@@ -811,7 +823,11 @@ impl PersonalEndpointRuntime {
                 "A pending endpoint claim belongs to a different local identity or account. Preserve it or use a separate profile.",
             ));
         }
-        let mut checkpoint = if checkpoint_matches { claim_secret } else { None };
+        let mut checkpoint = if checkpoint_matches {
+            claim_secret
+        } else {
+            None
+        };
         // A prepared-phase checkpoint whose claim is no longer valid (expired,
         // rotated identity, stale authority response) is not resumable — the
         // authority expires it server-side, so drop it and prepare again.
@@ -857,10 +873,9 @@ impl PersonalEndpointRuntime {
             let prepared_value = {
                 let body = {
                     let mut body = prepare_body;
-                    body.as_object_mut().unwrap().insert(
-                        "desktopProof".into(),
-                        desktop_proof.to_json(),
-                    );
+                    body.as_object_mut()
+                        .unwrap()
+                        .insert("desktopProof".into(), desktop_proof.to_json());
                     body
                 };
                 spawn_blocking(move || {
@@ -952,9 +967,10 @@ impl PersonalEndpointRuntime {
             checkpoint.operation_id = Some(b64u_encode(&random_bytes(32)));
             self.save_claim_checkpoint(&checkpoint)?;
         }
-        let (Some(permit_id), Some(operation_id)) =
-            (checkpoint.permit_id.clone(), checkpoint.operation_id.clone())
-        else {
+        let (Some(permit_id), Some(operation_id)) = (
+            checkpoint.permit_id.clone(),
+            checkpoint.operation_id.clone(),
+        ) else {
             return Err(personal_error(
                 "personal_endpoint_claim_checkpoint_invalid",
                 "The endpoint claim checkpoint is missing its idempotent completion identity.",
@@ -1031,7 +1047,7 @@ impl PersonalEndpointRuntime {
                         {
                             continue;
                         }
-                        return Err(e.into());
+                        return Err(e);
                     }
                     Err(_) => {
                         return Err(personal_error(
@@ -1056,7 +1072,12 @@ impl PersonalEndpointRuntime {
                     // settled slowly is re-claimed idempotently on retry.
                     if checkpoint.phase == "ready" {
                         let claim_ref = claim_secret_ref(&checkpoint.route_id);
-                        let _ = self.inner.borrow().options.custody.delete_secret(&claim_ref);
+                        let _ = self
+                            .inner
+                            .borrow()
+                            .options
+                            .custody
+                            .delete_secret(&claim_ref);
                     }
                     return Err(personal_error(
                         "account_endpoint_claim_unsettled",
@@ -1209,7 +1230,12 @@ impl PersonalEndpointRuntime {
         }
         self.save_profile()?;
         let claim_ref = claim_secret_ref(&checkpoint.route_id);
-        let _ = self.inner.borrow().options.custody.delete_secret(&claim_ref);
+        let _ = self
+            .inner
+            .borrow()
+            .options
+            .custody
+            .delete_secret(&claim_ref);
         self.load_claimed_identity()?;
         self.ensure_peer_identity()?;
         self.emit_state();
@@ -1312,8 +1338,10 @@ impl PersonalEndpointRuntime {
             inner.profile.admission_generation = None;
             inner.profile.revocation_revision = None;
             inner.profile.pending_route_revocation_operation_id = None;
-            inner.peer_store_dir =
-                inner.data_dir.join(PEER_STORE_DIR).join(&replacement_route_id);
+            inner.peer_store_dir = inner
+                .data_dir
+                .join(PEER_STORE_DIR)
+                .join(&replacement_route_id);
             inner.peer_binding = None;
             inner.peer_identity = None;
             inner.peer_crypto_store = None;
@@ -1388,7 +1416,10 @@ impl PersonalEndpointRuntime {
         }
         let (pairing, vault_id) = {
             let inner = self.inner.borrow();
-            (inner.pairing.clone().unwrap(), inner.profile.vault_id.clone())
+            (
+                inner.pairing.clone().unwrap(),
+                inner.profile.vault_id.clone(),
+            )
         };
         let invite_value = {
             let mut app = pairing.lock().unwrap();
@@ -1466,28 +1497,18 @@ impl PersonalEndpointRuntime {
             }
             AuthorityDecision::Current(_) => {}
         }
-        let endpoint_key = self
-            .inner
-            .borrow()
-            .endpoint_key
-            .clone()
-            .ok_or_else(|| {
-                personal_error(
-                    "personal_endpoint_key_unavailable",
-                    "The endpoint signing key is unavailable in local custody.",
-                )
-            })?;
-        let device_identity = self
-            .inner
-            .borrow()
-            .device_identity
-            .clone()
-            .ok_or_else(|| {
-                personal_error(
-                    "personal_endpoint_key_unavailable",
-                    "The endpoint public identity is unavailable in local custody.",
-                )
-            })?;
+        let endpoint_key = self.inner.borrow().endpoint_key.clone().ok_or_else(|| {
+            personal_error(
+                "personal_endpoint_key_unavailable",
+                "The endpoint signing key is unavailable in local custody.",
+            )
+        })?;
+        let device_identity = self.inner.borrow().device_identity.clone().ok_or_else(|| {
+            personal_error(
+                "personal_endpoint_key_unavailable",
+                "The endpoint public identity is unavailable in local custody.",
+            )
+        })?;
         {
             let inner = self.inner.borrow();
             let identity = inner.identity.lock().unwrap();
@@ -1557,13 +1578,9 @@ impl PersonalEndpointRuntime {
                 role: "endpoint".to_string(),
                 mode: "personal".to_string(),
                 admission_generation: inner.profile.admission_generation.unwrap_or(0),
-                revocation_revision: inner
-                    .profile
-                    .revocation_revision
-                    .unwrap_or(0)
-                    .max(identity.revocation_revision(
-                        inner.profile.tenant_id.as_deref().unwrap_or(""),
-                    )),
+                revocation_revision: inner.profile.revocation_revision.unwrap_or(0).max(
+                    identity.revocation_revision(inner.profile.tenant_id.as_deref().unwrap_or("")),
+                ),
             }
         };
         let credential = self.load_relay_admission()?;
@@ -1589,7 +1606,12 @@ impl PersonalEndpointRuntime {
         let generation = self.inner.borrow().transport_generation;
 
         let cert = self.issue_endpoint_certificate(&device_identity)?;
-        let endpoint = self.build_endpoint(transport.sink(), &admission, cert.cert_der.clone(), &endpoint_key);
+        let endpoint = self.build_endpoint(
+            transport.sink(),
+            &admission,
+            cert.cert_der.clone(),
+            &endpoint_key,
+        );
         let peer_route = PeerRouteIdentity {
             tenant_id: admission.tenant_id.clone(),
             route_id: admission.route_id.clone(),
@@ -1606,7 +1628,14 @@ impl PersonalEndpointRuntime {
         }
         if !self.inner.borrow().inbound_handlers.is_empty() {
             self.attach_peer_dispatch();
-            let client = self.inner.borrow().peer_binding.as_ref().unwrap().client.clone();
+            let client = self
+                .inner
+                .borrow()
+                .peer_binding
+                .as_ref()
+                .unwrap()
+                .client
+                .clone();
             tokio::task::spawn_local(async move {
                 let _ = client.retry_pending_dispatch().await;
             });
@@ -1634,17 +1663,15 @@ impl PersonalEndpointRuntime {
     ) -> PrivateEndpoint<WsSink> {
         let identity = self.inner.borrow().identity.clone();
         let pairing = self.inner.borrow().pairing.clone();
-        let permit_lookup: Arc<dyn Fn(&str) -> Option<PermitState> + Send + Sync> =
-            Arc::new(|_| None);
+        let permit_lookup: PermitLookup = Arc::new(|_| None);
         let authority: Arc<dyn EndpointAuthorityPort> = Arc::new(PersonalEndpointAuthority {
             scope: TRUST_SCOPE.to_string(),
         });
-        let on_inner_channel: Arc<dyn Fn(Arc<InnerChannelHandle>, ChannelPeer) + Send + Sync> =
-            Arc::new(|_channel, _peer| {
-                // The inner TLS channel carries pairing control only;
-                // `EndpointShared::dispatch_account_message` handles each
-                // line — no additional per-channel loop is required.
-            });
+        let on_inner_channel: OnInnerChannel = Arc::new(|_channel, _peer| {
+            // The inner TLS channel carries pairing control only;
+            // `EndpointShared::dispatch_account_message` handles each
+            // line — no additional per-channel loop is required.
+        });
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<()>();
         {
             // Channel threads produce outbound TLS records asynchronously;
@@ -1717,9 +1744,7 @@ impl PersonalEndpointRuntime {
 
     fn is_current_transport(&self, generation: u64) -> bool {
         let inner = self.inner.borrow();
-        !inner.stopping
-            && inner.transport.is_some()
-            && inner.transport_generation == generation
+        !inner.stopping && inner.transport.is_some() && inner.transport_generation == generation
     }
 
     fn on_socket_open(&self) {
@@ -1745,7 +1770,13 @@ impl PersonalEndpointRuntime {
     }
 
     fn on_socket_close(&self) {
-        if let Some(client) = self.inner.borrow().peer_binding.as_ref().map(|b| b.client.clone()) {
+        if let Some(client) = self
+            .inner
+            .borrow()
+            .peer_binding
+            .as_ref()
+            .map(|b| b.client.clone())
+        {
             client.transport_lost();
         }
         let rejected = {
@@ -1793,8 +1824,8 @@ impl PersonalEndpointRuntime {
         } else {
             None
         };
-        let current_rejection = rejected.is_some()
-            && (session_state == "open_sent" || session_state == "reconnecting");
+        let current_rejection =
+            rejected.is_some() && (session_state == "open_sent" || session_state == "reconnecting");
         let current_close = closed
             .as_ref()
             .is_some_and(|(sid, _, _)| Some(sid) == session_id.as_ref())
@@ -1809,8 +1840,7 @@ impl PersonalEndpointRuntime {
             });
         let current_admission = kind == Some("session-admitted")
             && (session_state == "open_sent" || session_state == "reconnecting");
-        let current_restore =
-            kind == Some("session-restored") && session_state == "reconnecting";
+        let current_restore = kind == Some("session-restored") && session_state == "reconnecting";
         // Terminal messages from an older session must never close the
         // current generation.
         if (kind == Some("session-rejected") && !current_rejection)
@@ -1820,8 +1850,12 @@ impl PersonalEndpointRuntime {
         }
         if is_peer_schema_message(message) {
             if session_state != "closed" && session_state != "rejected" {
-                if let Some(client) =
-                    self.inner.borrow().peer_binding.as_ref().map(|b| b.client.clone())
+                if let Some(client) = self
+                    .inner
+                    .borrow()
+                    .peer_binding
+                    .as_ref()
+                    .map(|b| b.client.clone())
                 {
                     client.handle_inbound_message(message);
                 }
@@ -1829,8 +1863,12 @@ impl PersonalEndpointRuntime {
             return;
         }
         if current_rejection || current_close {
-            if let Some(client) =
-                self.inner.borrow().peer_binding.as_ref().map(|b| b.client.clone())
+            if let Some(client) = self
+                .inner
+                .borrow()
+                .peer_binding
+                .as_ref()
+                .map(|b| b.client.clone())
             {
                 client.transport_lost();
             }
@@ -1853,9 +1891,7 @@ impl PersonalEndpointRuntime {
             .borrow()
             .endpoint
             .as_ref()
-            .map(|e| {
-                e.session.state() == "admitted" || e.session.state() == "streaming"
-            })
+            .map(|e| e.session.state() == "admitted" || e.session.state() == "streaming")
             .unwrap_or(false);
         if (current_admission || current_restore) && admitted {
             self.inner.borrow_mut().reconnect_attempt = 0;
@@ -1959,19 +1995,24 @@ impl PersonalEndpointRuntime {
                 inner.peer_store_dir.clone(),
             )
         };
-        let peer_id = peer_id_for_route_device(&tenant_id, &route_id, &device_id).ok_or_else(|| {
-            personal_error(
-                "peer_identity_invalid",
-                "Account-assigned route identifiers cannot derive a safe peer identity.",
-            )
-        })?;
+        let peer_id =
+            peer_id_for_route_device(&tenant_id, &route_id, &device_id).ok_or_else(|| {
+                personal_error(
+                    "peer_identity_invalid",
+                    "Account-assigned route identifiers cannot derive a safe peer identity.",
+                )
+            })?;
         std::fs::create_dir_all(&peer_store_dir).map_err(|_| {
-            personal_error("peer_store_error", "The peer store directory could not be created.")
+            personal_error(
+                "peer_store_error",
+                "The peer store directory could not be created.",
+            )
         })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&peer_store_dir, std::fs::Permissions::from_mode(0o700));
+            let _ =
+                std::fs::set_permissions(&peer_store_dir, std::fs::Permissions::from_mode(0o700));
         }
         let crypto_store: Rc<RefCell<dyn PeerCryptoStore>> =
             match &self.inner.borrow().peer_crypto_store {
@@ -2050,13 +2091,14 @@ impl PersonalEndpointRuntime {
                     )
                 })?;
         let keypair = Arc::new(
-            load_device_keypair(&*custody, Some(DEVICE_CUSTODY_PREFIX), &device_id)?
-                .ok_or_else(|| {
+            load_device_keypair(&*custody, Some(DEVICE_CUSTODY_PREFIX), &device_id)?.ok_or_else(
+                || {
                     personal_error(
                         "personal_endpoint_key_unavailable",
                         "The enrolled endpoint key is missing from local custody.",
                     )
-                })?,
+                },
+            )?,
         );
         let certificate = issue_endpoint_certificate_for(&keypair, &identity)?;
         if certificate.spki_pin != pin_ref {
@@ -2109,7 +2151,10 @@ impl PersonalEndpointRuntime {
             .peer_crypto_store
             .clone()
             .ok_or_else(|| {
-                personal_error("peer_store_error", "The peer crypto store is not initialized.")
+                personal_error(
+                    "peer_store_error",
+                    "The peer crypto store is not initialized.",
+                )
             })?;
         let client_store =
             FilePeerClientStore::new(self.inner.borrow().peer_store_dir.join("client"))?;
@@ -2154,7 +2199,12 @@ impl PersonalEndpointRuntime {
     }
 
     async fn finish_peer_admission(&self) {
-        let Some(client) = self.inner.borrow().peer_binding.as_ref().map(|b| b.client.clone())
+        let Some(client) = self
+            .inner
+            .borrow()
+            .peer_binding
+            .as_ref()
+            .map(|b| b.client.clone())
         else {
             return;
         };
@@ -2234,12 +2284,12 @@ impl PersonalEndpointRuntime {
     /// `onInboundMessage` — register a dispatch handler; installing the
     /// first handler wires the client's dispatch and retries pending inbox.
     /// Returns the unsubscribe closure.
-    pub fn on_inbound_message(
-        &self,
-        handler: PersonalEndpointInboundHandler,
-    ) -> Box<dyn Fn()> {
+    pub fn on_inbound_message(&self, handler: PersonalEndpointInboundHandler) -> Box<dyn Fn()> {
         {
-            self.inner.borrow_mut().inbound_handlers.push(handler.clone());
+            self.inner
+                .borrow_mut()
+                .inbound_handlers
+                .push(handler.clone());
         }
         if self.inner.borrow().peer_binding.is_some() {
             self.attach_peer_dispatch();
@@ -2271,7 +2321,12 @@ impl PersonalEndpointRuntime {
     }
 
     fn attach_peer_dispatch(&self) {
-        let Some(client) = self.inner.borrow().peer_binding.as_ref().map(|b| b.client.clone())
+        let Some(client) = self
+            .inner
+            .borrow()
+            .peer_binding
+            .as_ref()
+            .map(|b| b.client.clone())
         else {
             return;
         };
@@ -2359,7 +2414,9 @@ impl PersonalEndpointRuntime {
                     "Personal endpoint PeerClient is not running.",
                 )
             })?;
-        client.send_message(peer_device_id, plaintext, message_id).await
+        client
+            .send_message(peer_device_id, plaintext, message_id)
+            .await
     }
 
     pub async fn is_peer_reachable(&self, peer_device_id: &str) -> bool {
@@ -2417,7 +2474,10 @@ impl PersonalEndpointRuntime {
         let entry = identity.device(peer_device_id)?;
         if entry.role != "entry"
             || entry.revoked
-            || !same_binding(entry.account_binding.as_ref(), inner.profile.account.as_ref())
+            || !same_binding(
+                entry.account_binding.as_ref(),
+                inner.profile.account.as_ref(),
+            )
             || Some(&entry.tenant_id) != inner.profile.tenant_id.as_ref()
             || entry.route_id != inner.profile.route_id
         {
@@ -2451,7 +2511,10 @@ impl PersonalEndpointRuntime {
             let inner = self.inner.borrow();
             if entry.role != "entry"
                 || entry.revoked
-                || !same_binding(entry.account_binding.as_ref(), inner.profile.account.as_ref())
+                || !same_binding(
+                    entry.account_binding.as_ref(),
+                    inner.profile.account.as_ref(),
+                )
                 || Some(&entry.tenant_id) != inner.profile.tenant_id.as_ref()
                 || entry.route_id != inner.profile.route_id
             {
@@ -2535,7 +2598,10 @@ impl PersonalEndpointRuntime {
             let inner = self.inner.borrow();
             if entry.role != "entry"
                 || entry.revoked
-                || !same_binding(entry.account_binding.as_ref(), inner.profile.account.as_ref())
+                || !same_binding(
+                    entry.account_binding.as_ref(),
+                    inner.profile.account.as_ref(),
+                )
                 || Some(&entry.tenant_id) != inner.profile.tenant_id.as_ref()
                 || entry.route_id != inner.profile.route_id
             {
@@ -2594,7 +2660,10 @@ impl PersonalEndpointRuntime {
         }
         let (binding, authority) = {
             let inner = self.inner.borrow();
-            (entry.account_binding.clone(), inner.account_authority.clone())
+            (
+                entry.account_binding.clone(),
+                inner.account_authority.clone(),
+            )
         };
         let (Some(binding), Some(authority)) = (binding, authority) else {
             return AuthorityDecision::Revoked;
@@ -2685,7 +2754,11 @@ impl PersonalEndpointRuntime {
                     "The retained route identity is incomplete; no replacement route was created.",
                 ));
             }
-            if inner.profile.pending_route_revocation_operation_id.is_none() {
+            if inner
+                .profile
+                .pending_route_revocation_operation_id
+                .is_none()
+            {
                 inner.profile.pending_route_revocation_operation_id =
                     Some(b64u_encode(&random_bytes(32)));
             }
@@ -2714,10 +2787,12 @@ impl PersonalEndpointRuntime {
         let receipt = spawn_blocking(move || {
             let client = DesktopAccountClient::new(&origin, access)?;
             client.revoke_device(
-                &operation_id,
-                &tenant_id,
-                &route_id,
-                &device_id,
+                &DeviceRevokeRequest {
+                    operation_id: operation_id.as_str(),
+                    tenant_id: tenant_id.as_str(),
+                    route_id: route_id.as_str(),
+                    device_id: device_id.as_str(),
+                },
                 &auth,
                 &public_key,
                 &move |msg: &[u8]| key.sign(msg),
@@ -2781,8 +2856,7 @@ impl PersonalEndpointRuntime {
         let ref_ = claim_secret_ref(&self.inner.borrow().profile.route_id);
         let bytes = self.inner.borrow().options.custody.load_secret(&ref_)?;
         let Some(bytes) = bytes else { return Ok(None) };
-        let checkpoint: ClaimCheckpoint =
-            serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let checkpoint: ClaimCheckpoint = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         if !validate_checkpoint(&checkpoint) {
             return Err(invalid());
         }
@@ -2809,7 +2883,10 @@ impl PersonalEndpointRuntime {
             let inner = self.inner.borrow();
             (
                 inner.profile_path.clone(),
-                format!("{}\n", serde_json::to_string(&inner.profile).unwrap_or_default()),
+                format!(
+                    "{}\n",
+                    serde_json::to_string(&inner.profile).unwrap_or_default()
+                ),
             )
         };
         save_owner_only(&path, &body)
@@ -2959,10 +3036,18 @@ impl PersonalEndpointRuntime {
             // stores are untouched.
             let (sink, admission, cert_der, key) = {
                 let inner = self.inner.borrow();
-                let Some(transport) = inner.transport.as_ref() else { return };
-                let Some(key) = inner.endpoint_key.clone() else { return };
-                let Some(identity) = inner.device_identity.clone() else { return };
-                let Ok(cert) = self.issue_endpoint_certificate(&identity) else { return };
+                let Some(transport) = inner.transport.as_ref() else {
+                    return;
+                };
+                let Some(key) = inner.endpoint_key.clone() else {
+                    return;
+                };
+                let Some(identity) = inner.device_identity.clone() else {
+                    return;
+                };
+                let Ok(cert) = self.issue_endpoint_certificate(&identity) else {
+                    return;
+                };
                 let admission = RelayAdmission {
                     tenant_id: inner.profile.tenant_id.clone().unwrap_or_default(),
                     route_id: inner.profile.route_id.clone(),

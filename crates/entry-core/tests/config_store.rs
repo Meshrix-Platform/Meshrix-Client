@@ -105,5 +105,8 @@ fn duplicate_principal_records_collapse_to_last() {
     store.load().unwrap();
     assert_eq!(store.config().connections.len(), 1);
     assert_eq!(store.config().connections[0].connection_id, "conn.new");
-    assert_eq!(store.config().connections[0].relay_credential_ref, "ref.new");
+    assert_eq!(
+        store.config().connections[0].relay_credential_ref,
+        "ref.new"
+    );
 }

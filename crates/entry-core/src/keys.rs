@@ -15,7 +15,9 @@ pub const ENTRY_KDF_SALT: &[u8] = b"meshrix/entry/recovery-root/v1";
 
 /// DER prefix of an Ed25519 SubjectPublicKeyInfo (`300a`+ the RFC 8410
 /// `id-Ed25519` algorithm OID).
-const ED25519_SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
 
 /// PKCS#8 DER prefix for an Ed25519 private key (`OneAsymmetricKey` with the
 /// RFC 8410 `id-Ed25519` algorithm id); Node's
@@ -77,7 +79,12 @@ pub fn ed25519_pkcs8_der(signing_key: &SigningKey) -> Vec<u8> {
 /// Rebuild from the custodied PKCS#8 DER (accepts the 48-byte Node shape or a
 /// bare 32-byte seed for forward compatibility).
 pub fn ed25519_keypair_from_pkcs8(der: &[u8]) -> Result<Ed25519Keypair> {
-    let invalid = || entry_error("custody_payload_invalid", "Custodied key is not PKCS#8 Ed25519.");
+    let invalid = || {
+        entry_error(
+            "custody_payload_invalid",
+            "Custodied key is not PKCS#8 Ed25519.",
+        )
+    };
     let seed: [u8; 32] = if der.len() == 48 && der[..16] == ED25519_PKCS8_PREFIX {
         der[16..].try_into().map_err(|_| invalid())?
     } else if der.len() == 32 {

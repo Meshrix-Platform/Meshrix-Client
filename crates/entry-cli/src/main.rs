@@ -368,7 +368,6 @@ fn open_service(cli: &Cli) -> anyhow::Result<EntryService> {
         allow_insecure_loopback: cli.allow_insecure_loopback,
         custody,
         file_custody,
-        ..ServiceConfig::default()
     };
     Ok(EntryService::open(data_dir(cli), config)?)
 }
@@ -438,9 +437,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
 
-    match &cli.command {
-        Command::Tui => return tui::run(open_service(&cli)?).await,
-        _ => {}
+    if let Command::Tui = &cli.command {
+        return tui::run(open_service(&cli)?).await;
     }
 
     let service = open_service(&cli)?;
@@ -713,12 +711,14 @@ async fn main() -> anyhow::Result<()> {
             let record = service
                 .application_submit(
                     connection_id,
-                    None,
-                    caller_agent.clone(),
-                    agent,
-                    prompt,
-                    model.clone(),
-                    effort.clone(),
+                    meshrix_entry_core::peer::PeerApplicationSubmit {
+                        operation_id: None,
+                        caller_agent_id: caller_agent.clone(),
+                        target_agent_id: agent.to_string(),
+                        prompt: prompt.to_string(),
+                        model: model.clone(),
+                        effort: effort.clone(),
+                    },
                 )
                 .await?;
             print_json(&serde_json::to_value(&record)?);
@@ -966,7 +966,7 @@ async fn main() -> anyhow::Result<()> {
                         None => None,
                     };
                     let outcome = service
-                    .import_recovery_text(&recovery_text, service_url.as_deref(), provisioner.as_ref().map(|p| -> &dyn meshrix_entry_core::recovery::service::RecoveryAccessPort { p }))
+                    .import_recovery_text(recovery_text, service_url.as_deref(), provisioner.as_ref().map(|p| -> &dyn meshrix_entry_core::recovery::service::RecoveryAccessPort { p }))
                     .await?;
                     print_json(&serde_json::json!({
                         "phase": match &outcome {
@@ -1060,7 +1060,7 @@ fn endpoint_step_up_driver(service: std::sync::Arc<EntryService>) -> StepUpDrive
                         return Ok(PersonalEndpointStepUpResult {
                             account,
                             permit_id,
-                            target,
+                            target: *target,
                         });
                     }
                 }
@@ -1327,10 +1327,7 @@ mod agent_mcp {
             ));
         }
         let method = body.get("method").and_then(Value::as_str).unwrap();
-        let Some(id) = body.get("id") else {
-            return None;
-        };
-        let id = id.clone();
+        let id = body.get("id")?.clone();
 
         match method {
             "initialize" => {
@@ -1417,12 +1414,14 @@ mod agent_mcp {
                     let record = service
                         .application_submit(
                             handle_id,
-                            Some(operation_id.to_string()),
-                            None,
-                            agent,
-                            prompt,
-                            model,
-                            effort,
+                            meshrix_entry_core::peer::PeerApplicationSubmit {
+                                operation_id: Some(operation_id.to_string()),
+                                caller_agent_id: None,
+                                target_agent_id: agent.to_string(),
+                                prompt: prompt.to_string(),
+                                model,
+                                effort,
+                            },
                         )
                         .await?;
                     serde_json::to_value(record).map_err(anyhow::Error::from)
@@ -1497,7 +1496,7 @@ mod tui {
         Key(KeyCode),
         Event(String, EntrySessionEvent),
         /// Durable operation record pushed by the peer host.
-        Op(PeerApplicationRecord),
+        Op(Box<PeerApplicationRecord>),
         Log(String),
     }
 
@@ -1613,15 +1612,17 @@ mod tui {
                 terminal.draw(|f| {
                     draw(
                         f,
-                        &state,
-                        selected,
-                        &logs,
-                        &ops,
-                        &profiles,
-                        &cards,
-                        show_profiles,
-                        show_cards,
-                        &service,
+                        &TuiView {
+                            state: &state,
+                            selected,
+                            logs: &logs,
+                            ops: &ops,
+                            profiles: &profiles,
+                            cards: &cards,
+                            show_profiles,
+                            show_cards,
+                            service: &service,
+                        },
                     )
                 })?;
                 let Some(msg) = rx.recv().await else { break };
@@ -1642,10 +1643,10 @@ mod tui {
                             cards = service.agent_cards().await.unwrap_or_default();
                         }
                     }
-                    Msg::Key(KeyCode::Down) | Msg::Key(KeyCode::Char('j')) => {
-                        if selected + 1 < state.connections.len() {
-                            selected += 1;
-                        }
+                    Msg::Key(KeyCode::Down) | Msg::Key(KeyCode::Char('j'))
+                        if selected + 1 < state.connections.len() =>
+                    {
+                        selected += 1;
                     }
                     Msg::Key(KeyCode::Up) | Msg::Key(KeyCode::Char('k')) => {
                         selected = selected.saturating_sub(1);
@@ -1677,7 +1678,7 @@ mod tui {
                                 ));
                             }
                         }
-                        ops.insert(record.operation_id.clone(), record);
+                        ops.insert(record.operation_id.clone(), *record);
                     }
                     // Operation keys: 1-9 select a pending permission option,
                     // n denies, x cancels the newest non-terminal op.
@@ -1756,18 +1757,32 @@ mod tui {
         result
     }
 
-    fn draw(
-        f: &mut ratatui::Frame,
-        state: &ServiceState,
+    /// Everything `draw` renders in one pass — the borrowed service snapshot
+    /// plus the toggles the TUI mutates between frames.
+    struct TuiView<'a> {
+        state: &'a ServiceState,
         selected: usize,
-        logs: &[String],
-        ops: &std::collections::HashMap<String, PeerApplicationRecord>,
-        profiles: &[awp::Profile],
-        cards: &[AgentCardAvailability],
+        logs: &'a [String],
+        ops: &'a std::collections::HashMap<String, PeerApplicationRecord>,
+        profiles: &'a [awp::Profile],
+        cards: &'a [AgentCardAvailability],
         show_profiles: bool,
         show_cards: bool,
-        service: &EntryService,
-    ) {
+        service: &'a EntryService,
+    }
+
+    fn draw(f: &mut ratatui::Frame, view: &TuiView<'_>) {
+        let TuiView {
+            state,
+            selected,
+            logs,
+            ops,
+            profiles,
+            cards,
+            show_profiles,
+            show_cards,
+            service,
+        } = *view;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([

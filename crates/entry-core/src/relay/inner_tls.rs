@@ -34,7 +34,11 @@ pub struct PinVerifier {
 
 impl PinVerifier {
     pub fn new(pinned: HashSet<String>, provider: Arc<CryptoProvider>) -> Self {
-        Self { pinned, provider, verified_pin: Arc::new(Mutex::new(None)) }
+        Self {
+            pinned,
+            provider,
+            verified_pin: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn verified_pin(&self) -> Arc<Mutex<Option<String>>> {
@@ -51,9 +55,8 @@ impl ServerCertVerifier for PinVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, RustlsError> {
-        let pin = spki_pin_from_cert_der(end_entity.as_ref()).ok_or_else(|| {
-            RustlsError::General("unparsable peer certificate".into())
-        })?;
+        let pin = spki_pin_from_cert_der(end_entity.as_ref())
+            .ok_or_else(|| RustlsError::General("unparsable peer certificate".into()))?;
         if !self.pinned.contains(&pin) {
             return Err(RustlsError::General(
                 "inner_tls_peer_unpinned: peer identity is not pinned for this endpoint".into(),
@@ -69,7 +72,9 @@ impl ServerCertVerifier for PinVerifier {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
-        Err(RustlsError::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOffered))
+        Err(RustlsError::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
     }
 
     fn verify_tls13_signature(
@@ -78,7 +83,12 @@ impl ServerCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -105,15 +115,28 @@ pub fn pinned_connector(
     let verified_pin = verifier.verified_pin();
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| entry_error("inner_tls_config", format!("TLS 1.3 negotiation unavailable: {e}")))?
+        .map_err(|e| {
+            entry_error(
+                "inner_tls_config",
+                format!("TLS 1.3 negotiation unavailable: {e}"),
+            )
+        })?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(
             vec![CertificateDer::from(client_cert_der)],
             PrivateKeyDer::Pkcs8(client_key_der.into()),
         )
-        .map_err(|e| entry_error("inner_tls_config", format!("Entry device credential rejected: {e}")))?;
-    Ok((tokio_rustls::TlsConnector::from(Arc::new(config)), verified_pin))
+        .map_err(|e| {
+            entry_error(
+                "inner_tls_config",
+                format!("Entry device credential rejected: {e}"),
+            )
+        })?;
+    Ok((
+        tokio_rustls::TlsConnector::from(Arc::new(config)),
+        verified_pin,
+    ))
 }
 
 /// Server name carried in the inner handshake — matches the TypeScript
@@ -136,7 +159,11 @@ pub struct ClientPinVerifier {
 
 impl ClientPinVerifier {
     pub fn new(pinned: HashSet<String>, provider: Arc<CryptoProvider>) -> Self {
-        Self { pinned, provider, verified_pin: Arc::new(Mutex::new(None)) }
+        Self {
+            pinned,
+            provider,
+            verified_pin: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn verified_pin(&self) -> Arc<Mutex<Option<String>>> {
@@ -155,9 +182,8 @@ impl rustls::server::danger::ClientCertVerifier for ClientPinVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> std::result::Result<rustls::server::danger::ClientCertVerified, RustlsError> {
-        let pin = spki_pin_from_cert_der(end_entity.as_ref()).ok_or_else(|| {
-            RustlsError::General("unparsable peer certificate".into())
-        })?;
+        let pin = spki_pin_from_cert_der(end_entity.as_ref())
+            .ok_or_else(|| RustlsError::General("unparsable peer certificate".into()))?;
         if !self.pinned.contains(&pin) {
             return Err(RustlsError::General(
                 "inner_tls_peer_unpinned: peer identity is not pinned for this endpoint".into(),
@@ -173,7 +199,9 @@ impl rustls::server::danger::ClientCertVerifier for ClientPinVerifier {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
-        Err(RustlsError::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOffered))
+        Err(RustlsError::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
     }
 
     fn verify_tls13_signature(
@@ -182,7 +210,12 @@ impl rustls::server::danger::ClientCertVerifier for ClientPinVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -205,14 +238,27 @@ pub fn pinned_acceptor(
     let verified_pin = verifier.verified_pin();
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| entry_error("inner_tls_config", format!("TLS 1.3 negotiation unavailable: {e}")))?
+        .map_err(|e| {
+            entry_error(
+                "inner_tls_config",
+                format!("TLS 1.3 negotiation unavailable: {e}"),
+            )
+        })?
         .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(
             vec![CertificateDer::from(server_cert_der)],
             PrivateKeyDer::Pkcs8(server_key_der.into()),
         )
-        .map_err(|e| entry_error("inner_tls_config", format!("Endpoint credential rejected: {e}")))?;
-    Ok((tokio_rustls::TlsAcceptor::from(Arc::new(config)), verified_pin))
+        .map_err(|e| {
+            entry_error(
+                "inner_tls_config",
+                format!("Endpoint credential rejected: {e}"),
+            )
+        })?;
+    Ok((
+        tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        verified_pin,
+    ))
 }
 
 /// `createInnerTlsEndpoint` — blocking variant returning the rustls
@@ -228,12 +274,22 @@ pub fn pinned_server_config(
     let verified_pin = verifier.verified_pin();
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| entry_error("inner_tls_config", format!("TLS 1.3 negotiation unavailable: {e}")))?
+        .map_err(|e| {
+            entry_error(
+                "inner_tls_config",
+                format!("TLS 1.3 negotiation unavailable: {e}"),
+            )
+        })?
         .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(
             vec![CertificateDer::from(server_cert_der)],
             PrivateKeyDer::Pkcs8(server_key_der.into()),
         )
-        .map_err(|e| entry_error("inner_tls_config", format!("Endpoint credential rejected: {e}")))?;
+        .map_err(|e| {
+            entry_error(
+                "inner_tls_config",
+                format!("Endpoint credential rejected: {e}"),
+            )
+        })?;
     Ok((config, verified_pin))
 }

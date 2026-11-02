@@ -129,16 +129,18 @@ pub fn issue_device_certificate(
     not_after_ms: Option<i64>,
 ) -> Result<IssuedDeviceCertificate> {
     let spki_der = raw_public_key_to_spki_der(public_key_raw);
-    let spki_pin = format!("{}", b64u_encode(&Sha256::digest(&spki_der)));
+    let spki_pin = b64u_encode(&Sha256::digest(&spki_der)).to_string();
     let not_before = not_before_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-    let not_after =
-        not_after_ms.unwrap_or(not_before + 2 * 365 * 24 * 3600 * 1000);
+    let not_after = not_after_ms.unwrap_or(not_before + 2 * 365 * 24 * 3600 * 1000);
     let mut serial_bytes: Vec<u8> = match serial {
         Some(s) => s.to_vec(),
         None => Sha256::digest(&spki_der)[..16].to_vec(),
     };
     if serial_bytes.is_empty() {
-        return Err(entry_error("cert_invalid", "Certificate serial must not be empty."));
+        return Err(entry_error(
+            "cert_invalid",
+            "Certificate serial must not be empty.",
+        ));
     }
     serial_bytes[0] &= 0x7f; // serials are positive integers
     let name = common_name(subject.unwrap_or(&format!("meshrix-entry {}", &spki_pin[..16])));
@@ -146,10 +148,10 @@ pub fn issue_device_certificate(
     let tbs = seq(&[
         &explicit(0, &integer(&[2])), // version v3
         &integer(&serial_bytes),
-        &seq(&[&oid(&OID_ED25519)]),  // signature algorithm
-        &name,                        // issuer (self-signed)
+        &seq(&[&oid(&OID_ED25519)]), // signature algorithm
+        &name,                       // issuer (self-signed)
         &seq(&[&utc_time(not_before)?, &utc_time(not_after)?]),
-        &name,                        // subject
+        &name, // subject
         &spki_der,
     ]);
     let signature = sign(&tbs);
@@ -174,7 +176,14 @@ pub fn issue_device_certificate(
 /// in-memory; the custody boundary was crossed once at load).
 pub fn device_certificate_for_keypair(keypair: &Ed25519Keypair) -> Result<IssuedDeviceCertificate> {
     let key = keypair.signing_key.clone();
-    issue_device_certificate(&keypair.public_key_raw(), move |tbs| key.sign(tbs).to_bytes(), None, None, None, None)
+    issue_device_certificate(
+        &keypair.public_key_raw(),
+        move |tbs| key.sign(tbs).to_bytes(),
+        None,
+        None,
+        None,
+        None,
+    )
 }
 
 /// The pin an endpoint can derive from a stored raw Ed25519 public key
@@ -182,7 +191,9 @@ pub fn device_certificate_for_keypair(keypair: &Ed25519Keypair) -> Result<Issued
 pub fn ed25519_spki_pin_from_raw(raw_public_key_base64url: &str) -> Option<String> {
     let raw = b64u_decode(raw_public_key_base64url, 64).ok()?;
     let arr: [u8; 32] = raw.as_slice().try_into().ok()?;
-    Some(b64u_encode(&Sha256::digest(raw_public_key_to_spki_der(&arr))))
+    Some(b64u_encode(&Sha256::digest(raw_public_key_to_spki_der(
+        &arr,
+    ))))
 }
 
 /// PKCS#8 DER for the custody-loaded signing key — what rustls's client

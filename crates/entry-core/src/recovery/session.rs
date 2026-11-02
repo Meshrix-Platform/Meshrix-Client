@@ -65,11 +65,8 @@ impl<'a, T: RecoveryEndpointPort> EntryRecoverySession<'a, T> {
     ) -> Result<RecoveryBootstrapOutcome> {
         let device = enroll_device_identity(custody, None, device_id)?;
 
-        let request = create_recovery_request(
-            &connection.route_id,
-            &device.device_id,
-            &device.public_key,
-        );
+        let request =
+            create_recovery_request(&connection.route_id, &device.device_id, &device.public_key);
         let challenge_raw = self
             .endpoint
             .round_trip(&connection.route_id, &request)
@@ -78,7 +75,10 @@ impl<'a, T: RecoveryEndpointPort> EntryRecoverySession<'a, T> {
             None => {
                 return Err(entry_error(
                     "endpoint_unreachable",
-                    format!("Endpoint {} did not answer the recovery request.", connection.route_id),
+                    format!(
+                        "Endpoint {} did not answer the recovery request.",
+                        connection.route_id
+                    ),
                 ))
             }
             Some(raw) => parse_recovery_challenge(&raw).ok_or_else(|| {
@@ -128,13 +128,26 @@ impl<'a, T: RecoveryEndpointPort> EntryRecoverySession<'a, T> {
         }
         let expires_at = chrono::DateTime::parse_from_rfc3339(&challenge.expires_at)
             .map(|d| d.timestamp_millis())
-            .map_err(|_| entry_error("endpoint_unexpected_response", "Recovery challenge has inconsistent timestamps."))?;
+            .map_err(|_| {
+                entry_error(
+                    "endpoint_unexpected_response",
+                    "Recovery challenge has inconsistent timestamps.",
+                )
+            })?;
         let issued_at = chrono::DateTime::parse_from_rfc3339(&challenge.issued_at)
             .map(|d| d.timestamp_millis())
-            .map_err(|_| entry_error("endpoint_unexpected_response", "Recovery challenge has inconsistent timestamps."))?;
+            .map_err(|_| {
+                entry_error(
+                    "endpoint_unexpected_response",
+                    "Recovery challenge has inconsistent timestamps.",
+                )
+            })?;
         let now = chrono::Utc::now().timestamp_millis();
         if expires_at <= now - CHALLENGE_EXPIRY_GRACE_MS {
-            return Err(entry_error("endpoint_refused", "Recovery challenge arrived already expired."));
+            return Err(entry_error(
+                "endpoint_refused",
+                "Recovery challenge arrived already expired.",
+            ));
         }
         if expires_at <= issued_at {
             return Err(entry_error(
@@ -143,9 +156,13 @@ impl<'a, T: RecoveryEndpointPort> EntryRecoverySession<'a, T> {
             ));
         }
 
-        let device_key = load_device_keypair(custody, None, &device.device_id)?.ok_or_else(|| {
-            entry_error("custody_unavailable", "Fresh device key could not be loaded from custody.")
-        })?;
+        let device_key =
+            load_device_keypair(custody, None, &device.device_id)?.ok_or_else(|| {
+                entry_error(
+                    "custody_unavailable",
+                    "Fresh device key could not be loaded from custody.",
+                )
+            })?;
         let transcript = recovery_proof_transcript(
             &challenge.challenge_id,
             &challenge.endpoint_route_id,
@@ -178,7 +195,10 @@ impl<'a, T: RecoveryEndpointPort> EntryRecoverySession<'a, T> {
             }
         };
         match result {
-            RecoveryResult::Refused { challenge_id, refusal } => {
+            RecoveryResult::Refused {
+                challenge_id,
+                refusal,
+            } => {
                 if challenge_id != challenge.challenge_id {
                     return Err(entry_error(
                         "endpoint_unexpected_response",

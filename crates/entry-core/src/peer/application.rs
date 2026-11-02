@@ -74,11 +74,24 @@ pub struct PeerApplicationAddress {
     pub peer_device_id: String,
 }
 
+/// One `submit` request — the operation fields a caller submits to the
+/// remote Agent. `operation_id`/`caller_agent_id` absent let the engine
+/// mint/derive them.
+#[derive(Debug, Clone)]
+pub struct PeerApplicationSubmit {
+    pub operation_id: Option<String>,
+    pub caller_agent_id: Option<String>,
+    pub target_agent_id: String,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 pub fn assert_peer_client_opaque_id(value: &str, field: &str) -> Result<String> {
     if !is_opaque_id(value, 128) {
         return Err(entry_error(
             "peer_client_state",
-            &format!(
+            format!(
                 "Peer application {field} is empty or does not satisfy the opaque id contract."
             ),
         ));
@@ -487,8 +500,8 @@ pub struct PeerApplicationResultPart {
 
 #[derive(Debug, Clone)]
 pub enum PeerApplicationChange {
-    Operation(PeerApplicationRecord),
-    Discovery(PeerApplicationDiscoveryRecord),
+    Operation(Box<PeerApplicationRecord>),
+    Discovery(Box<PeerApplicationDiscoveryRecord>),
 }
 
 /* -------------------------------- envelopes -------------------------------- */

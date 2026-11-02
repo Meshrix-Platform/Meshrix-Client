@@ -10,11 +10,11 @@
 //! - `custody`      OS custody adapters: macOS Keychain, Windows DPAPI, encrypted file
 //! - `identity`     device identity: enroll/load/sign/delete on top of custody
 //! - `recovery`     recovery root text, key derivation, snapshot sealing, bundle,
-//!                  vault client, snapshot sync, recovery session, rotation
+//!   vault client, snapshot sync, recovery session, rotation
 //! - `pairing`      pairing invite + pairing session state machine
 //! - `wire`         private-relay + account wire contracts (schemas, limits, parsers)
 //! - `relay`        WSS transport, session driver, inner pinned-TLS channel,
-//!                  JSON-RPC channel, entry session, pairing/recovery channels
+//!   JSON-RPC channel, entry session, pairing/recovery channels
 //! - `account`      desktop account client (transactions, pairing bootstrap, revoke)
 //! - `cert`         self-signed Ed25519 device certificate minter
 //! - `store`        atomic JSON config store (non-secret facts only)
@@ -22,7 +22,7 @@
 //! - `mcp`          local MCP stdio bridge + editor snippet
 //! - `agent`        A4AA agent adaptation, AwP profile registry and execution
 //! - `peer`         device↔device Signal crypto: identity, prekey bundles,
-//!                  durable store, envelopes, ratchet sessions
+//!   durable store, envelopes, ratchet sessions
 
 pub mod account;
 pub mod agent;

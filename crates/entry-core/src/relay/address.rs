@@ -13,9 +13,14 @@ fn relay_address_error(code: &str, message: &str) -> crate::EntryError {
 /// Normalize an explicitly configured relay base while retaining its route
 /// prefix.
 pub fn normalize_relay_base(input: &str, allow_insecure_loopback: bool) -> Result<Url> {
-    let url = Url::parse(input)
-        .map_err(|_| relay_address_error("private_endpoint_relay_invalid", "Relay URL is invalid."))?;
-    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+    let url = Url::parse(input).map_err(|_| {
+        relay_address_error("private_endpoint_relay_invalid", "Relay URL is invalid.")
+    })?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err(relay_address_error(
             "private_endpoint_relay_invalid",
             "Relay URL must not include credentials, a query or a fragment.",
@@ -24,7 +29,7 @@ pub fn normalize_relay_base(input: &str, allow_insecure_loopback: bool) -> Resul
     let host = url.host_str().unwrap_or("").to_lowercase();
     let is_wss = url.scheme() == "wss";
     let is_loopback_ws = url.scheme() == "ws" && LOOPBACK_HOSTS.contains(&host.as_str());
-    if !is_wss && !(is_loopback_ws && allow_insecure_loopback) {
+    if !(is_wss || is_loopback_ws && allow_insecure_loopback) {
         if url.scheme() == "ws" {
             return Err(relay_address_error(
                 "private_endpoint_relay_unsafe",
@@ -40,7 +45,10 @@ pub fn normalize_relay_base(input: &str, allow_insecure_loopback: bool) -> Resul
     let path = if path.is_empty() { "/" } else { path };
     if path.contains("//")
         || path.split('/').filter(|s| !s.is_empty()).any(|segment| {
-            segment == "." || segment == ".." || segment.contains('\\') || segment.chars().any(|c| c < '\u{20}' || c == '\u{7f}')
+            segment == "."
+                || segment == ".."
+                || segment.contains('\\')
+                || segment.chars().any(|c| c < '\u{20}' || c == '\u{7f}')
         })
     {
         return Err(relay_address_error(
@@ -56,12 +64,21 @@ pub fn normalize_relay_base(input: &str, allow_insecure_loopback: bool) -> Resul
 /// Convert the configured relay base to HTTP while preserving its prefix.
 pub fn relay_http_base(input: &str, allow_insecure_loopback: bool) -> Result<String> {
     let mut url = normalize_relay_base(input, allow_insecure_loopback)?;
-    let _ = url.set_scheme(if url.scheme() == "wss" { "https" } else { "http" });
+    let _ = url.set_scheme(if url.scheme() == "wss" {
+        "https"
+    } else {
+        "http"
+    });
     Ok(url.to_string().trim_end_matches('/').to_string())
 }
 
 /// Build a session URL relative to the relay base — never reset its prefix.
-pub fn relay_session_url(input: &str, tenant_id: &str, route_id: &str, allow_insecure_loopback: bool) -> Result<String> {
+pub fn relay_session_url(
+    input: &str,
+    tenant_id: &str,
+    route_id: &str,
+    allow_insecure_loopback: bool,
+) -> Result<String> {
     let mut url = normalize_relay_base(input, allow_insecure_loopback)?;
     let prefix = if url.path() == "/" { "" } else { url.path() };
     url.set_path(&format!(

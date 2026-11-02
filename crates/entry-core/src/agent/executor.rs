@@ -25,7 +25,7 @@ use crate::Result;
 
 enum BridgeEvent {
     Permission(
-        AcpPermissionPrompt,
+        Box<AcpPermissionPrompt>,
         oneshot::Sender<AcpPermissionResolution>,
     ),
     BeforePrompt(oneshot::Sender<Result<()>>),
@@ -41,7 +41,10 @@ impl a4aa::PermissionHandler for PermissionBridge {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .sender
-            .send(BridgeEvent::Permission(public_permission(prompt), reply_tx))
+            .send(BridgeEvent::Permission(
+                Box::new(public_permission(prompt)),
+                reply_tx,
+            ))
             .is_err()
         {
             return a4aa::PermissionDecision::Cancelled;
@@ -167,7 +170,7 @@ impl PeerApplicationAgentExecutor for ProfiledAgentExecutor {
             while let Some(event) = bridge_rx.recv().await {
                 match event {
                     BridgeEvent::Permission(prompt, reply) => {
-                        let resolution = request_permission(prompt).await;
+                        let resolution = request_permission(*prompt).await;
                         let _ = reply.send(resolution);
                     }
                     BridgeEvent::BeforePrompt(reply) => {

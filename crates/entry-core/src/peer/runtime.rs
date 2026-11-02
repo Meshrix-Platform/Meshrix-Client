@@ -190,23 +190,21 @@ pub struct EntryPeerRuntime {
 impl EntryPeerRuntime {
     /// `EntryPeerRuntime.create` — binds the route, opens the durable stores,
     /// loads (never silently rotates) the Signal identity.
-    pub async fn create(
-        options: EntryPeerRuntimeOptions,
-    ) -> Result<Rc<Self>> {
+    pub async fn create(options: EntryPeerRuntimeOptions) -> Result<Rc<Self>> {
         let route = options.route.clone();
-        let peer_id = super::peer_id_for_route_device(
-            &route.tenant_id,
-            &route.route_id,
-            &route.device_id,
-        )
-        .ok_or_else(|| {
-            entry_error(
+        let peer_id =
+            super::peer_id_for_route_device(&route.tenant_id, &route.route_id, &route.device_id)
+                .ok_or_else(|| {
+                    entry_error(
                 "peer_identity_invalid",
                 "The connection identity cannot derive a peer id; peer messaging is unavailable.",
             )
-        })?;
+                })?;
         std::fs::create_dir_all(&options.store_dir).map_err(|_| {
-            entry_error("peer_store_error", "The peer store directory could not be created.")
+            entry_error(
+                "peer_store_error",
+                "The peer store directory could not be created.",
+            )
         })?;
         #[cfg(unix)]
         {
@@ -239,7 +237,10 @@ impl EntryPeerRuntime {
                         "The local Signal identity from the completed pairing is unavailable; preserve task history and re-pair this device before sending Peer messages.",
                     ));
                 }
-                identity = Some(create_peer_identity(&*crypto_store.borrow(), Some(&peer_id))?);
+                identity = Some(create_peer_identity(
+                    &*crypto_store.borrow(),
+                    Some(&peer_id),
+                )?);
             }
             _ => {}
         }
@@ -257,7 +258,8 @@ impl EntryPeerRuntime {
             page_size: None,
             events: event_tx,
         })?;
-        let events: Rc<RefCell<VecDeque<PeerRuntimeEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
+        let events: Rc<RefCell<VecDeque<PeerRuntimeEvent>>> =
+            Rc::new(RefCell::new(VecDeque::new()));
         let log = events.clone();
         let forward = options.event_forward.clone();
         let event_task = tokio::task::spawn_local(async move {
@@ -306,16 +308,19 @@ impl EntryPeerRuntime {
         route: &PeerRouteIdentity,
         require_existing: bool,
     ) -> Result<PairedSignalIdentity> {
-        let peer_id = super::peer_id_for_route_device(
-            &route.tenant_id,
-            &route.route_id,
-            &route.device_id,
-        )
-        .ok_or_else(|| {
-            entry_error("peer_identity_invalid", "The pairing route cannot derive a Peer identity.")
-        })?;
+        let peer_id =
+            super::peer_id_for_route_device(&route.tenant_id, &route.route_id, &route.device_id)
+                .ok_or_else(|| {
+                    entry_error(
+                        "peer_identity_invalid",
+                        "The pairing route cannot derive a Peer identity.",
+                    )
+                })?;
         std::fs::create_dir_all(store_dir).map_err(|_| {
-            entry_error("peer_store_error", "The peer store directory could not be created.")
+            entry_error(
+                "peer_store_error",
+                "The peer store directory could not be created.",
+            )
         })?;
         #[cfg(unix)]
         {
@@ -438,7 +443,7 @@ impl EntryPeerRuntime {
                 device_id: self.route.device_id.clone(),
             },
             session_live: self.session_live(),
-            local_bundle: local_bundle.map(|(id, rev)| (id, rev)),
+            local_bundle,
             peers,
             outbox: outbox_history.items.iter().map(peer_outbox_view).collect(),
             outbox_next_after_sequence: outbox_history.next_after_sequence,
@@ -453,11 +458,7 @@ impl EntryPeerRuntime {
 
     /// `inbox` — operator inbox listing: bounded local history plus
     /// pending-handoff pages.
-    pub async fn inbox(
-        &self,
-        limit: usize,
-        after_sequence: u64,
-    ) -> Result<PeerInboxResult> {
+    pub async fn inbox(&self, limit: usize, after_sequence: u64) -> Result<PeerInboxResult> {
         let page_size = limit.clamp(1, 512);
         let history = self.client.inbox.history_page(after_sequence, page_size)?;
         let pending = self
@@ -514,7 +515,10 @@ impl EntryPeerRuntime {
         message_id: Option<String>,
     ) -> Result<StoredOutboxEntry> {
         if self.closed.get() {
-            return Err(entry_error("peer_unavailable", "The peer runtime is stopped."));
+            return Err(entry_error(
+                "peer_unavailable",
+                "The peer runtime is stopped.",
+            ));
         }
         if peer_device_id.is_empty() {
             return Err(entry_error(
@@ -559,7 +563,10 @@ impl EntryPeerRuntime {
 pub fn remove_peer_store(store_dir: &std::path::Path) -> Result<()> {
     if store_dir.exists() {
         std::fs::remove_dir_all(store_dir).map_err(|_| {
-            entry_error("peer_store_error", "The peer store directory could not be removed.")
+            entry_error(
+                "peer_store_error",
+                "The peer store directory could not be removed.",
+            )
         })?;
     }
     Ok(())
@@ -579,28 +586,31 @@ pub struct EntryPeerRuntimeOptions {
 
 fn describe_event(event: &PeerClientEvent) -> (Option<&'static str>, String) {
     match event {
-        PeerClientEvent::RequiresRePair { peer_id, source, detail } => (
+        PeerClientEvent::RequiresRePair {
+            peer_id,
+            source,
+            detail,
+        } => (
             Some("requiresRePair"),
             format!("{peer_id} ({source}): {detail}"),
         ),
-        PeerClientEvent::Conflict { message_id, peer_device_id } => (
-            Some("conflict"),
-            format!("{message_id} → {peer_device_id}"),
-        ),
-        PeerClientEvent::BundleRefused { refusal } => {
-            (Some("bundleRefused"), refusal.clone())
-        }
+        PeerClientEvent::Conflict {
+            message_id,
+            peer_device_id,
+        } => (Some("conflict"), format!("{message_id} → {peer_device_id}")),
+        PeerClientEvent::BundleRefused { refusal } => (Some("bundleRefused"), refusal.clone()),
         PeerClientEvent::PeerPresence(p) => (
             Some("peerPresence"),
             format!("{}: {}", p.peer_device_id, p.state),
         ),
-        PeerClientEvent::DispatchDeferred { message_id, sender_device_id } => (
+        PeerClientEvent::DispatchDeferred {
+            message_id,
+            sender_device_id,
+        } => (
             Some("dispatchDeferred"),
             format!("{message_id}@{sender_device_id}"),
         ),
-        PeerClientEvent::Error { code, detail } => {
-            (Some("error"), format!("{code}: {detail}"))
-        }
+        PeerClientEvent::Error { code, detail } => (Some("error"), format!("{code}: {detail}")),
         _ => (None, String::new()),
     }
 }

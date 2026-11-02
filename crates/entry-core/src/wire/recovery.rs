@@ -45,11 +45,10 @@ pub const PRIVATE_RELAY_OPERATION_STATES: &[&str] = &[
     "status_unavailable",
     "cancel_intent_recorded",
 ];
-pub const PRIVATE_RELAY_NOT_STARTED_EVIDENCE: &[&str] = &[
-    "local_never_submitted",
-    "endpoint_refused_pre_dispatch",
-];
-pub const PRIVATE_RELAY_RESULT_AVAILABILITY: &[&str] = &["available", "unavailable", "not_applicable"];
+pub const PRIVATE_RELAY_NOT_STARTED_EVIDENCE: &[&str] =
+    &["local_never_submitted", "endpoint_refused_pre_dispatch"];
+pub const PRIVATE_RELAY_RESULT_AVAILABILITY: &[&str] =
+    &["available", "unavailable", "not_applicable"];
 pub const PRIVATE_RELAY_AEAD_ALGORITHMS: &[&str] = &["AES-256-GCM", "XChaCha20-Poly1305"];
 
 /// Recovery-only channel admission list for `recover_device` sessions.
@@ -66,14 +65,18 @@ const MAX_PENDING_ENDPOINTS: usize = 64;
 
 fn envelope(kind: &str, extras: Map<String, Value>) -> Value {
     let mut map = Map::with_capacity(2 + extras.len());
-    map.insert("schemaVersion".into(), PRIVATE_RELAY_RECOVERY_SCHEMA_VERSION.into());
+    map.insert(
+        "schemaVersion".into(),
+        PRIVATE_RELAY_RECOVERY_SCHEMA_VERSION.into(),
+    );
     map.insert("kind".into(), kind.into());
     map.extend(extras);
     Value::Object(map)
 }
 
 fn check_envelope(value: &Value, kind: &str) -> bool {
-    value.get("schemaVersion").and_then(|v| v.as_str()) == Some(PRIVATE_RELAY_RECOVERY_SCHEMA_VERSION)
+    value.get("schemaVersion").and_then(|v| v.as_str())
+        == Some(PRIVATE_RELAY_RECOVERY_SCHEMA_VERSION)
         && value.get("kind").and_then(|v| v.as_str()) == Some(kind)
         && !contains_forbidden_snapshot_keys(value)
 }
@@ -186,7 +189,12 @@ pub fn parse_vault_snapshot(value: &Value) -> Option<VaultSnapshot> {
         || !has_exact_keys(
             value,
             &[
-                "generation", "kind", "publicVerifier", "revision", "schemaVersion", "snapshot",
+                "generation",
+                "kind",
+                "publicVerifier",
+                "revision",
+                "schemaVersion",
+                "snapshot",
                 "vaultId",
             ],
         )
@@ -212,7 +220,10 @@ pub struct VaultFetchRefused {
 
 pub fn parse_vault_fetch_refused(value: &Value) -> Option<VaultFetchRefused> {
     if !check_envelope(value, "vault-fetch-refused")
-        || !has_exact_keys(value, &["kind", "refusal", "retryable", "schemaVersion", "vaultId"])
+        || !has_exact_keys(
+            value,
+            &["kind", "refusal", "retryable", "schemaVersion", "vaultId"],
+        )
     {
         return None;
     }
@@ -241,9 +252,21 @@ pub fn create_vault_write(
 
 #[derive(Debug, Clone)]
 pub enum VaultWriteResult {
-    Committed { vault_id: String, current_revision: u64, committed_revision: u64 },
-    Conflict { vault_id: String, current_revision: u64, committed_revision: u64 },
-    Refused { vault_id: String, current_revision: u64, committed_revision: u64 },
+    Committed {
+        vault_id: String,
+        current_revision: u64,
+        committed_revision: u64,
+    },
+    Conflict {
+        vault_id: String,
+        current_revision: u64,
+        committed_revision: u64,
+    },
+    Refused {
+        vault_id: String,
+        current_revision: u64,
+        committed_revision: u64,
+    },
 }
 
 pub fn parse_vault_write_result(value: &Value) -> Option<VaultWriteResult> {
@@ -268,33 +291,60 @@ pub fn parse_vault_write_result(value: &Value) -> Option<VaultWriteResult> {
     let current_revision = revision(get(o, "currentRevision"))?;
     let committed_revision = revision(get(o, "committedRevision"))?;
     Some(match outcome {
-        "committed" => VaultWriteResult::Committed { vault_id, current_revision, committed_revision },
-        "conflict" => VaultWriteResult::Conflict { vault_id, current_revision, committed_revision },
-        _ => VaultWriteResult::Refused { vault_id, current_revision, committed_revision },
+        "committed" => VaultWriteResult::Committed {
+            vault_id,
+            current_revision,
+            committed_revision,
+        },
+        "conflict" => VaultWriteResult::Conflict {
+            vault_id,
+            current_revision,
+            committed_revision,
+        },
+        _ => VaultWriteResult::Refused {
+            vault_id,
+            current_revision,
+            committed_revision,
+        },
     })
 }
 
 /// `vaultWriteCommitted` — a claimed commit must advance past
 /// `expectedRevision` and equal `currentRevision`.
-pub fn vault_write_committed(expected_revision: u64, result: &VaultWriteResult, vault_id: &str) -> bool {
+pub fn vault_write_committed(
+    expected_revision: u64,
+    result: &VaultWriteResult,
+    vault_id: &str,
+) -> bool {
     match result {
         VaultWriteResult::Committed {
             vault_id: id,
             current_revision,
             committed_revision,
-        } => id == vault_id && *committed_revision > expected_revision && committed_revision == current_revision,
+        } => {
+            id == vault_id
+                && *committed_revision > expected_revision
+                && committed_revision == current_revision
+        }
         _ => false,
     }
 }
 
 // --------------------------------------------------------------- recovery
 
-pub fn create_recovery_request(endpoint_route_id: &str, fresh_device_id: &str, fresh_device_public_key: &str) -> Value {
+pub fn create_recovery_request(
+    endpoint_route_id: &str,
+    fresh_device_id: &str,
+    fresh_device_public_key: &str,
+) -> Value {
     let mut extras = Map::new();
     extras.insert("purpose".into(), "recover_device".into());
     extras.insert("endpointRouteId".into(), endpoint_route_id.into());
     extras.insert("freshDeviceId".into(), fresh_device_id.into());
-    extras.insert("freshDevicePublicKey".into(), fresh_device_public_key.into());
+    extras.insert(
+        "freshDevicePublicKey".into(),
+        fresh_device_public_key.into(),
+    );
     envelope("recovery-request", extras)
 }
 
@@ -316,16 +366,28 @@ pub fn parse_recovery_challenge(value: &Value) -> Option<RecoveryChallenge> {
         || !has_exact_keys(
             value,
             &[
-                "challengeId", "endpointRouteId", "expiresAt", "freshDeviceId",
-                "freshDevicePublicKey", "generation", "issuedAt", "kind", "nonce", "principalRef",
-                "purpose", "schemaVersion", "singleUse",
+                "challengeId",
+                "endpointRouteId",
+                "expiresAt",
+                "freshDeviceId",
+                "freshDevicePublicKey",
+                "generation",
+                "issuedAt",
+                "kind",
+                "nonce",
+                "principalRef",
+                "purpose",
+                "schemaVersion",
+                "singleUse",
             ],
         )
     {
         return None;
     }
     let o = value.as_object()?;
-    if get(o, "purpose").as_str() != Some("recover_device") || get(o, "singleUse") != &Value::Bool(true) {
+    if get(o, "purpose").as_str() != Some("recover_device")
+        || get(o, "singleUse") != &Value::Bool(true)
+    {
         return None;
     }
     let issued_at = instant_value(get(o, "issuedAt"))?;
@@ -364,7 +426,10 @@ pub fn create_recovery_proof(
     extras.insert("principalRef".into(), principal_ref.into());
     extras.insert("generation".into(), generation.into());
     extras.insert("freshDeviceId".into(), fresh_device_id.into());
-    extras.insert("freshDevicePublicKey".into(), fresh_device_public_key.into());
+    extras.insert(
+        "freshDevicePublicKey".into(),
+        fresh_device_public_key.into(),
+    );
     extras.insert("signature".into(), signature.into());
     envelope("recovery-proof", extras)
 }
@@ -386,7 +451,14 @@ pub fn parse_recovery_result(value: &Value) -> Option<RecoveryResult> {
     if !check_envelope(value, "recovery-result")
         || !has_exact_keys(
             value,
-            &["challengeId", "deviceAdmission", "kind", "outcome", "refusal", "schemaVersion"],
+            &[
+                "challengeId",
+                "deviceAdmission",
+                "kind",
+                "outcome",
+                "refusal",
+                "schemaVersion",
+            ],
         )
     {
         return None;
@@ -400,7 +472,10 @@ pub fn parse_recovery_result(value: &Value) -> Option<RecoveryResult> {
                 return None;
             }
             let admission = get(o, "deviceAdmission");
-            if !has_exact_keys(admission, &["admissionGeneration", "deviceId", "requiresMutualTlsRebind"]) {
+            if !has_exact_keys(
+                admission,
+                &["admissionGeneration", "deviceId", "requiresMutualTlsRebind"],
+            ) {
                 return None;
             }
             let a = admission.as_object()?;
@@ -460,7 +535,12 @@ pub fn parse_rotation_state(value: &Value) -> Option<RotationState> {
         || !has_exact_keys(
             value,
             &[
-                "acknowledged", "globalComplete", "kind", "pending", "rotationId", "schemaVersion",
+                "acknowledged",
+                "globalComplete",
+                "kind",
+                "pending",
+                "rotationId",
+                "schemaVersion",
                 "state",
             ],
         )
@@ -489,7 +569,7 @@ pub fn parse_rotation_state(value: &Value) -> Option<RotationState> {
 /// `assertRotationNotGlobal` — pending endpoints cannot be reported as
 /// globally complete.
 pub fn rotation_not_global(state: &RotationState) -> bool {
-    !(state.state == "completed" && !state.pending.is_empty())
+    state.state != "completed" || state.pending.is_empty()
 }
 
 fn rotation_transition_table(state: &str, event: &str) -> Option<&'static str> {
@@ -532,8 +612,13 @@ pub fn parse_operation_status(value: &Value) -> Option<OperationStatus> {
         || !has_exact_keys(
             value,
             &[
-                "kind", "notStartedEvidence", "operationId", "resultAvailability", "revision",
-                "schemaVersion", "state",
+                "kind",
+                "notStartedEvidence",
+                "operationId",
+                "resultAvailability",
+                "revision",
+                "schemaVersion",
+                "state",
             ],
         )
     {
@@ -542,14 +627,24 @@ pub fn parse_operation_status(value: &Value) -> Option<OperationStatus> {
     let o = value.as_object()?;
     let state = enum_value(get(o, "state"), PRIVATE_RELAY_OPERATION_STATES)?.to_string();
     let not_started_evidence = if state == "not_started" {
-        Some(enum_value(get(o, "notStartedEvidence"), PRIVATE_RELAY_NOT_STARTED_EVIDENCE)?.into())
+        Some(
+            enum_value(
+                get(o, "notStartedEvidence"),
+                PRIVATE_RELAY_NOT_STARTED_EVIDENCE,
+            )?
+            .into(),
+        )
     } else {
         if !get(o, "notStartedEvidence").is_null() {
             return None;
         }
         None
     };
-    let result_availability = enum_value(get(o, "resultAvailability"), PRIVATE_RELAY_RESULT_AVAILABILITY)?.to_string();
+    let result_availability = enum_value(
+        get(o, "resultAvailability"),
+        PRIVATE_RELAY_RESULT_AVAILABILITY,
+    )?
+    .to_string();
     // Cross-field honesty: not_started ⇒ not_applicable; completed ⇒ available;
     // completed_result_unavailable ⇒ unavailable.
     if (state == "not_started" && result_availability != "not_applicable")
@@ -573,11 +668,12 @@ pub fn operation_retry_permitted(state: &str) -> bool {
 }
 
 /// `assertOperationStatusHonest` — unknown outcomes are never blindly retried.
-pub fn operation_status_is_honest(status: &OperationStatus) -> bool {
-    // `dispatched_in_doubt`/`status_unavailable` must never be retried blindly —
-    // the constant PRIVATE_RELAY_UNCERTAIN_RETRY_ALLOWED is false.
-    !(status.state == "dispatched_in_doubt" || status.state == "status_unavailable")
-        || true // honesty means: caller must NOT retry; returning the state is honest
+pub fn operation_status_is_honest(_status: &OperationStatus) -> bool {
+    // Mirrors assertOperationStatusHonest: with
+    // PRIVATE_RELAY_UNCERTAIN_RETRY_ALLOWED === false the contract never
+    // refuses here — `dispatched_in_doubt`/`status_unavailable` are caught by
+    // the retry gate (`operation_retry_permitted`), not by this predicate.
+    true
 }
 
 /// Route any recovery-surface message to its kind for dispatch.
@@ -587,21 +683,39 @@ pub fn recovery_message_kind(value: &Value) -> Option<&'static str> {
     }
     let kind = value.get("kind")?.as_str()?;
     let ok = match kind {
-        "vault-fetch" => has_exact_keys(value, &["fetchProof", "kind", "purpose", "schemaVersion", "vaultId"]),
+        "vault-fetch" => has_exact_keys(
+            value,
+            &["fetchProof", "kind", "purpose", "schemaVersion", "vaultId"],
+        ),
         "vault-snapshot" => parse_vault_snapshot(value).is_some(),
         "vault-fetch-refused" => parse_vault_fetch_refused(value).is_some(),
         "vault-write" => {
             let o = value.as_object()?;
             has_exact_keys(
                 value,
-                &["expectedRevision", "kind", "purpose", "schemaVersion", "snapshot", "vaultId", "writeAuth"],
+                &[
+                    "expectedRevision",
+                    "kind",
+                    "purpose",
+                    "schemaVersion",
+                    "snapshot",
+                    "vaultId",
+                    "writeAuth",
+                ],
             ) && parse_encrypted_recovery_snapshot(get(o, "snapshot")).is_some()
         }
         "vault-write-result" => parse_vault_write_result(value).is_some(),
         "recovery-request" => {
             has_exact_keys(
                 value,
-                &["endpointRouteId", "freshDeviceId", "freshDevicePublicKey", "kind", "purpose", "schemaVersion"],
+                &[
+                    "endpointRouteId",
+                    "freshDeviceId",
+                    "freshDevicePublicKey",
+                    "kind",
+                    "purpose",
+                    "schemaVersion",
+                ],
             ) && get(value.as_object()?, "purpose").as_str() == Some("recover_device")
         }
         "recovery-challenge" => parse_recovery_challenge(value).is_some(),
@@ -609,7 +723,18 @@ pub fn recovery_message_kind(value: &Value) -> Option<&'static str> {
             let o = value.as_object()?;
             has_exact_keys(
                 value,
-                &["challengeId", "endpointRouteId", "freshDeviceId", "freshDevicePublicKey", "generation", "kind", "principalRef", "purpose", "schemaVersion", "signature"],
+                &[
+                    "challengeId",
+                    "endpointRouteId",
+                    "freshDeviceId",
+                    "freshDevicePublicKey",
+                    "generation",
+                    "kind",
+                    "principalRef",
+                    "purpose",
+                    "schemaVersion",
+                    "signature",
+                ],
             ) && get(o, "purpose").as_str() == Some("recover_device")
         }
         "recovery-result" => parse_recovery_result(value).is_some(),
@@ -617,7 +742,17 @@ pub fn recovery_message_kind(value: &Value) -> Option<&'static str> {
             let o = value.as_object()?;
             has_exact_keys(
                 value,
-                &["administrationProof", "candidateGeneration", "candidatePublicKey", "currentGeneration", "kind", "principalRef", "recoveryKeyId", "rotationId", "schemaVersion"],
+                &[
+                    "administrationProof",
+                    "candidateGeneration",
+                    "candidatePublicKey",
+                    "currentGeneration",
+                    "kind",
+                    "principalRef",
+                    "recoveryKeyId",
+                    "rotationId",
+                    "schemaVersion",
+                ],
             ) && {
                 let cur = positive_revision(get(o, "currentGeneration"));
                 let cand = positive_revision(get(o, "candidateGeneration"));
@@ -625,16 +760,35 @@ pub fn recovery_message_kind(value: &Value) -> Option<&'static str> {
             }
         }
         "rotation-state" => parse_rotation_state(value).is_some(),
-        "operation-query" => {
-            has_exact_keys(value, &["generation", "kind", "operationId", "principalRef", "schemaVersion"])
-        }
+        "operation-query" => has_exact_keys(
+            value,
+            &[
+                "generation",
+                "kind",
+                "operationId",
+                "principalRef",
+                "schemaVersion",
+            ],
+        ),
         "operation-status" => parse_operation_status(value).is_some(),
         "endpoint-trust-binding" => {
             let o = value.as_object()?;
             has_exact_keys(
                 value,
-                &["boundRecoveryKeyId", "capabilityGrantRef", "endpointPrincipalRef", "kind", "mode", "pairedIdentityFingerprint", "pairedIdentityKey", "role", "schemaVersion", "trustGeneration"],
-            ) && (get(o, "boundRecoveryKeyId").is_null() || opaque_id(get(o, "boundRecoveryKeyId"), OPAQUE_ID_MAX).is_some())
+                &[
+                    "boundRecoveryKeyId",
+                    "capabilityGrantRef",
+                    "endpointPrincipalRef",
+                    "kind",
+                    "mode",
+                    "pairedIdentityFingerprint",
+                    "pairedIdentityKey",
+                    "role",
+                    "schemaVersion",
+                    "trustGeneration",
+                ],
+            ) && (get(o, "boundRecoveryKeyId").is_null()
+                || opaque_id(get(o, "boundRecoveryKeyId"), OPAQUE_ID_MAX).is_some())
         }
         _ => return None,
     };
@@ -663,7 +817,11 @@ pub fn recovery_message_kind(value: &Value) -> Option<&'static str> {
 
 /// `peerIdForRouteDevice` — deterministic Signal peer identity for a route
 /// device. `:` inside components becomes `~` so separators stay unambiguous.
-pub fn peer_id_for_route_device(tenant_id: &str, route_id: &str, device_id: &str) -> Option<String> {
+pub fn peer_id_for_route_device(
+    tenant_id: &str,
+    route_id: &str,
+    device_id: &str,
+) -> Option<String> {
     for part in [tenant_id, route_id, device_id] {
         if !is_opaque_id(part, relay_limits::MAX_OPAQUE_ID_BYTES) {
             return None;
@@ -678,7 +836,8 @@ pub fn peer_id_for_route_device(tenant_id: &str, route_id: &str, device_id: &str
     let b = peer_id.as_bytes();
     if b.len() <= 128
         && b[0].is_ascii_alphanumeric()
-        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'~' | b'-'))
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'~' | b'-'))
     {
         Some(peer_id)
     } else {
@@ -702,7 +861,14 @@ pub fn parse_recovery_request(value: &Value) -> Option<RecoveryRequest> {
     if !check_envelope(value, "recovery-request")
         || !has_exact_keys(
             value,
-            &["endpointRouteId", "freshDeviceId", "freshDevicePublicKey", "kind", "purpose", "schemaVersion"],
+            &[
+                "endpointRouteId",
+                "freshDeviceId",
+                "freshDevicePublicKey",
+                "kind",
+                "purpose",
+                "schemaVersion",
+            ],
         )
     {
         return None;
@@ -739,7 +905,10 @@ pub fn create_recovery_challenge(
     extras.insert("generation".into(), generation.into());
     extras.insert("nonce".into(), nonce.into());
     extras.insert("freshDeviceId".into(), fresh_device_id.into());
-    extras.insert("freshDevicePublicKey".into(), fresh_device_public_key.into());
+    extras.insert(
+        "freshDevicePublicKey".into(),
+        fresh_device_public_key.into(),
+    );
     extras.insert("issuedAt".into(), issued_at.into());
     extras.insert("expiresAt".into(), expires_at.into());
     extras.insert("singleUse".into(), Value::Bool(true));
@@ -763,8 +932,16 @@ pub fn parse_recovery_proof(value: &Value) -> Option<RecoveryProof> {
         || !has_exact_keys(
             value,
             &[
-                "challengeId", "endpointRouteId", "freshDeviceId", "freshDevicePublicKey",
-                "generation", "kind", "principalRef", "purpose", "schemaVersion", "signature",
+                "challengeId",
+                "endpointRouteId",
+                "freshDeviceId",
+                "freshDevicePublicKey",
+                "generation",
+                "kind",
+                "principalRef",
+                "purpose",
+                "schemaVersion",
+                "signature",
             ],
         )
     {
@@ -796,7 +973,11 @@ pub fn create_recovery_result_refused(challenge_id: &str, refusal: &str) -> Valu
     envelope("recovery-result", extras)
 }
 
-pub fn create_recovery_result_enrolled(challenge_id: &str, device_id: &str, admission_generation: u64) -> Value {
+pub fn create_recovery_result_enrolled(
+    challenge_id: &str,
+    device_id: &str,
+    admission_generation: u64,
+) -> Value {
     let mut admission = Map::new();
     admission.insert("deviceId".into(), device_id.into());
     admission.insert("admissionGeneration".into(), admission_generation.into());
@@ -821,7 +1002,13 @@ pub fn parse_operation_query(value: &Value) -> Option<OperationQuery> {
     if !check_envelope(value, "operation-query")
         || !has_exact_keys(
             value,
-            &["generation", "kind", "operationId", "principalRef", "schemaVersion"],
+            &[
+                "generation",
+                "kind",
+                "operationId",
+                "principalRef",
+                "schemaVersion",
+            ],
         )
     {
         return None;
@@ -887,8 +1074,15 @@ pub fn parse_endpoint_trust_binding(value: &Value) -> Option<EndpointTrustBindin
         || !has_exact_keys(
             value,
             &[
-                "boundRecoveryKeyId", "capabilityGrantRef", "endpointPrincipalRef", "kind", "mode",
-                "pairedIdentityFingerprint", "pairedIdentityKey", "role", "schemaVersion",
+                "boundRecoveryKeyId",
+                "capabilityGrantRef",
+                "endpointPrincipalRef",
+                "kind",
+                "mode",
+                "pairedIdentityFingerprint",
+                "pairedIdentityKey",
+                "role",
+                "schemaVersion",
                 "trustGeneration",
             ],
         )
@@ -927,7 +1121,12 @@ pub fn create_rotation_state(
     extras.insert("state".into(), state.into());
     extras.insert(
         "acknowledged".into(),
-        Value::Array(acknowledged.iter().map(|s| Value::from(s.as_str())).collect()),
+        Value::Array(
+            acknowledged
+                .iter()
+                .map(|s| Value::from(s.as_str()))
+                .collect(),
+        ),
     );
     extras.insert(
         "pending".into(),

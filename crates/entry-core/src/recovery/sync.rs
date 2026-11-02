@@ -25,7 +25,9 @@ use crate::wire::recovery::{
 
 use super::bundle::{merge_recovery_bundles, parse_entry_recovery_bundle, EntryRecoveryBundle};
 use super::crypto::{open_recovery_snapshot, seal_recovery_snapshot, RecoveryMaterial};
-use super::vault::{RecoveryVaultClient, VaultFetchOutcome, VaultSigningMaterial, VaultTransport, VaultWriteOutcome};
+use super::vault::{
+    RecoveryVaultClient, VaultFetchOutcome, VaultSigningMaterial, VaultTransport, VaultWriteOutcome,
+};
 
 pub const ENTRY_SNAPSHOT_FORMAT_VERSION: u64 = 1;
 
@@ -77,13 +79,19 @@ pub enum PublishOutcome {
 #[derive(Debug)]
 pub enum SyncFetchOutcome {
     Snapshot {
-        bundle: EntryRecoveryBundle,
+        bundle: Box<EntryRecoveryBundle>,
         revision: u64,
         generation: u64,
         public_verifier: crate::wire::recovery::PublicVerifier,
     },
-    Stale { revision: u64, generation: u64 },
-    Refused { refusal: String, retryable: bool },
+    Stale {
+        revision: u64,
+        generation: u64,
+    },
+    Refused {
+        refusal: String,
+        retryable: bool,
+    },
     DecryptFailed,
     AuthorityMismatch,
     InvalidResponse,
@@ -130,7 +138,10 @@ fn snapshot_envelope(
 }
 
 fn sha256_hex(text: &str) -> String {
-    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 pub struct SnapshotSynchronizer<T: VaultTransport, J: SnapshotJournalPort> {
@@ -245,7 +256,9 @@ impl<T: VaultTransport, J: SnapshotJournalPort> SnapshotSynchronizer<T, J> {
             key_id: &material.writer.key_id,
             keypair: &material.writer.keypair,
         };
-        let attempt = self.vault.write_snapshot(vault_id, expected, &snapshot, &writer)?;
+        let attempt = self
+            .vault
+            .write_snapshot(vault_id, expected, &snapshot, &writer)?;
 
         match attempt {
             VaultWriteOutcome::Committed { committed_revision } => {
@@ -268,25 +281,58 @@ impl<T: VaultTransport, J: SnapshotJournalPort> SnapshotSynchronizer<T, J> {
                 // then gets its own revision.
                 if let Some(retained) = retained {
                     if retained.input_digest != input_digest {
-                        let envelope = parse_encrypted_recovery_snapshot(&snapshot)
-                            .ok_or_else(|| entry_error("vault_unexpected_response", "The retained snapshot no longer parses."))?;
+                        let envelope =
+                            parse_encrypted_recovery_snapshot(&snapshot).ok_or_else(|| {
+                                entry_error(
+                                    "vault_unexpected_response",
+                                    "The retained snapshot no longer parses.",
+                                )
+                            })?;
                         let plaintext = open_recovery_snapshot(
                             envelope.get("snapshot").ok_or_else(|| {
-                                entry_error("vault_unexpected_response", "The retained snapshot envelope is incomplete.")
+                                entry_error(
+                                    "vault_unexpected_response",
+                                    "The retained snapshot envelope is incomplete.",
+                                )
                             })?,
                             &material.backup_key,
                             vault_id,
-                            envelope.get("formatVersion").and_then(|v| v.as_u64()).unwrap_or(ENTRY_SNAPSHOT_FORMAT_VERSION),
-                            envelope.get("generation").and_then(|v| v.as_u64()).unwrap_or(generation),
-                            envelope.get("revision").and_then(|v| v.as_u64()).unwrap_or(committed_revision),
+                            envelope
+                                .get("formatVersion")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(ENTRY_SNAPSHOT_FORMAT_VERSION),
+                            envelope
+                                .get("generation")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(generation),
+                            envelope
+                                .get("revision")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(committed_revision),
                         )?;
                         let retained_bundle = parse_entry_recovery_bundle(
-                            &serde_json::from_slice::<Value>(&plaintext)
-                                .map_err(|_| entry_error("snapshot_malformed", "The retained snapshot plaintext is not JSON."))?,
+                            &serde_json::from_slice::<Value>(&plaintext).map_err(|_| {
+                                entry_error(
+                                    "snapshot_malformed",
+                                    "The retained snapshot plaintext is not JSON.",
+                                )
+                            })?,
                         )
-                        .ok_or_else(|| entry_error("snapshot_malformed", "The retained snapshot plaintext is not a bundle."))?;
+                        .ok_or_else(|| {
+                            entry_error(
+                                "snapshot_malformed",
+                                "The retained snapshot plaintext is not a bundle.",
+                            )
+                        })?;
                         let merged = merge_recovery_bundles(&bundle, &retained_bundle)?;
-                        return self.publish(vault_id, &merged, material, generation, None, decrypt_with);
+                        return self.publish(
+                            vault_id,
+                            &merged,
+                            material,
+                            generation,
+                            None,
+                            decrypt_with,
+                        );
                     }
                 }
                 Ok(PublishOutcome::Committed {
@@ -301,13 +347,7 @@ impl<T: VaultTransport, J: SnapshotJournalPort> SnapshotSynchronizer<T, J> {
             VaultWriteOutcome::Refused { retryable: false } => {
                 // Probe once — a refused write may mean this writer's
                 // generation was superseded.
-                let probe = self.fetch_snapshot(
-                    vault_id,
-                    material,
-                    None,
-                    decrypt_with,
-                    false,
-                )?;
+                let probe = self.fetch_snapshot(vault_id, material, None, decrypt_with, false)?;
                 if let SyncFetchOutcome::Snapshot { generation: g, .. } = probe {
                     if g > generation {
                         return Ok(PublishOutcome::Superseded { generation: g });
@@ -375,12 +415,9 @@ impl<T: VaultTransport, J: SnapshotJournalPort> SnapshotSynchronizer<T, J> {
                         snapshot: reconciled.clone(),
                     });
                 })?;
-                let retry = self.vault.write_snapshot(
-                    vault_id,
-                    current_revision,
-                    &reconciled,
-                    &writer,
-                )?;
+                let retry =
+                    self.vault
+                        .write_snapshot(vault_id, current_revision, &reconciled, &writer)?;
                 match retry {
                     VaultWriteOutcome::Committed { committed_revision } => {
                         let digest = digest_of(&reconciled);
@@ -454,9 +491,9 @@ impl<T: VaultTransport, J: SnapshotJournalPort> SnapshotSynchronizer<T, J> {
         )?;
         match fetched {
             VaultFetchOutcome::Refused { refusal, retryable } => {
-                return Ok(SyncFetchOutcome::Refused { refusal, retryable });
+                Ok(SyncFetchOutcome::Refused { refusal, retryable })
             }
-            VaultFetchOutcome::InvalidResponse => return Ok(SyncFetchOutcome::InvalidResponse),
+            VaultFetchOutcome::InvalidResponse => Ok(SyncFetchOutcome::InvalidResponse),
             VaultFetchOutcome::Snapshot(view) => {
                 let mut last = SyncFetchOutcome::InvalidResponse;
                 let mut tried = std::collections::HashSet::new();
@@ -505,7 +542,11 @@ impl<T: VaultTransport, J: SnapshotJournalPort> SnapshotSynchronizer<T, J> {
             }
         }
         let envelope = serde_json::to_value(&view.snapshot).map_err(|e| {
-            entry_error("snapshot_malformed", "The snapshot envelope could not be re-serialized.").caused_by(e)
+            entry_error(
+                "snapshot_malformed",
+                "The snapshot envelope could not be re-serialized.",
+            )
+            .caused_by(e)
         })?;
         let plaintext = match open_recovery_snapshot(
             &envelope,
@@ -539,7 +580,7 @@ impl<T: VaultTransport, J: SnapshotJournalPort> SnapshotSynchronizer<T, J> {
         })?;
         let _ = vault_id;
         Ok(SyncFetchOutcome::Snapshot {
-            bundle,
+            bundle: Box::new(bundle),
             revision: view.revision,
             generation: view.generation,
             public_verifier: view.public_verifier.clone(),

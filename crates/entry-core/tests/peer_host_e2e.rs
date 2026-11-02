@@ -8,6 +8,7 @@
 use futures_util::future::LocalBoxFuture;
 use meshrix_entry_core::peer::application::AcpAgentSummary;
 use meshrix_entry_core::peer::application::PeerApplicationAddress;
+use meshrix_entry_core::peer::application::PeerApplicationSubmit;
 use meshrix_entry_core::peer::application_engine::{
     PeerApplicationAgentDirectory, PeerApplicationAgentExecutor, PeerApplicationExecution,
     PeerApplicationExecutionHandlers, PeerApplicationExecutionResult,
@@ -322,19 +323,19 @@ async fn await_client_event(
         loop {
             match events.recv().await {
                 Ok(PeerHostEvent::PeerClient { event, .. }) => {
-                    if let PeerClientEvent::Error { code, detail } = &event {
+                    if let PeerClientEvent::Error { code, detail } = &*event {
                         panic!("peer runtime error {code}: {detail}");
                     }
-                    let matches = match (&event, expected) {
+                    let matches = match (&*event, expected) {
                         (PeerClientEvent::BundlePublished { .. }, "bundle_published") => true,
-                        (PeerClientEvent::SendState { state, .. }, s) if s == "delivered" => {
+                        (PeerClientEvent::SendState { state, .. }, "delivered") => {
                             state == "delivered"
                         }
                         (PeerClientEvent::Inbound(_), "inbound") => true,
                         _ => false,
                     };
                     if matches {
-                        return event;
+                        return *event;
                     }
                 }
                 Ok(_) => continue,
@@ -486,10 +487,11 @@ fn host_application_submit_runs_remote_agent() {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
                     match events.recv().await {
-                        Ok(PeerHostEvent::PeerClient {
-                            event: PeerClientEvent::PeerPresence(presence),
-                            ..
-                        }) if presence.state == "reachable" => break,
+                        Ok(PeerHostEvent::PeerClient { event, .. })
+                            if matches!(&*event, PeerClientEvent::PeerPresence(p) if p.state == "reachable") =>
+                        {
+                            break;
+                        }
                         Ok(_) => continue,
                         Err(_) => panic!("event feed closed waiting for presence"),
                     }
@@ -508,12 +510,14 @@ fn host_application_submit_runs_remote_agent() {
                     local_device_id: DEV_A.into(),
                     peer_device_id: DEV_B.into(),
                 },
-                None,
-                None,
-                "agent.echo".into(),
-                "ping".into(),
-                Some("gpt-6.1-sol".into()),
-                Some("low".into()),
+                PeerApplicationSubmit {
+                    operation_id: None,
+                    caller_agent_id: None,
+                    target_agent_id: "agent.echo".into(),
+                    prompt: "ping".into(),
+                    model: Some("gpt-6.1-sol".into()),
+                    effort: Some("low".into()),
+                },
             )
             .await
             .unwrap();
@@ -543,10 +547,14 @@ fn host_application_submit_runs_remote_agent() {
                             _ => continue,
                         }
                     }
-                    Ok(PeerHostEvent::PeerClient {
-                        event: PeerClientEvent::Error { code, detail },
-                        ..
-                    }) => panic!("peer runtime error {code}: {detail}"),
+                    Ok(PeerHostEvent::PeerClient { event, .. })
+                        if matches!(&*event, PeerClientEvent::Error { .. }) =>
+                    {
+                        let PeerClientEvent::Error { code, detail } = &*event else {
+                            unreachable!()
+                        };
+                        panic!("peer runtime error {code}: {detail}")
+                    }
                     Ok(_) => continue,
                     Err(_) => panic!("event feed closed waiting for completion"),
                 }

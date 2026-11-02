@@ -249,10 +249,7 @@ impl<S: RotationDurablePort> RecoveryRotationManager<S> {
         rotation.endpoints[index].detail = None;
         rotation.updated_at = now_iso();
         if rotation.state == "acknowledging"
-            && rotation
-                .endpoints
-                .iter()
-                .all(|e| e.state == "acknowledged")
+            && rotation.endpoints.iter().all(|e| e.state == "acknowledged")
         {
             if let Some(next) = rotation_transition("acknowledging", "complete") {
                 rotation.state = next.to_string();

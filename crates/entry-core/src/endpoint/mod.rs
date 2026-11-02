@@ -5,9 +5,9 @@
 
 pub mod authority;
 pub mod channel;
-pub mod endpoint;
 pub mod identity_store;
 pub mod operation_recovery;
 pub mod pairing;
+pub mod private_endpoint;
 pub mod recovery_flow;
 pub mod runtime;

@@ -20,6 +20,6 @@ pub use key::{
     format_recovery_text, generate_recovery_key, parse_recovery_text, RecoveryKeyMaterial,
     ENTRY_RECOVERY_FORMAT_VERSION, ENTRY_RECOVERY_SECRET_BYTES, ENTRY_RECOVERY_TEXT_PREFIX,
 };
+pub mod rotation;
 pub mod service;
 pub mod sync;
-pub mod rotation;

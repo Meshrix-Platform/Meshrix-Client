@@ -22,7 +22,8 @@ fn is_opaque_id(s: &str) -> bool {
     s.len() >= 2
         && s.len() <= 128
         && s.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
 }
 
 fn opaque(value: &Value) -> Option<String> {
@@ -233,13 +234,17 @@ pub struct StoredProfile {
 pub fn empty_entry_gui_config() -> EntryGuiConfig {
     EntryGuiConfig {
         schema_version: ENTRY_GUI_CONFIG_SCHEMA.into(),
-        profile: StoredProfile { display_label: "Meshrix Entry".into() },
+        profile: StoredProfile {
+            display_label: "Meshrix Entry".into(),
+        },
         connections: Vec::new(),
         recovery: None,
         account_vault_writer_operation: None,
         journal: None,
         rotations: Vec::new(),
-        mcp: StoredMcp { managed_config_path: None },
+        mcp: StoredMcp {
+            managed_config_path: None,
+        },
         pairing_service_default: None,
         pairing_completion_checkpoint_ref: None,
         pending_pairing_device_id: None,
@@ -248,13 +253,16 @@ pub fn empty_entry_gui_config() -> EntryGuiConfig {
 }
 
 fn checkpoint_ref(value: &Value) -> Option<String> {
-    value.as_str().filter(|s| {
-        s.len() == 32 + "entry-gui.pairing.completion.".len()
-            && s.starts_with("entry-gui.pairing.completion.")
-            && s["entry-gui.pairing.completion.".len()..]
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    }).map(String::from)
+    value
+        .as_str()
+        .filter(|s| {
+            s.len() == 32 + "entry-gui.pairing.completion.".len()
+                && s.starts_with("entry-gui.pairing.completion.")
+                && s["entry-gui.pairing.completion.".len()..]
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        })
+        .map(String::from)
 }
 
 fn parse_stored_connection(value: &Value) -> Option<StoredConnection> {
@@ -331,22 +339,39 @@ fn parse_stored_connection(value: &Value) -> Option<StoredConnection> {
         endpoint_peer_identity,
         endpoint_spki_pin: spki_pin,
         relay_service,
-        vault_id: value.get("vaultId").and_then(|v| if v.is_null() { None } else { opaque(v) }),
+        vault_id: value
+            .get("vaultId")
+            .and_then(|v| if v.is_null() { None } else { opaque(v) }),
         device_id,
         device_fingerprint,
         capability_grant_ref: opaque(value.get("capabilityGrantRef").unwrap_or(&Value::Null))
             .unwrap_or_else(|| "none".into()),
         account_action_target,
         relay_credential_ref,
-        bound_recovery_key_id: value
-            .get("boundRecoveryKeyId")
-            .and_then(|v| if v.is_null() { None } else { opaque(v) }),
-        pairing_service: value
-            .get("pairingService")
-            .and_then(|v| if v.is_null() { None } else { bounded(v, 512) }),
-        admission_generation: value.get("admissionGeneration").and_then(|v| v.as_u64()).unwrap_or(1),
-        revocation_revision: value.get("revocationRevision").and_then(|v| v.as_u64()).unwrap_or(0),
-        enrolled_at: bounded(value.get("enrolledAt").unwrap_or(&Value::Null), 64).unwrap_or_default(),
+        bound_recovery_key_id: value.get("boundRecoveryKeyId").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                opaque(v)
+            }
+        }),
+        pairing_service: value.get("pairingService").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                bounded(v, 512)
+            }
+        }),
+        admission_generation: value
+            .get("admissionGeneration")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1),
+        revocation_revision: value
+            .get("revocationRevision")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        enrolled_at: bounded(value.get("enrolledAt").unwrap_or(&Value::Null), 64)
+            .unwrap_or_default(),
         remote_revocation: match value.get("remoteRevocation").and_then(|v| v.as_str()) {
             Some("pending") => "pending".into(),
             Some("applied") => "applied".into(),
@@ -356,10 +381,18 @@ fn parse_stored_connection(value: &Value) -> Option<StoredConnection> {
         account_binding: value.get("accountBinding").and_then(|v| {
             let account_id = v.get("accountId")?.as_str()?.to_string();
             let auth_epoch = v.get("authEpoch")?.as_u64()?;
-            Some(StoredAccountBinding { account_id, auth_epoch })
+            Some(StoredAccountBinding {
+                account_id,
+                auth_epoch,
+            })
         }),
-        re_pair_required: value.get("rePairRequired").and_then(|v| v.as_bool()).unwrap_or(false),
-        pairing_completion_checkpoint_ref: value.get("pairingCompletionCheckpointRef").and_then(checkpoint_ref),
+        re_pair_required: value
+            .get("rePairRequired")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        pairing_completion_checkpoint_ref: value
+            .get("pairingCompletionCheckpointRef")
+            .and_then(checkpoint_ref),
     })
 }
 
@@ -368,8 +401,12 @@ fn parse_stored_account(value: &Value) -> Option<StoredAccountClient> {
         return None;
     }
     let desktop_device_id = opaque(value.get("desktopDeviceId")?)?;
-    let account_id = value.get("accountId").and_then(|v| if v.is_null() { None } else { opaque(v) });
-    let auth_epoch = value.get("authEpoch").and_then(|v| if v.is_null() { None } else { v.as_u64() });
+    let account_id = value
+        .get("accountId")
+        .and_then(|v| if v.is_null() { None } else { opaque(v) });
+    let auth_epoch = value
+        .get("authEpoch")
+        .and_then(|v| if v.is_null() { None } else { v.as_u64() });
     if account_id.is_none() != auth_epoch.is_none() || auth_epoch.is_some_and(|e| e < 1) {
         return None;
     }
@@ -377,10 +414,16 @@ fn parse_stored_account(value: &Value) -> Option<StoredAccountClient> {
         desktop_device_id,
         account_id,
         auth_epoch,
-        email: value.get("email").and_then(|v| v.as_str().map(String::from)),
-        session_credential_ref: value
-            .get("sessionCredentialRef")
-            .and_then(|v| if v.is_null() { None } else { opaque(v) }),
+        email: value
+            .get("email")
+            .and_then(|v| v.as_str().map(String::from)),
+        session_credential_ref: value.get("sessionCredentialRef").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                opaque(v)
+            }
+        }),
     })
 }
 
@@ -389,7 +432,10 @@ fn parse_vault_writer_operation(value: &Value) -> Option<StoredVaultWriterOperat
         return None;
     }
     let state = value.get("state")?.as_str()?;
-    if !matches!(state, "prepare_pending" | "authorization_required" | "completion_pending") {
+    if !matches!(
+        state,
+        "prepare_pending" | "authorization_required" | "completion_pending"
+    ) {
         return None;
     }
     Some(StoredVaultWriterOperation {
@@ -397,7 +443,10 @@ fn parse_vault_writer_operation(value: &Value) -> Option<StoredVaultWriterOperat
         connection_id: opaque(value.get("connectionId")?)?,
         vault_id: opaque(value.get("vaultId")?)?,
         candidate_key_id: opaque(value.get("candidateKeyId")?)?,
-        generation: value.get("generation").and_then(|v| v.as_u64()).filter(|g| *g >= 1)?,
+        generation: value
+            .get("generation")
+            .and_then(|v| v.as_u64())
+            .filter(|g| *g >= 1)?,
         material_ref: opaque(value.get("materialRef")?)?,
         flow_ref: opaque(value.get("flowRef")?)?,
         state: state.into(),
@@ -424,7 +473,9 @@ fn parse_journal(value: &Value) -> Option<StoredSnapshotJournal> {
             || p.get("generation")?.as_u64() != Some(generation)
             || expected_revision + 1 != revision
             || input_digest.len() != 64
-            || !input_digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || !input_digest
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         {
             return None;
         }
@@ -466,7 +517,14 @@ fn parse_rotation(value: &Value) -> Option<StoredRotation> {
     let candidate_key_id = opaque(value.get("candidateKeyId")?)?;
     let principal_ref = opaque(value.get("principalRef")?)?;
     let state = match value.get("state").and_then(|v| v.as_str()) {
-        Some(s) if matches!(s, "staged" | "published" | "acknowledging" | "completed" | "aborted") => s,
+        Some(s)
+            if matches!(
+                s,
+                "staged" | "published" | "acknowledging" | "completed" | "aborted"
+            ) =>
+        {
+            s
+        }
         _ => "staged",
     };
     let endpoints = value
@@ -506,10 +564,16 @@ fn parse_rotation(value: &Value) -> Option<StoredRotation> {
     Some(StoredRotation {
         rotation_id,
         incumbent_key_id,
-        incumbent_generation: value.get("incumbentGeneration").and_then(|v| v.as_u64()).unwrap_or(1),
+        incumbent_generation: value
+            .get("incumbentGeneration")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1),
         candidate_key_id,
         candidate_public_key: bounded(value.get("candidatePublicKey")?, 128).unwrap_or_default(),
-        candidate_generation: value.get("candidateGeneration").and_then(|v| v.as_u64()).unwrap_or(2),
+        candidate_generation: value
+            .get("candidateGeneration")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2),
         principal_ref,
         state: state.into(),
         endpoints,
@@ -521,7 +585,9 @@ fn parse_rotation(value: &Value) -> Option<StoredRotation> {
 
 /// Strict parse — unknown/malformed stored facts are dropped, never trusted.
 pub fn parse_entry_gui_config(value: &Value) -> Option<EntryGuiConfig> {
-    if !is_plain_object(value) || value.get("schemaVersion")?.as_str() != Some(ENTRY_GUI_CONFIG_SCHEMA) {
+    if !is_plain_object(value)
+        || value.get("schemaVersion")?.as_str() != Some(ENTRY_GUI_CONFIG_SCHEMA)
+    {
         return None;
     }
     let connections: Vec<StoredConnection> = value
@@ -566,9 +632,13 @@ pub fn parse_entry_gui_config(value: &Value) -> Option<EntryGuiConfig> {
             confirmed_at: bounded(v.get("confirmedAt")?, 64).unwrap_or_default(),
             account_writer_state,
             account_snapshot_state,
-            snapshot_source_material_ref: v
-                .get("snapshotSourceMaterialRef")
-                .and_then(|s| if s.is_null() { None } else { opaque(s) }),
+            snapshot_source_material_ref: v.get("snapshotSourceMaterialRef").and_then(|s| {
+                if s.is_null() {
+                    None
+                } else {
+                    opaque(s)
+                }
+            }),
             retained_material_refs: v
                 .get("retainedMaterialRefs")
                 .and_then(|r| r.as_array())
@@ -591,21 +661,35 @@ pub fn parse_entry_gui_config(value: &Value) -> Option<EntryGuiConfig> {
         },
         connections,
         recovery,
-        account_vault_writer_operation: value.get("accountVaultWriterOperation").and_then(parse_vault_writer_operation),
+        account_vault_writer_operation: value
+            .get("accountVaultWriterOperation")
+            .and_then(parse_vault_writer_operation),
         journal: value.get("journal").and_then(parse_journal),
         rotations: value
             .get("rotations")
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(parse_rotation).collect())
             .unwrap_or_default(),
-        mcp: StoredMcp { managed_config_path: mcp_path },
-        pairing_service_default: value
-            .get("pairingServiceDefault")
-            .and_then(|v| if v.is_null() { None } else { bounded(v, 512) }),
-                    pairing_completion_checkpoint_ref: value.get("pairingCompletionCheckpointRef").and_then(checkpoint_ref),
-        pending_pairing_device_id: value
-            .get("pendingPairingDeviceId")
-            .and_then(|v| if v.is_null() { None } else { opaque(v) }),
+        mcp: StoredMcp {
+            managed_config_path: mcp_path,
+        },
+        pairing_service_default: value.get("pairingServiceDefault").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                bounded(v, 512)
+            }
+        }),
+        pairing_completion_checkpoint_ref: value
+            .get("pairingCompletionCheckpointRef")
+            .and_then(checkpoint_ref),
+        pending_pairing_device_id: value.get("pendingPairingDeviceId").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                opaque(v)
+            }
+        }),
         account: value.get("account").and_then(parse_stored_account),
     })
 }
@@ -643,9 +727,14 @@ impl EntryConfigStore {
         match std::fs::read_to_string(&self.file_path) {
             Ok(text) => {
                 let parsed: Value = serde_json::from_str(&text).map_err(|e| {
-                    entry_error("config_parse_failed", "The stored config is not valid JSON.").caused_by(e)
+                    entry_error(
+                        "config_parse_failed",
+                        "The stored config is not valid JSON.",
+                    )
+                    .caused_by(e)
                 })?;
-                self.config = parse_entry_gui_config(&parsed).unwrap_or_else(empty_entry_gui_config);
+                self.config =
+                    parse_entry_gui_config(&parsed).unwrap_or_else(empty_entry_gui_config);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.config = empty_entry_gui_config();
@@ -666,7 +755,11 @@ impl EntryConfigStore {
             Err(e) => return Err(e.into()),
         };
         let parsed: Value = serde_json::from_str(&text).map_err(|e| {
-            entry_error("config_parse_failed", "The stored config is not valid JSON.").caused_by(e)
+            entry_error(
+                "config_parse_failed",
+                "The stored config is not valid JSON.",
+            )
+            .caused_by(e)
         })?;
         if let Some(config) = parse_entry_gui_config(&parsed) {
             self.config = config;
@@ -715,7 +808,13 @@ impl EntryConfigStore {
     pub fn remove(&self) -> Result<()> {
         match std::fs::remove_file(&self.file_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other.map_err(|e| entry_error("config_store_remove_failed", "The configuration file could not be removed.").caused_by(e)),
+            other => other.map_err(|e| {
+                entry_error(
+                    "config_store_remove_failed",
+                    "The configuration file could not be removed.",
+                )
+                .caused_by(e)
+            }),
         }
     }
 }

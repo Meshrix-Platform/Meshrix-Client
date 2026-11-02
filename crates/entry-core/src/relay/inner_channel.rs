@@ -74,9 +74,15 @@ impl InnerChannelHandle {
                 "An inner-channel request requires a string or number id.",
             ));
         }
-        let encoded = format!("{}\n", serde_json::to_string(&message).map_err(|e| {
-            entry_error("entry_request_invalid", format!("Inner request does not serialize: {e}"))
-        })?);
+        let encoded = format!(
+            "{}\n",
+            serde_json::to_string(&message).map_err(|e| {
+                entry_error(
+                    "entry_request_invalid",
+                    format!("Inner request does not serialize: {e}"),
+                )
+            })?
+        );
         if encoded.len() > self.max_line_bytes {
             return Err(entry_error(
                 "entry_request_oversize",
@@ -85,14 +91,24 @@ impl InnerChannelHandle {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(Submit { message, reply: reply_tx, request_timeout: self.request_timeout })
+            .send(Submit {
+                message,
+                reply: reply_tx,
+                request_timeout: self.request_timeout,
+            })
             .map_err(|_| {
-                entry_error("entry_channel_closed", "The inner channel is not established.")
-                    .with_effect("not_started")
+                entry_error(
+                    "entry_channel_closed",
+                    "The inner channel is not established.",
+                )
+                .with_effect("not_started")
             })?;
         match reply_rx.await {
             Ok(result) => result,
-            Err(_) => Err(entry_error("entry_inner_closed", "The inner channel closed.")),
+            Err(_) => Err(entry_error(
+                "entry_inner_closed",
+                "The inner channel closed.",
+            )),
         }
     }
 
@@ -170,7 +186,10 @@ async fn channel_task<S>(
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
-    let mut state = PendingState { map: HashMap::new(), order: VecDeque::new() };
+    let mut state = PendingState {
+        map: HashMap::new(),
+        order: VecDeque::new(),
+    };
     let mut fail_cause: Option<EntryError> = None;
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -267,15 +286,19 @@ async fn channel_task<S>(
         }
     }
 
-    let cause = fail_cause.unwrap_or_else(|| entry_error("entry_channel_closed", "The inner channel was closed."));
+    let cause = fail_cause
+        .unwrap_or_else(|| entry_error("entry_channel_closed", "The inner channel was closed."));
     *closed.lock().unwrap() = Some(cause.clone());
     for (_, pending) in state.map.drain() {
         let error = if pending.dispatched {
             entry_error("entry_inner_lost", "The inner channel was lost after the request was dispatched; the operation status is unknown.")
                 .with_effect("unknown")
         } else {
-            entry_error("entry_never_dispatched", "The request never reached the relay transport; the operation was not started.")
-                .with_effect("not_started")
+            entry_error(
+                "entry_never_dispatched",
+                "The request never reached the relay transport; the operation was not started.",
+            )
+            .with_effect("not_started")
         };
         let _ = pending.reply.send(Err(error));
     }
@@ -285,22 +308,36 @@ async fn channel_task<S>(
 
 fn accept_line(line: &[u8], state: &mut PendingState) -> std::result::Result<(), EntryError> {
     let value: Value = serde_json::from_slice(line).map_err(|_| {
-        entry_error("entry_inner_protocol", "The endpoint returned a malformed inner-channel line.")
+        entry_error(
+            "entry_inner_protocol",
+            "The endpoint returned a malformed inner-channel line.",
+        )
     })?;
     // The response envelope is exactly {id, outcome}; anything else poisons
     // correlation and tears the channel down.
-    let keys: Vec<&str> = value.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
-    if !is_plain_object(&value) || keys.len() != 2 || !keys.contains(&"id") || !keys.contains(&"outcome") {
+    let keys: Vec<&str> = value
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if !is_plain_object(&value)
+        || keys.len() != 2
+        || !keys.contains(&"id")
+        || !keys.contains(&"outcome")
+    {
         return Err(entry_error(
             "entry_inner_protocol",
             "The endpoint returned a malformed inner-channel response envelope.",
         ));
     }
     let id = value.get("id").unwrap().clone();
-    let Some(key) = request_key(&id) else { return Ok(()) };
+    let Some(key) = request_key(&id) else {
+        return Ok(());
+    };
     if let Some(pending) = state.map.remove(&key) {
         state.order.retain(|k| k != &key);
-        let _ = pending.reply.send(Ok(value.get("outcome").cloned().unwrap_or(Value::Null)));
+        let _ = pending
+            .reply
+            .send(Ok(value.get("outcome").cloned().unwrap_or(Value::Null)));
     }
     // Unknown or already-settled id — dropped, never replayed.
     Ok(())

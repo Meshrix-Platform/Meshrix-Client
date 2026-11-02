@@ -52,9 +52,22 @@ pub struct PairingInvite {
 
 fn parse_invite(value: &Value) -> Option<PairingInvite> {
     const BASE_KEYS: &[&str] = &[
-        "endpointDeviceId", "endpointPinRef", "endpointPrincipalRef", "endpointRouteId",
-        "endpointSpkiPin", "expiresAt", "inviteId", "issuedAt", "kind", "mode", "pairingToken",
-        "recoveryAuthority", "relayService", "schemaVersion", "tenantId", "vaultId",
+        "endpointDeviceId",
+        "endpointPinRef",
+        "endpointPrincipalRef",
+        "endpointRouteId",
+        "endpointSpkiPin",
+        "expiresAt",
+        "inviteId",
+        "issuedAt",
+        "kind",
+        "mode",
+        "pairingToken",
+        "recoveryAuthority",
+        "relayService",
+        "schemaVersion",
+        "tenantId",
+        "vaultId",
     ];
     let o = value.as_object()?;
     let keyset_ok = has_exact_keys(value, BASE_KEYS)
@@ -144,14 +157,27 @@ pub fn parse_pairing_invite_text(text: &str) -> Result<PairingInvite> {
     let trimmed = text.trim();
     let body: Value = if let Some(encoded) = trimmed.strip_prefix(ENTRY_PAIRING_URI_PREFIX) {
         if encoded.is_empty()
-            || !encoded.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            || !encoded
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
         {
-            return Err(entry_error("pairing_invite_invalid", "Pairing payload is not base64url."));
+            return Err(entry_error(
+                "pairing_invite_invalid",
+                "Pairing payload is not base64url.",
+            ));
         }
-        let bytes = b64u_decode(encoded, 64 * 1024)
-            .map_err(|_| entry_error("pairing_invite_invalid", "Pairing payload does not decode to JSON."))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|_| entry_error("pairing_invite_invalid", "Pairing payload does not decode to JSON."))?
+        let bytes = b64u_decode(encoded, 64 * 1024).map_err(|_| {
+            entry_error(
+                "pairing_invite_invalid",
+                "Pairing payload does not decode to JSON.",
+            )
+        })?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            entry_error(
+                "pairing_invite_invalid",
+                "Pairing payload does not decode to JSON.",
+            )
+        })?
     } else {
         serde_json::from_str(trimmed).map_err(|_| {
             entry_error(
@@ -167,7 +193,10 @@ pub fn parse_pairing_invite_text(text: &str) -> Result<PairingInvite> {
         )
     })?;
     if invite.is_expired() {
-        return Err(entry_error("pairing_expired", "Pairing invite has expired."));
+        return Err(entry_error(
+            "pairing_expired",
+            "Pairing invite has expired.",
+        ));
     }
     Ok(invite)
 }

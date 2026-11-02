@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 
+use futures_util::future::LocalBoxFuture;
 use meshrix_entry_core::custody::CustodyAdapter;
 use meshrix_entry_core::endpoint::runtime::{
     PersonalEndpointRuntime, PersonalEndpointRuntimeOptions,
 };
 use meshrix_entry_core::peer::client::PeerInboundOutcome;
-use futures_util::future::LocalBoxFuture;
 
 struct FileCustody;
 struct DeadCustody;
@@ -51,7 +51,10 @@ impl CustodyAdapter for DeadCustody {
     }
 }
 
-fn options(dir: &tempfile::TempDir, custody: Arc<dyn CustodyAdapter>) -> PersonalEndpointRuntimeOptions {
+fn options(
+    dir: &tempfile::TempDir,
+    custody: Arc<dyn CustodyAdapter>,
+) -> PersonalEndpointRuntimeOptions {
     PersonalEndpointRuntimeOptions {
         data_dir: dir.path().to_path_buf(),
         custody,
@@ -104,10 +107,8 @@ async fn start_on_unregistered_profile_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = PersonalEndpointRuntime::create(options(&dir, Arc::new(FileCustody))).unwrap();
     let local = tokio::task::LocalSet::new();
-    let result = local
-        .run_until(async { runtime.start().await })
-        .await;
-    let err = result.err().expect("unregistered runtime cannot start");
+    let result = local.run_until(async { runtime.start().await }).await;
+    let err = result.expect_err("unregistered runtime cannot start");
     assert!(
         err.code.contains("personal_endpoint"),
         "unexpected error code: {}",

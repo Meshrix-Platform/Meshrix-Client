@@ -52,7 +52,10 @@ fn bundle_generation_and_strict_parse() {
 
     // The advertised prekeys were claimed, not left available.
     use meshrix_entry_core::peer::store::PeerPrekeyState;
-    let one_time = store.load_pre_key(parsed.pre_key_id.unwrap()).unwrap().unwrap();
+    let one_time = store
+        .load_pre_key(parsed.pre_key_id.unwrap())
+        .unwrap()
+        .unwrap();
     assert_eq!(one_time.state, PeerPrekeyState::Published);
 
     // Exact-key strictness: extra keys are rejected outright.
@@ -91,10 +94,12 @@ async fn pqxdh_roundtrip() {
         .run_until(async {
             let dir_a = tempfile::tempdir().unwrap();
             let dir_b = tempfile::tempdir().unwrap();
-            let store_a: Rc<RefCell<dyn PeerCryptoStore>> =
-                Rc::new(RefCell::new(FilePeerCryptoStore::new(dir_a.path().join("crypto"))));
-            let store_b: Rc<RefCell<dyn PeerCryptoStore>> =
-                Rc::new(RefCell::new(FilePeerCryptoStore::new(dir_b.path().join("crypto"))));
+            let store_a: Rc<RefCell<dyn PeerCryptoStore>> = Rc::new(RefCell::new(
+                FilePeerCryptoStore::new(dir_a.path().join("crypto")),
+            ));
+            let store_b: Rc<RefCell<dyn PeerCryptoStore>> = Rc::new(RefCell::new(
+                FilePeerCryptoStore::new(dir_b.path().join("crypto")),
+            ));
 
             let alice = create_peer_identity(&*store_a.borrow(), Some("peer:alice")).unwrap();
             let bob = create_peer_identity(&*store_b.borrow(), Some("peer:bob")).unwrap();
@@ -119,24 +124,26 @@ async fn pqxdh_roundtrip() {
 
             // Bob publishes a bundle; Alice initiates over it.
             let bundle = generate_peer_prekey_bundle(&bob, &*store_b.borrow()).unwrap();
-            let mut alice_session =
-                PeerSession::initiate(alice, store_a.clone(), &bundle).await.unwrap();
+            let mut alice_session = PeerSession::initiate(alice, store_a.clone(), &bundle)
+                .await
+                .unwrap();
             let envelope = alice_session.encrypt(b"hello bob").await.unwrap();
             assert_eq!(envelope.sender_peer_id, "peer:alice");
 
             // Bob accepts the prekey envelope — session established.
             let wire = envelope.serialize().unwrap();
             let inbound = PeerEnvelope::parse_bytes(&wire).unwrap();
-            let (mut bob_session, plaintext) =
-                PeerSession::accept(bob, store_b.clone(), &inbound).await.unwrap();
+            let (mut bob_session, plaintext) = PeerSession::accept(bob, store_b.clone(), &inbound)
+                .await
+                .unwrap();
             assert_eq!(plaintext, b"hello bob");
 
             // Bob replies over the established session.
             let reply = bob_session.encrypt(b"hello alice").await.unwrap();
-            let (mut alice_back, plain2) =
-                PeerSession::accept(load_peer_identity(&*store_a.borrow()).unwrap().unwrap(), store_a.clone(), &reply)
-                    .await
-                    .unwrap();
+            let alice_id = load_peer_identity(&*store_a.borrow()).unwrap().unwrap();
+            let (mut alice_back, plain2) = PeerSession::accept(alice_id, store_a.clone(), &reply)
+                .await
+                .unwrap();
             assert_eq!(plain2, b"hello alice");
 
             // Resume keeps working after reload.

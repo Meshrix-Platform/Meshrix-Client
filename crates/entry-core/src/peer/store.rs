@@ -87,7 +87,11 @@ pub struct PeerCryptoCounters {
 
 impl Default for PeerCryptoCounters {
     fn default() -> Self {
-        Self { next_pre_key_id: 1, next_signed_pre_key_id: 1, next_kyber_pre_key_id: 1 }
+        Self {
+            next_pre_key_id: 1,
+            next_signed_pre_key_id: 1,
+            next_kyber_pre_key_id: 1,
+        }
     }
 }
 
@@ -181,12 +185,17 @@ pub trait PeerCryptoStore {
     fn finalize_prepared_operation(&self, message_id: &str, kind: &str) -> Result<()>;
 }
 
-pub fn apply_peer_crypto_mutation(store: &dyn PeerCryptoStore, mutation: &PeerCryptoMutation) -> Result<()> {
+pub fn apply_peer_crypto_mutation(
+    store: &dyn PeerCryptoStore,
+    mutation: &PeerCryptoMutation,
+) -> Result<()> {
     match mutation {
         PeerCryptoMutation::Identity(record) => store.save_identity(record),
         PeerCryptoMutation::SavePeerBinding(binding) => store.save_peer_binding(binding),
         PeerCryptoMutation::DeletePeerBinding(peer_id) => store.delete_peer_binding(peer_id),
-        PeerCryptoMutation::SaveSession { address_key, value } => store.save_session(address_key, value),
+        PeerCryptoMutation::SaveSession { address_key, value } => {
+            store.save_session(address_key, value)
+        }
         PeerCryptoMutation::DeleteSession(key) => store.delete_session(key),
         PeerCryptoMutation::SavePreKey(record) => store.save_pre_key(record),
         PeerCryptoMutation::DeletePreKey(id) => store.delete_pre_key(*id),
@@ -218,7 +227,8 @@ pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> Result<()> {
         }
     }
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, body).map_err(|_| store_error("The peer store record could not be written."))?;
+    fs::write(&tmp, body)
+        .map_err(|_| store_error("The peer store record could not be written."))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -238,20 +248,33 @@ fn read_json(path: &Path) -> Result<Option<Value>> {
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<()> {
-    let body = serde_json::to_vec(value).map_err(|_| store_error("A peer store record could not be encoded."))?;
+    let body = serde_json::to_vec(value)
+        .map_err(|_| store_error("A peer store record could not be encoded."))?;
     atomic_write(path, &body)
 }
 
 fn as_bytes(value: &Value, what: &str) -> Result<Vec<u8>> {
-    let s = value.as_str().ok_or_else(|| store_error(&format!("Store record {what} carries no valid base64url payload.")))?;
-    b64u_decode(s, 16 * 1024 * 1024).map_err(|_| store_error(&format!("Store record {what} carries no valid base64url payload.")))
+    let s = value.as_str().ok_or_else(|| {
+        store_error(&format!(
+            "Store record {what} carries no valid base64url payload."
+        ))
+    })?;
+    b64u_decode(s, 16 * 1024 * 1024).map_err(|_| {
+        store_error(&format!(
+            "Store record {what} carries no valid base64url payload."
+        ))
+    })
 }
 
 fn as_u32(value: &Value, what: &str) -> Result<u32> {
     value
         .as_u64()
         .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| store_error(&format!("Store record {what} is missing a required integer field.")))
+        .ok_or_else(|| {
+            store_error(&format!(
+                "Store record {what} is missing a required integer field."
+            ))
+        })
 }
 
 fn as_state(value: &Value, what: &str) -> Result<PeerPrekeyState> {
@@ -259,7 +282,9 @@ fn as_state(value: &Value, what: &str) -> Result<PeerPrekeyState> {
         Some("available") => Ok(PeerPrekeyState::Available),
         Some("published") => Ok(PeerPrekeyState::Published),
         Some("used") => Ok(PeerPrekeyState::Used),
-        _ => Err(store_error(&format!("Store record {what} carries an unknown prekey lifecycle state."))),
+        _ => Err(store_error(&format!(
+            "Store record {what} carries an unknown prekey lifecycle state."
+        ))),
     }
 }
 
@@ -277,13 +302,18 @@ impl FilePeerCryptoStore {
             "identity" => self.root.join("identity.json"),
             "meta" => self.root.join("meta.json"),
             "peer-operation" => self.root.join("peer-operation.json"),
-            dir => self.root.join(dir).join(format!("{}.json", safe_name(name))),
+            dir => self
+                .root
+                .join(dir)
+                .join(format!("{}.json", safe_name(name))),
         }
     }
 
     fn load_pre_key_entry(&self, dir: &str, id: u32) -> Result<Option<StoredPreKeyRecord>> {
         let what = format!("{dir}/{id}");
-        let Some(record) = read_json(&self.file(dir, &id.to_string()))? else { return Ok(None) };
+        let Some(record) = read_json(&self.file(dir, &id.to_string()))? else {
+            return Ok(None);
+        };
         Ok(Some(StoredPreKeyRecord {
             id,
             state: as_state(&record["state"], &what)?,
@@ -316,11 +346,18 @@ impl FilePeerCryptoStore {
                 continue;
             }
             let encoded = &name[..name.len() - 5];
-            let Some(id_str) = unsafe_name(encoded) else { continue };
-            let Ok(id) = id_str.parse::<u32>() else { continue };
+            let Some(id_str) = unsafe_name(encoded) else {
+                continue;
+            };
+            let Ok(id) = id_str.parse::<u32>() else {
+                continue;
+            };
             let what = format!("{dir}/{id}");
             if let Some(record) = read_json(&entry.path())? {
-                out.push(StoredPreKeyEntry { id, state: as_state(&record["state"], &what)? });
+                out.push(StoredPreKeyEntry {
+                    id,
+                    state: as_state(&record["state"], &what)?,
+                });
             }
         }
         out.sort_by_key(|e| e.id);
@@ -330,21 +367,35 @@ impl FilePeerCryptoStore {
 
 impl PeerCryptoStore for FilePeerCryptoStore {
     fn load_identity(&self) -> Result<Option<PeerIdentitySecretRecord>> {
-        let Some(record) = read_json(&self.file("identity", ""))? else { return Ok(None) };
-        serde_json::from_value(record).map(Some).map_err(|_| store_error("The identity record is malformed."))
+        let Some(record) = read_json(&self.file("identity", ""))? else {
+            return Ok(None);
+        };
+        serde_json::from_value(record)
+            .map(Some)
+            .map_err(|_| store_error("The identity record is malformed."))
     }
 
     fn save_identity(&self, record: &PeerIdentitySecretRecord) -> Result<()> {
-        write_json(&self.file("identity", ""), &serde_json::to_value(record).unwrap_or(Value::Null))
+        write_json(
+            &self.file("identity", ""),
+            &serde_json::to_value(record).unwrap_or(Value::Null),
+        )
     }
 
     fn load_peer_binding(&self, peer_id: &str) -> Result<Option<PeerIdentityBinding>> {
-        let Some(record) = read_json(&self.file("peers", peer_id))? else { return Ok(None) };
-        serde_json::from_value(record).map(Some).map_err(|_| store_error("A peer binding record is malformed."))
+        let Some(record) = read_json(&self.file("peers", peer_id))? else {
+            return Ok(None);
+        };
+        serde_json::from_value(record)
+            .map(Some)
+            .map_err(|_| store_error("A peer binding record is malformed."))
     }
 
     fn save_peer_binding(&self, binding: &PeerIdentityBinding) -> Result<()> {
-        write_json(&self.file("peers", &binding.peer_id), &serde_json::to_value(binding).unwrap_or(Value::Null))
+        write_json(
+            &self.file("peers", &binding.peer_id),
+            &serde_json::to_value(binding).unwrap_or(Value::Null),
+        )
     }
 
     fn delete_peer_binding(&self, peer_id: &str) -> Result<()> {
@@ -374,7 +425,9 @@ impl PeerCryptoStore for FilePeerCryptoStore {
 
     fn load_session(&self, address_key: &str) -> Result<Option<Vec<u8>>> {
         let what = format!("sessions/{address_key}");
-        let Some(record) = read_json(&self.file("sessions", address_key))? else { return Ok(None) };
+        let Some(record) = read_json(&self.file("sessions", address_key))? else {
+            return Ok(None);
+        };
         as_bytes(&record["record"], &what).map(Some)
     }
 
@@ -427,7 +480,9 @@ impl PeerCryptoStore for FilePeerCryptoStore {
 
     fn load_signed_pre_key(&self, id: u32) -> Result<Option<Vec<u8>>> {
         let what = format!("signed-prekeys/{id}");
-        let Some(record) = read_json(&self.file("signed-prekeys", &id.to_string()))? else { return Ok(None) };
+        let Some(record) = read_json(&self.file("signed-prekeys", &id.to_string()))? else {
+            return Ok(None);
+        };
         as_bytes(&record["record"], &what).map(Some)
     }
 
@@ -481,28 +536,46 @@ impl PeerCryptoStore for FilePeerCryptoStore {
     }
 
     fn load_counters(&self) -> Result<Option<PeerCryptoCounters>> {
-        let Some(record) = read_json(&self.file("meta", ""))? else { return Ok(None) };
-        serde_json::from_value(record).map(Some).map_err(|_| store_error("The counters record is malformed."))
+        let Some(record) = read_json(&self.file("meta", ""))? else {
+            return Ok(None);
+        };
+        serde_json::from_value(record)
+            .map(Some)
+            .map_err(|_| store_error("The counters record is malformed."))
     }
 
     fn save_counters(&self, counters: &PeerCryptoCounters) -> Result<()> {
-        write_json(&self.file("meta", ""), &serde_json::to_value(counters).unwrap_or(Value::Null))
+        write_json(
+            &self.file("meta", ""),
+            &serde_json::to_value(counters).unwrap_or(Value::Null),
+        )
     }
 
     fn load_prepared_operation(&self) -> Result<Option<PeerCryptoPreparedOperation>> {
-        let Some(record) = read_json(&self.file("peer-operation", ""))? else { return Ok(None) };
-        serde_json::from_value(record).map(Some).map_err(|_| store_error("The prepared operation record is malformed."))
+        let Some(record) = read_json(&self.file("peer-operation", ""))? else {
+            return Ok(None);
+        };
+        serde_json::from_value(record)
+            .map(Some)
+            .map_err(|_| store_error("The prepared operation record is malformed."))
     }
 
     fn prepare_operation(&self, record: &PeerCryptoPreparedOperation) -> Result<()> {
         if self.load_prepared_operation()?.is_some() {
-            return Err(store_error("A ratchet operation is still awaiting recovery."));
+            return Err(store_error(
+                "A ratchet operation is still awaiting recovery.",
+            ));
         }
-        write_json(&self.file("peer-operation", ""), &serde_json::to_value(record).unwrap_or(Value::Null))
+        write_json(
+            &self.file("peer-operation", ""),
+            &serde_json::to_value(record).unwrap_or(Value::Null),
+        )
     }
 
     fn apply_prepared_operation(&self) -> Result<()> {
-        let Some(record) = self.load_prepared_operation()? else { return Ok(()) };
+        let Some(record) = self.load_prepared_operation()? else {
+            return Ok(());
+        };
         if record.version != 1 {
             return Ok(());
         }
@@ -518,7 +591,9 @@ impl PeerCryptoStore for FilePeerCryptoStore {
                 let _ = fs::remove_file(self.file("peer-operation", ""));
                 Ok(())
             }
-            _ => Err(store_error("The ratchet operation does not match its finalization id.")),
+            _ => Err(store_error(
+                "The ratchet operation does not match its finalization id.",
+            )),
         }
     }
 }
@@ -526,18 +601,42 @@ impl PeerCryptoStore for FilePeerCryptoStore {
 /// JSON form of `PeerCryptoMutation` — kept inside prepared-op WAL records.
 fn mutation_to_json(mutation: &PeerCryptoMutation) -> Value {
     match mutation {
-        PeerCryptoMutation::Identity(record) => serde_json::json!({ "kind": "identity", "record": record }),
-        PeerCryptoMutation::SavePeerBinding(binding) => serde_json::json!({ "kind": "peerBinding", "operation": "save", "record": binding }),
-        PeerCryptoMutation::DeletePeerBinding(peer_id) => serde_json::json!({ "kind": "peerBinding", "operation": "delete", "peerId": peer_id }),
-        PeerCryptoMutation::SaveSession { address_key, value } => serde_json::json!({ "kind": "session", "operation": "save", "addressKey": address_key, "value": b64u_encode(value) }),
-        PeerCryptoMutation::DeleteSession(key) => serde_json::json!({ "kind": "session", "operation": "delete", "addressKey": key }),
-        PeerCryptoMutation::SavePreKey(record) => serde_json::json!({ "kind": "preKey", "operation": "save", "record": prekey_record_json(record) }),
-        PeerCryptoMutation::DeletePreKey(id) => serde_json::json!({ "kind": "preKey", "operation": "delete", "id": id }),
-        PeerCryptoMutation::SaveSignedPreKey { id, value } => serde_json::json!({ "kind": "signedPreKey", "operation": "save", "id": id, "value": b64u_encode(value) }),
-        PeerCryptoMutation::DeleteSignedPreKey(id) => serde_json::json!({ "kind": "signedPreKey", "operation": "delete", "id": id }),
-        PeerCryptoMutation::SaveKyberPreKey(record) => serde_json::json!({ "kind": "kyberPreKey", "operation": "save", "record": prekey_record_json(record) }),
-        PeerCryptoMutation::DeleteKyberPreKey(id) => serde_json::json!({ "kind": "kyberPreKey", "operation": "delete", "id": id }),
-        PeerCryptoMutation::Counters(counters) => serde_json::json!({ "kind": "counters", "counters": counters }),
+        PeerCryptoMutation::Identity(record) => {
+            serde_json::json!({ "kind": "identity", "record": record })
+        }
+        PeerCryptoMutation::SavePeerBinding(binding) => {
+            serde_json::json!({ "kind": "peerBinding", "operation": "save", "record": binding })
+        }
+        PeerCryptoMutation::DeletePeerBinding(peer_id) => {
+            serde_json::json!({ "kind": "peerBinding", "operation": "delete", "peerId": peer_id })
+        }
+        PeerCryptoMutation::SaveSession { address_key, value } => {
+            serde_json::json!({ "kind": "session", "operation": "save", "addressKey": address_key, "value": b64u_encode(value) })
+        }
+        PeerCryptoMutation::DeleteSession(key) => {
+            serde_json::json!({ "kind": "session", "operation": "delete", "addressKey": key })
+        }
+        PeerCryptoMutation::SavePreKey(record) => {
+            serde_json::json!({ "kind": "preKey", "operation": "save", "record": prekey_record_json(record) })
+        }
+        PeerCryptoMutation::DeletePreKey(id) => {
+            serde_json::json!({ "kind": "preKey", "operation": "delete", "id": id })
+        }
+        PeerCryptoMutation::SaveSignedPreKey { id, value } => {
+            serde_json::json!({ "kind": "signedPreKey", "operation": "save", "id": id, "value": b64u_encode(value) })
+        }
+        PeerCryptoMutation::DeleteSignedPreKey(id) => {
+            serde_json::json!({ "kind": "signedPreKey", "operation": "delete", "id": id })
+        }
+        PeerCryptoMutation::SaveKyberPreKey(record) => {
+            serde_json::json!({ "kind": "kyberPreKey", "operation": "save", "record": prekey_record_json(record) })
+        }
+        PeerCryptoMutation::DeleteKyberPreKey(id) => {
+            serde_json::json!({ "kind": "kyberPreKey", "operation": "delete", "id": id })
+        }
+        PeerCryptoMutation::Counters(counters) => {
+            serde_json::json!({ "kind": "counters", "counters": counters })
+        }
     }
 }
 
@@ -584,10 +683,18 @@ fn apply_mutation_json(store: &dyn PeerCryptoStore, value: &Value) -> Result<()>
                     state: as_state(&value["record"]["state"], "prepared prekey mutation")?,
                     record: as_bytes(&value["record"]["record"], "prepared prekey mutation")?,
                 };
-                if kind == "preKey" { store.save_pre_key(&record) } else { store.save_kyber_pre_key(&record) }
+                if kind == "preKey" {
+                    store.save_pre_key(&record)
+                } else {
+                    store.save_kyber_pre_key(&record)
+                }
             } else {
                 let id = as_u32(&value["id"], "prepared prekey mutation")?;
-                if kind == "preKey" { store.delete_pre_key(id) } else { store.delete_kyber_pre_key(id) }
+                if kind == "preKey" {
+                    store.delete_pre_key(id)
+                } else {
+                    store.delete_kyber_pre_key(id)
+                }
             }
         }
         "signedPreKey" => {

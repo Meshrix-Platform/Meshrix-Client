@@ -13,9 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::b64::{b64u_decode, b64u_encode};
 use crate::error::{entry_error, Result};
-use crate::keys::{
-    ed25519_keypair_from_seed, hkdf_label, Ed25519Keypair,
-};
+use crate::keys::{ed25519_keypair_from_seed, hkdf_label, Ed25519Keypair};
 
 /// Versioned purpose labels — never reuse a label for a different purpose.
 pub const RECOVERY_LABEL_SIGNING: &str = "meshrix/private-relay/recovery-signing/v1";
@@ -77,7 +75,12 @@ pub fn derive_recovery_material(secret: &[u8; 32]) -> Result<RecoveryMaterial> {
 
 /// AAD binding every authenticated envelope field: purpose, vault locator,
 /// format, generation and revision. Tampering any of them breaks the tag.
-pub fn snapshot_aad(vault_id: &str, format_version: u64, generation: u64, revision: u64) -> Vec<u8> {
+pub fn snapshot_aad(
+    vault_id: &str,
+    format_version: u64,
+    generation: u64,
+    revision: u64,
+) -> Vec<u8> {
     format!(
         "meshrix.private-relay.snapshot|aes-256-gcm|{vault_id}|fmt{format_version}|g{generation}|r{revision}"
     )
@@ -159,8 +162,12 @@ pub fn open_recovery_snapshot(
         .get("ciphertext")
         .and_then(|v| v.as_str())
         .ok_or_else(|| entry_error("snapshot_malformed", "Snapshot envelope has no ciphertext."))?;
-    let payload = b64u_decode(ciphertext_b64, 4 * 1024 * 1024)
-        .map_err(|_| entry_error("snapshot_malformed", "Snapshot ciphertext is not base64url."))?;
+    let payload = b64u_decode(ciphertext_b64, 4 * 1024 * 1024).map_err(|_| {
+        entry_error(
+            "snapshot_malformed",
+            "Snapshot ciphertext is not base64url.",
+        )
+    })?;
     if payload.len() < 12 + 16 {
         return Err(entry_error(
             "snapshot_malformed",
@@ -208,7 +215,8 @@ mod tests {
         let key = generate_recovery_key(None).unwrap();
         let mat = derive_recovery_material(&key.secret).unwrap();
         let plaintext = br#"{"hello":"snapshot"}"#;
-        let env = seal_recovery_snapshot(plaintext, &mat.backup_key, "vault.1", 1, 2, 3, None).unwrap();
+        let env =
+            seal_recovery_snapshot(plaintext, &mat.backup_key, "vault.1", 1, 2, 3, None).unwrap();
         assert!(env.nonce.starts_with("sn."));
         let env_json = serde_json::to_value(&env).unwrap();
         let opened =
@@ -219,8 +227,8 @@ mod tests {
         assert!(open_recovery_snapshot(&env_json, &mat.backup_key, "vault.1", 1, 2, 4).is_err());
         // Wrong key fails with decrypt error.
         let other = derive_recovery_material(&std::array::from_fn(|i| i as u8 ^ (std::process::id() as u8))).unwrap();
-        let err = open_recovery_snapshot(&env_json, &other.backup_key, "vault.1", 1, 2, 3)
-            .unwrap_err();
+        let err =
+            open_recovery_snapshot(&env_json, &other.backup_key, "vault.1", 1, 2, 3).unwrap_err();
         assert_eq!(err.code, "snapshot_decrypt_failed");
     }
 }
@@ -247,9 +255,13 @@ pub fn serialize_recovery_material(material: &RecoveryMaterial) -> Vec<u8> {
     serde_json::to_vec(&SerializedRecoveryMaterial {
         v: 1,
         signing_key_id: material.signing.key_id.clone(),
-        signing_pkcs8: b64u_encode(&crate::keys::ed25519_pkcs8_der(&material.signing.keypair.signing_key)),
+        signing_pkcs8: b64u_encode(&crate::keys::ed25519_pkcs8_der(
+            &material.signing.keypair.signing_key,
+        )),
         writer_key_id: material.writer.key_id.clone(),
-        writer_pkcs8: b64u_encode(&crate::keys::ed25519_pkcs8_der(&material.writer.keypair.signing_key)),
+        writer_pkcs8: b64u_encode(&crate::keys::ed25519_pkcs8_der(
+            &material.writer.keypair.signing_key,
+        )),
         backup_key: b64u_encode(&material.backup_key),
     })
     .expect("recovery material serialization is infallible")
@@ -259,7 +271,10 @@ pub fn serialize_recovery_material(material: &RecoveryMaterial) -> Vec<u8> {
 /// stored key ids/public keys disagree with the derived key material.
 pub fn deserialize_recovery_material(secret: &[u8]) -> Result<RecoveryMaterial> {
     let parsed: SerializedRecoveryMaterial = serde_json::from_slice(secret).map_err(|_| {
-        entry_error("recovery_material_invalid", "The custody-held recovery material is not readable.")
+        entry_error(
+            "recovery_material_invalid",
+            "The custody-held recovery material is not readable.",
+        )
     })?;
     if parsed.v != 1 {
         return Err(entry_error(

@@ -9,7 +9,6 @@
 //! fresh install needs no other backup artifact; the checksum catches
 //! transcription errors before any network contact.
 
-
 use rand::Rng;
 use sha2::{Digest, Sha256};
 
@@ -75,7 +74,11 @@ pub fn format_recovery_text(key: &RecoveryKeyMaterial) -> Result<String> {
         .chunks(5)
         .map(|c| std::str::from_utf8(c).unwrap())
         .collect();
-    Ok(format!("{}-{}", ENTRY_RECOVERY_TEXT_PREFIX, groups.join("-")))
+    Ok(format!(
+        "{}-{}",
+        ENTRY_RECOVERY_TEXT_PREFIX,
+        groups.join("-")
+    ))
 }
 
 /// Parse recovery text back to key material. Accepts surrounding whitespace,
@@ -83,25 +86,33 @@ pub fn format_recovery_text(key: &RecoveryKeyMaterial) -> Result<String> {
 /// prefixes, versions, bad checksums and wrong lengths.
 pub fn parse_recovery_text(text: &str) -> Result<RecoveryKeyMaterial> {
     let trimmed = text.trim().to_lowercase();
-    let body_start = if let Some(rest) = trimmed.strip_prefix(&format!("{ENTRY_RECOVERY_TEXT_PREFIX}-")) {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix(ENTRY_RECOVERY_TEXT_PREFIX) {
-        rest
-    } else {
-        return Err(entry_error(
-            "recovery_key_invalid",
-            format!("Recovery text must begin with \"{ENTRY_RECOVERY_TEXT_PREFIX}-\"."),
-        ));
-    };
-    let compact: String = body_start.chars().filter(|c| *c != '-' && !c.is_whitespace()).collect();
+    let body_start =
+        if let Some(rest) = trimmed.strip_prefix(&format!("{ENTRY_RECOVERY_TEXT_PREFIX}-")) {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix(ENTRY_RECOVERY_TEXT_PREFIX) {
+            rest
+        } else {
+            return Err(entry_error(
+                "recovery_key_invalid",
+                format!("Recovery text must begin with \"{ENTRY_RECOVERY_TEXT_PREFIX}-\"."),
+            ));
+        };
+    let compact: String = body_start
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect();
     if compact.is_empty() || !compact.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')) {
         return Err(entry_error(
             "recovery_key_invalid",
             "Recovery text contains invalid characters.",
         ));
     }
-    let decoded = decode_base32(&compact)
-        .map_err(|_| entry_error("recovery_key_invalid", "Recovery text is too short or malformed."))?;
+    let decoded = decode_base32(&compact).ok_or_else(|| {
+        entry_error(
+            "recovery_key_invalid",
+            "Recovery text is too short or malformed.",
+        )
+    })?;
     if decoded.len() < 1 + 1 + ENTRY_RECOVERY_SECRET_BYTES + CHECKSUM_BYTES {
         return Err(entry_error(
             "recovery_key_invalid",
@@ -129,8 +140,12 @@ pub fn parse_recovery_text(text: &str) -> Result<RecoveryKeyMaterial> {
             "Recovery text has a malformed locator or secret length.",
         ));
     }
-    let vault_id = String::from_utf8(payload[2..2 + locator_length].to_vec())
-        .map_err(|_| entry_error("recovery_key_invalid", "Recovery locator is not valid UTF-8."))?;
+    let vault_id = String::from_utf8(payload[2..2 + locator_length].to_vec()).map_err(|_| {
+        entry_error(
+            "recovery_key_invalid",
+            "Recovery locator is not valid UTF-8.",
+        )
+    })?;
     let secret: [u8; ENTRY_RECOVERY_SECRET_BYTES] = payload[2 + locator_length..]
         .try_into()
         .expect("payload length is validated above");
@@ -167,7 +182,9 @@ mod tests {
         assert_eq!(parsed.secret, key.secret);
         // Bare prefix without dash also accepted.
         assert_eq!(
-            parse_recovery_text(&text.replacen("mrk1-", "mrk1", 1)).unwrap().secret,
+            parse_recovery_text(&text.replacen("mrk1-", "mrk1", 1))
+                .unwrap()
+                .secret,
             key.secret
         );
     }

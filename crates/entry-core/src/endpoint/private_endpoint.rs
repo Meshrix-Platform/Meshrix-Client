@@ -15,12 +15,19 @@ use serde_json::{json, Value};
 use crate::b64::{b64u_decode, b64u_encode};
 use crate::endpoint::channel::{frame_duplex, FrameDuplex, FrameDuplexHandle};
 use crate::endpoint::identity_store::{EndpointDeviceRecord, EndpointIdentityStore};
-use crate::endpoint::operation_recovery::{EndpointOperationRecovery, OperationQueryContext, PermitState};
-use crate::endpoint::pairing::{ActivePairingBootstrap, EndpointPairingApplication, PairingCompleteInput};
+use crate::endpoint::operation_recovery::{
+    EndpointOperationRecovery, OperationQueryContext, PermitState,
+};
+use crate::endpoint::pairing::{
+    ActivePairingBootstrap, EndpointPairingApplication, GrantAccessInput, PairingBeginInput,
+    PairingCompleteInput,
+};
 use crate::endpoint::recovery_flow::EndpointRecoveryAuthority;
 use crate::relay::inner_tls::pinned_server_config;
 use crate::relay::session::{PrivateRelaySession, SessionEvent, TransportPort};
-use crate::wire::account::{is_account_step_up_permit_id, AccountActionTarget, AccountAuthorityBinding};
+use crate::wire::account::{
+    is_account_step_up_permit_id, AccountActionTarget, AccountAuthorityBinding,
+};
 use crate::wire::recovery::{
     parse_operation_query, parse_recovery_proof, parse_recovery_request, recovery_message_kind,
 };
@@ -81,6 +88,14 @@ pub struct ChannelPeer {
     pub device: Option<EndpointDeviceRecord>,
 }
 
+/// `onInnerChannel` hook — invoked once the inner TLS channel verifies its
+/// peer so the owner can start the channel's request loop.
+pub type OnInnerChannel = Arc<dyn Fn(Arc<InnerChannelHandle>, ChannelPeer) + Send + Sync>;
+
+/// `permitLookup` — resolves an action permit id to its current state for
+/// operation-recovery checks.
+pub type PermitLookup = Arc<dyn Fn(&str) -> Option<PermitState> + Send + Sync>;
+
 /// `EndpointAuthorityPort.contextFor` — the authenticated caller context the
 /// operation-recovery answer binds to.
 #[derive(Debug, Clone)]
@@ -137,12 +152,20 @@ impl EndpointShared {
         device: Option<&EndpointDeviceRecord>,
         message: &Value,
     ) -> Value {
-        let Some(pairing) = &self.pairing else { return Value::Null };
+        let Some(pairing) = &self.pairing else {
+            return Value::Null;
+        };
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             return Value::Null;
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let param_str = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let param_str = |k: &str| {
+            params
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         let parse_binding = |v: &Value| {
             serde_json::from_value(v.clone()).unwrap_or(AccountAuthorityBinding {
                 account_id: String::new(),
@@ -166,7 +189,8 @@ impl EndpointShared {
                 return json!({ "outcome": "refused", "refusal": "pairing_bootstrap_stale" });
             };
             if active.entry_session_id != peer_session_id
-                || params.get("bootstrapId").and_then(Value::as_str) != Some(active.bootstrap_id.as_str())
+                || params.get("bootstrapId").and_then(Value::as_str)
+                    != Some(active.bootstrap_id.as_str())
             {
                 return json!({ "outcome": "refused", "refusal": "pairing_bootstrap_stale" });
             }
@@ -175,12 +199,14 @@ impl EndpointShared {
             match method {
                 "meshrix/pairing/begin" => match app.begin_pairing(
                     &mut identity,
-                    &active.bootstrap_id,
-                    &active.entry_session_id,
-                    &param_str("inviteId"),
-                    &param_str("pairingToken"),
-                    &active.entry_device_id,
-                    &active.entry_device_public_key,
+                    &PairingBeginInput {
+                        bootstrap_id: active.bootstrap_id.clone(),
+                        entry_session_id: active.entry_session_id.clone(),
+                        invite_id: param_str("inviteId"),
+                        pairing_token: param_str("pairingToken"),
+                        device_id: active.entry_device_id.clone(),
+                        device_public_key: active.entry_device_public_key.clone(),
+                    },
                 ) {
                     Ok(r) => serde_json::to_value(r).unwrap_or(Value::Null),
                     Err(e) => {
@@ -209,20 +235,26 @@ impl EndpointShared {
                     };
                     match app.complete_pairing(&mut identity, &input) {
                         Ok(r) => serde_json::to_value(r).unwrap_or(Value::Null),
-                        Err(_) => json!({ "outcome": "refused", "refusal": "pairing_method_refused" }),
+                        Err(_) => {
+                            json!({ "outcome": "refused", "refusal": "pairing_method_refused" })
+                        }
                     }
                 }
                 _ => json!({ "outcome": "refused", "refusal": "pairing_method_refused" }),
             }
         } else {
-            let Some(entry) = device.cloned() else { return Value::Null };
+            let Some(entry) = device.cloned() else {
+                return Value::Null;
+            };
             if entry.role != "entry" || entry.revoked {
                 return Value::Null;
             }
             let mut app = pairing.lock().unwrap();
             let mut identity = self.identity.lock().unwrap();
             match method {
-                "meshrix/pairing/begin" => json!({ "outcome": "refused", "refusal": "pairing_method_refused" }),
+                "meshrix/pairing/begin" => {
+                    json!({ "outcome": "refused", "refusal": "pairing_method_refused" })
+                }
                 "meshrix/pairing/complete" => self.dispatch_replayed_completion(
                     &mut app,
                     &mut identity,
@@ -238,22 +270,30 @@ impl EndpointShared {
                     let scopes: Vec<String> = params
                         .get("scopes")
                         .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|s| s.as_str().map(str::to_string))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     match app.grant_target(&mut identity, &entry, &scopes) {
                         Ok(r) => serde_json::to_value(r).unwrap_or(Value::Null),
-                        Err(_) => json!({ "outcome": "refused", "refusal": "grant_target_invalid" }),
+                        Err(_) => {
+                            json!({ "outcome": "refused", "refusal": "grant_target_invalid" })
+                        }
                     }
                 }
                 "meshrix/pairing/grant_access" => match app.grant_access(
                     &mut identity,
                     &entry,
-                    &parse_binding(params.get("account").unwrap_or(&Value::Null)),
-                    &param_str("operationId"),
-                    &param_str("permitId"),
-                    &param_str("purpose"),
-                    &parse_target(params.get("target").unwrap_or(&Value::Null)),
-                    &param_str("signature"),
+                    &GrantAccessInput {
+                        account: parse_binding(params.get("account").unwrap_or(&Value::Null)),
+                        operation_id: param_str("operationId"),
+                        permit_id: param_str("permitId"),
+                        purpose: param_str("purpose"),
+                        target: parse_target(params.get("target").unwrap_or(&Value::Null)),
+                        signature: param_str("signature"),
+                    },
                 ) {
                     Ok(r) => serde_json::to_value(r).unwrap_or(Value::Null),
                     Err(_) => json!({ "outcome": "refused", "refusal": "grant_target_mismatch" }),
@@ -282,21 +322,36 @@ impl EndpointShared {
         let Some(current_entry) = identity.device(&entry.device_id).cloned() else {
             return json!({ "outcome": "refused", "refusal": "pairing_operation_not_replayable" });
         };
-        let param_str = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let param_str = |k: &str| {
+            params
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         let same_binding = params
             .get("account")
             .and_then(|a| serde_json::from_value::<AccountAuthorityBinding>(a.clone()).ok())
             .is_some_and(|a| {
-                a.account_id == operation.account.account_id && a.auth_epoch == operation.account.auth_epoch
+                a.account_id == operation.account.account_id
+                    && a.auth_epoch == operation.account.auth_epoch
             });
         let same_target = params
             .get("target")
             .and_then(|t| serde_json::from_value::<AccountActionTarget>(t.clone()).ok())
             .is_some_and(|t| {
                 crate::canonical::canonical_json(&serde_json::to_value(&t).unwrap_or(Value::Null))
-                    == crate::canonical::canonical_json(&serde_json::to_value(&operation.target).unwrap_or(Value::Null))
+                    == crate::canonical::canonical_json(
+                        &serde_json::to_value(&operation.target).unwrap_or(Value::Null),
+                    )
             });
-        let entry_peer_matches = serde_json::to_value(params.get("entryPeerIdentity").cloned().unwrap_or(Value::Null)).ok()
+        let entry_peer_matches = serde_json::to_value(
+            params
+                .get("entryPeerIdentity")
+                .cloned()
+                .unwrap_or(Value::Null),
+        )
+        .ok()
             == serde_json::to_value(&operation.entry_peer_identity).ok()
             && serde_json::to_value(&current_entry.entry_peer_identity).ok()
                 == serde_json::to_value(&operation.entry_peer_identity).ok();
@@ -304,21 +359,32 @@ impl EndpointShared {
             && peer_session_id != operation.entry_session_id
             && current_entry.role == "entry"
             && !current_entry.revoked
-            && operation.operation_id.as_deref().is_some_and(|s| !s.is_empty())
-            && operation.permit_id.as_deref().is_some_and(is_account_step_up_permit_id)
+            && operation
+                .operation_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            && operation
+                .permit_id
+                .as_deref()
+                .is_some_and(is_account_step_up_permit_id)
             && operation.bootstrap_id == bootstrap_id
             && operation.target.tenant_id == current_entry.tenant_id
             && operation.target.route_id == current_entry.route_id
             && operation.target.device_id == current_entry.device_id
             && operation.target.device_public_key == current_entry.paired_identity_key
             && current_entry.account_binding.as_ref().is_some_and(|b| {
-                b.account_id == operation.account.account_id && b.auth_epoch == operation.account.auth_epoch
+                b.account_id == operation.account.account_id
+                    && b.auth_epoch == operation.account.auth_epoch
             })
-            && params.get("deviceId").and_then(Value::as_str) == Some(current_entry.device_id.as_str())
-            && params.get("devicePublicKey").and_then(Value::as_str) == Some(current_entry.paired_identity_key.as_str())
+            && params.get("deviceId").and_then(Value::as_str)
+                == Some(current_entry.device_id.as_str())
+            && params.get("devicePublicKey").and_then(Value::as_str)
+                == Some(current_entry.paired_identity_key.as_str())
             && params.get("inviteId").and_then(Value::as_str) == Some(operation.invite_id.as_str())
-            && params.get("challengeId").and_then(Value::as_str) == Some(operation.challenge_id.as_str())
-            && params.get("operationId").and_then(Value::as_str) == operation.operation_id.as_deref()
+            && params.get("challengeId").and_then(Value::as_str)
+                == Some(operation.challenge_id.as_str())
+            && params.get("operationId").and_then(Value::as_str)
+                == operation.operation_id.as_deref()
             && params.get("permitId").and_then(Value::as_str) == operation.permit_id.as_deref()
             && params.get("purpose").and_then(Value::as_str) == Some("pair_device")
             && same_binding
@@ -422,12 +488,9 @@ impl Drop for InnerChannelHandle {
     }
 }
 
-/// The channel thread: TLS-accept on the frame duplex, report the verified
-/// peer pin, wait for the owner's peer verdict, then run the ndJSON request
-/// loop — line in → dispatch → response line out. The owner breaks the
-/// blocking read by closing the duplex handle.
-fn channel_thread(
-    mut duplex: FrameDuplex,
+/// Everything the channel thread owns — see `channel_thread`.
+struct ChannelThreadParams {
+    duplex: FrameDuplex,
     config: rustls::ServerConfig,
     verified_pin: Arc<Mutex<Option<String>>>,
     established_tx: std::sync::mpsc::SyncSender<Option<String>>,
@@ -435,7 +498,23 @@ fn channel_thread(
     dispatch: Arc<dyn EndpointChannelDispatch>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     wake: Option<tokio::sync::mpsc::UnboundedSender<()>>,
-) {
+}
+
+/// The channel thread: TLS-accept on the frame duplex, report the verified
+/// peer pin, wait for the owner's peer verdict, then run the ndJSON request
+/// loop — line in → dispatch → response line out. The owner breaks the
+/// blocking read by closing the duplex handle.
+fn channel_thread(params: ChannelThreadParams) {
+    let ChannelThreadParams {
+        mut duplex,
+        config,
+        verified_pin,
+        established_tx,
+        peer_rx,
+        dispatch,
+        closed,
+        wake,
+    } = params;
     // Exactly one `established` signal — the verified pin, or `None` when the
     // handshake fails before one exists.
     let mut conn = match rustls::ServerConnection::new(Arc::new(config)) {
@@ -492,7 +571,9 @@ fn channel_thread(
         while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
             let mut line = pending.drain(..=pos).collect::<Vec<u8>>();
             line.pop();
-            let Ok(text) = String::from_utf8(line) else { continue };
+            let Ok(text) = String::from_utf8(line) else {
+                continue;
+            };
             let text = text.trim();
             if text.is_empty() {
                 continue;
@@ -541,8 +622,8 @@ pub struct PrivateEndpoint<T: TransportPort> {
     pending_pairing_locator: Option<PairingLocator>,
     pending_pairing_last_inspect: Option<std::time::Instant>,
     device: Option<EndpointDeviceRecord>,
-    on_inner_channel: Arc<dyn Fn(Arc<InnerChannelHandle>, ChannelPeer) + Send + Sync>,
-    permit_lookup: Arc<dyn Fn(&str) -> Option<PermitState> + Send + Sync>,
+    on_inner_channel: OnInnerChannel,
+    permit_lookup: PermitLookup,
     /// Wakes the runtime drain task whenever a channel thread queues an
     /// outbound record or reports handshake completion.
     outbound_wake: tokio::sync::mpsc::UnboundedSender<()>,
@@ -559,8 +640,8 @@ impl<T: TransportPort> PrivateEndpoint<T> {
         pairing: Option<Arc<Mutex<EndpointPairingApplication>>>,
         server_cert_der: Vec<u8>,
         server_key_der: Vec<u8>,
-        on_inner_channel: Arc<dyn Fn(Arc<InnerChannelHandle>, ChannelPeer) + Send + Sync>,
-        permit_lookup: Arc<dyn Fn(&str) -> Option<PermitState> + Send + Sync>,
+        on_inner_channel: OnInnerChannel,
+        permit_lookup: PermitLookup,
         outbound_wake: tokio::sync::mpsc::UnboundedSender<()>,
     ) -> Self {
         Self {
@@ -628,15 +709,7 @@ impl<T: TransportPort> PrivateEndpoint<T> {
         // Identity admission must bind `device` before the driver's
         // synchronous admitted event fires inside handle_message.
         if message.get("kind").and_then(Value::as_str) == Some("session-admitted") {
-            let admitted = self.shared.identity.lock().unwrap().admit(
-                &self.admission.tenant_id,
-                &self.admission.device_id,
-                &self.admission.route_id,
-                &self.admission.role,
-                &self.admission.mode,
-                self.admission.admission_generation,
-                self.admission.revocation_revision,
-            );
+            let admitted = self.shared.identity.lock().unwrap().admit(&self.admission);
             if admitted.admitted {
                 self.device = self
                     .shared
@@ -654,7 +727,9 @@ impl<T: TransportPort> PrivateEndpoint<T> {
             .session
             .handle_message(message, &mut |_payload, _id, _peer_session_id| false)
             .map(|(kind, events)| {
-                admitted_seen = events.iter().any(|e| matches!(e, SessionEvent::Admitted(_)));
+                admitted_seen = events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::Admitted(_)));
                 kind.to_string()
             })
             .or_else(|| recovery_message_kind(message).map(str::to_string));
@@ -685,26 +760,22 @@ impl<T: TransportPort> PrivateEndpoint<T> {
             return;
         }
         match kind.as_str() {
-            "recovery-request" => {
-                if parse_recovery_request(message).is_some() {
-                    let challenge = {
-                        let identity = self.shared.identity.lock().unwrap();
-                        self.recovery.begin_recovery(&identity, message)
-                    };
-                    if let Some(challenge) = challenge {
-                        let _ = self.session.transport_send(&challenge);
-                    }
+            "recovery-request" if parse_recovery_request(message).is_some() => {
+                let challenge = {
+                    let identity = self.shared.identity.lock().unwrap();
+                    self.recovery.begin_recovery(&identity, message)
+                };
+                if let Some(challenge) = challenge {
+                    let _ = self.session.transport_send(&challenge);
                 }
             }
-            "recovery-proof" => {
-                if parse_recovery_proof(message).is_some() {
-                    let result = {
-                        let mut identity = self.shared.identity.lock().unwrap();
-                        self.recovery.complete_recovery(&mut identity, message)
-                    };
-                    if let Some(result) = result {
-                        let _ = self.session.transport_send(&result);
-                    }
+            "recovery-proof" if parse_recovery_proof(message).is_some() => {
+                let result = {
+                    let mut identity = self.shared.identity.lock().unwrap();
+                    self.recovery.complete_recovery(&mut identity, message)
+                };
+                if let Some(result) = result {
+                    let _ = self.session.transport_send(&result);
                 }
             }
             "operation-query" => self.handle_operation_query(message),
@@ -722,7 +793,9 @@ impl<T: TransportPort> PrivateEndpoint<T> {
             entry_session_id: entry_session_id.clone(),
         };
         if let Some(active) = self.shared.active_pairing.lock().unwrap().clone() {
-            if active.bootstrap_id == locator.bootstrap_id && active.entry_session_id == locator.entry_session_id {
+            if active.bootstrap_id == locator.bootstrap_id
+                && active.entry_session_id == locator.entry_session_id
+            {
                 return;
             }
         }
@@ -769,7 +842,8 @@ impl<T: TransportPort> PrivateEndpoint<T> {
         }
         let active = match inspected {
             Ok(Some(active))
-                if active.bootstrap_id == locator.bootstrap_id && active.entry_session_id == locator.entry_session_id =>
+                if active.bootstrap_id == locator.bootstrap_id
+                    && active.entry_session_id == locator.entry_session_id =>
             {
                 active
             }
@@ -834,8 +908,12 @@ impl<T: TransportPort> PrivateEndpoint<T> {
         if self.channel.as_ref().map(|c| c.is_closed()).unwrap_or(true) {
             self.ensure_inner_channel();
         }
-        let Some(channel) = &self.channel else { return false };
-        let Ok(bytes) = b64u_decode(payload, 256 * 1024) else { return false };
+        let Some(channel) = &self.channel else {
+            return false;
+        };
+        let Ok(bytes) = b64u_decode(payload, 256 * 1024) else {
+            return false;
+        };
         channel.duplex.feed(&bytes)
     }
 
@@ -868,14 +946,18 @@ impl<T: TransportPort> PrivateEndpoint<T> {
     /// `ensureInnerChannel` — the liveness guard: a replayed admission must
     /// not orphan the live channel or stack a second handshake on it.
     fn ensure_inner_channel(&mut self) {
-        let Some(device) = self.device.clone() else { return };
+        let Some(device) = self.device.clone() else {
+            return;
+        };
         if let Some(channel) = &self.channel {
             if !channel.is_closed() {
                 return;
             }
         }
         self.tear_channel();
-        let Some(peer_session_id) = self.bound_peer_session_id.clone() else { return };
+        let Some(peer_session_id) = self.bound_peer_session_id.clone() else {
+            return;
+        };
         let active = self.shared.active_pairing.lock().unwrap().clone();
         let pairing = active.filter(|a| a.entry_session_id == peer_session_id);
         self.establish_inner_channel(device, pairing, peer_session_id);
@@ -909,16 +991,16 @@ impl<T: TransportPort> PrivateEndpoint<T> {
         let dispatch: Arc<dyn EndpointChannelDispatch> = self.shared.clone();
         let thread_wake = Some(self.outbound_wake.clone());
         let join = std::thread::spawn(move || {
-            channel_thread(
+            channel_thread(ChannelThreadParams {
                 duplex,
                 config,
                 verified_pin,
                 established_tx,
                 peer_rx,
                 dispatch,
-                closed_thread,
-                thread_wake,
-            );
+                closed: closed_thread,
+                wake: thread_wake,
+            });
         });
         let channel = Arc::new(InnerChannelHandle {
             outbound: Mutex::new(outbound),
@@ -941,7 +1023,9 @@ impl<T: TransportPort> PrivateEndpoint<T> {
     /// then surface the live channel to the runtime dispatch hook.
     /// Idempotent; called after each event tick.
     pub fn resolve_channel_if_ready(&mut self) {
-        let Some(channel) = self.channel.clone() else { return };
+        let Some(channel) = self.channel.clone() else {
+            return;
+        };
         let pin = match channel.take_established() {
             Ok(v) => v,
             Err(_) => return,
@@ -991,8 +1075,12 @@ impl<T: TransportPort> PrivateEndpoint<T> {
     }
 
     fn handle_operation_query(&mut self, message: &Value) {
-        let Some(query) = parse_operation_query(message) else { return };
-        let Some(device) = self.device.clone() else { return };
+        let Some(query) = parse_operation_query(message) else {
+            return;
+        };
+        let Some(device) = self.device.clone() else {
+            return;
+        };
         if let Some(pairing) = &self.shared.pairing {
             // Resolve to the live Entry trust record and pass the same
             // current-account grant check as an inner request.
@@ -1021,10 +1109,14 @@ impl<T: TransportPort> PrivateEndpoint<T> {
             if !authorized {
                 return;
             }
-            let Some(context) = self.authority.context_for(&entry) else { return };
+            let Some(context) = self.authority.context_for(&entry) else {
+                return;
+            };
             let status = self.operations.answer_query(
                 message,
-                &OperationQueryContext { principal: context.principal },
+                &OperationQueryContext {
+                    principal: context.principal,
+                },
                 &*self.permit_lookup,
             );
             if let Some(status) = status {
@@ -1032,10 +1124,14 @@ impl<T: TransportPort> PrivateEndpoint<T> {
             }
             return;
         }
-        let Some(context) = self.authority.context_for(&device) else { return };
+        let Some(context) = self.authority.context_for(&device) else {
+            return;
+        };
         let status = self.operations.answer_query(
             message,
-            &OperationQueryContext { principal: context.principal },
+            &OperationQueryContext {
+                principal: context.principal,
+            },
             &*self.permit_lookup,
         );
         if let Some(status) = status {
@@ -1046,11 +1142,17 @@ impl<T: TransportPort> PrivateEndpoint<T> {
     /// Deliver outbound TLS records as relay frames — owner drains after each
     /// event tick and resolves a finished handshake.
     pub fn pump_channel_outbound(&mut self) {
-        let Some(channel) = self.channel.clone() else { return };
+        let Some(channel) = self.channel.clone() else {
+            return;
+        };
         for bytes in channel.drain_outbound() {
             match self.session.send_payload(&b64u_encode(&bytes), None, false) {
-                Ok(sent) => tracing::debug!(sent, bytes = bytes.len(), "inner channel outbound frame"),
-                Err(err) => tracing::debug!(error = ?err, bytes = bytes.len(), "inner channel outbound refused"),
+                Ok(sent) => {
+                    tracing::debug!(sent, bytes = bytes.len(), "inner channel outbound frame")
+                }
+                Err(err) => {
+                    tracing::debug!(error = ?err, bytes = bytes.len(), "inner channel outbound refused")
+                }
             }
         }
         self.resolve_channel_if_ready();

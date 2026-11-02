@@ -16,10 +16,14 @@ use super::application::{
     PeerApplicationAddress, PeerApplicationRouteAuthority, PeerApplicationSendState,
 };
 use super::application_engine::PeerApplicationPeerPort;
-use super::client::{
-    PeerClient, PeerDispatchHandler, PeerInboundMessage, PeerInboundOutcome,
-};
+use super::client::{PeerClient, PeerDispatchHandler, PeerInboundMessage, PeerInboundOutcome};
 use super::client_store::StoredOutboxEntry;
+
+/// `subscribe` — per-binding inbound hook; returns the unsubscribe closure.
+pub type PeerSubscribeHook = Rc<dyn Fn(PeerDispatchHandler) -> Box<dyn Fn()>>;
+
+/// `authorityChanged` listener for one resolved route address.
+pub type PeerAuthorityListener = Rc<dyn Fn(PeerApplicationAddress, PeerApplicationRouteAuthority)>;
 
 /// One enrolled route's exact binding: its `PeerClient` plus the closures
 /// that read stored connection authority and presence.
@@ -37,12 +41,10 @@ pub struct ApplicationPeerRouteBinding {
     /// `subscribe` — optional per-binding inbound hook. When absent the
     /// router subscribes on `client` directly; the personal endpoint binding
     /// routes through its sender-validation dispatch instead.
-    pub subscribe: Option<Rc<dyn Fn(PeerDispatchHandler) -> Box<dyn Fn()>>>,
+    pub subscribe: Option<PeerSubscribeHook>,
 }
 
-fn route_key(
-    address: &(impl RouteTuple + ?Sized),
-) -> String {
+fn route_key(address: &(impl RouteTuple + ?Sized)) -> String {
     serde_json::to_string(&[
         address.tenant_id(),
         address.route_id(),
@@ -107,8 +109,7 @@ pub struct EntryApplicationPeerRouter {
     inbound: RefCell<Vec<InboundHandler>>,
     authority_resolver: Option<ApplicationPeerAuthorityResolver>,
     authority_observers: RefCell<HashMap<String, Rc<RefCell<AuthorityObservation>>>>,
-    authority_listeners:
-        RefCell<Vec<Rc<dyn Fn(PeerApplicationAddress, PeerApplicationRouteAuthority)>>>,
+    authority_listeners: RefCell<Vec<PeerAuthorityListener>>,
     /// `resolve_peer_authority` arrives on `&self`; spawned re-polls upgrade
     /// this back to the owning `Rc`.
     self_ref: RefCell<std::rc::Weak<Self>>,
@@ -116,9 +117,7 @@ pub struct EntryApplicationPeerRouter {
 }
 
 impl EntryApplicationPeerRouter {
-    pub fn new(
-        resolve_peer_authority: Option<ApplicationPeerAuthorityResolver>,
-    ) -> Rc<Self> {
+    pub fn new(resolve_peer_authority: Option<ApplicationPeerAuthorityResolver>) -> Rc<Self> {
         let router = Rc::new(Self {
             routes: RefCell::new(HashMap::new()),
             inbound: RefCell::new(Vec::new()),
@@ -296,13 +295,11 @@ impl EntryApplicationPeerRouter {
         self.schedule_authority_check(&key, observation);
     }
 
-    fn schedule_authority_check(
-        &self,
-        key: &str,
-        observation: Rc<RefCell<AuthorityObservation>>,
-    ) {
+    fn schedule_authority_check(&self, key: &str, observation: Rc<RefCell<AuthorityObservation>>) {
         let delay = observation.borrow().delay_ms;
-        let Some(this) = self.self_ref.borrow().upgrade() else { return };
+        let Some(this) = self.self_ref.borrow().upgrade() else {
+            return;
+        };
         let key = key.to_string();
         let observation2 = observation.clone();
         let handle = tokio::task::spawn_local(async move {
@@ -345,7 +342,9 @@ impl EntryApplicationPeerRouter {
 
     fn settle_authority(&self, key: &str, state: PeerApplicationRouteAuthority) {
         let observation = self.authority_observers.borrow_mut().remove(key);
-        let Some(observation) = observation else { return };
+        let Some(observation) = observation else {
+            return;
+        };
         if let Some(task) = observation.borrow_mut().task.take() {
             task.abort();
         }
@@ -355,11 +354,13 @@ impl EntryApplicationPeerRouter {
         }
     }
 
-    fn resolve(
-        &self,
-        address: &PeerApplicationAddress,
-    ) -> Option<Rc<ApplicationPeerRouteBinding>> {
-        let binding = self.routes.borrow().get(&route_key(address))?.binding.clone();
+    fn resolve(&self, address: &PeerApplicationAddress) -> Option<Rc<ApplicationPeerRouteBinding>> {
+        let binding = self
+            .routes
+            .borrow()
+            .get(&route_key(address))?
+            .binding
+            .clone();
         if binding.tenant_id == address.tenant_id
             && binding.route_id == address.route_id
             && binding.local_device_id == address.local_device_id
@@ -385,7 +386,8 @@ impl EntryApplicationPeerRouter {
             return PeerInboundOutcome::Rejected { detail: Vec::new() };
         }
         let delivery = PeerApplicationInbound { address, message };
-        for handler in self.inbound.borrow().iter() {
+        let handler = self.inbound.borrow().first().cloned();
+        if let Some(handler) = handler {
             return handler(delivery.clone()).await;
         }
         PeerInboundOutcome::Deferred { detail: Vec::new() }
@@ -419,10 +421,8 @@ impl PeerApplicationPeerPort for EntryApplicationPeerRouter {
         Box::pin(async move {
             let binding = self.resolve(address);
             match binding {
-                Some(binding) => Ok(
-                    (binding.allows_peer)(address.peer_device_id.clone()).await
-                        && (binding.is_reachable)(address.peer_device_id.clone()).await,
-                ),
+                Some(binding) => Ok((binding.allows_peer)(address.peer_device_id.clone()).await
+                    && (binding.is_reachable)(address.peer_device_id.clone()).await),
                 None => Ok(false),
             }
         })
@@ -462,7 +462,9 @@ impl PeerApplicationPeerPort for EntryApplicationPeerRouter {
     ) -> LocalBoxFuture<'a, Result<Option<PeerApplicationSendState>>> {
         Box::pin(async move {
             let binding = self.resolve(address);
-            let Some(binding) = binding else { return Ok(None) };
+            let Some(binding) = binding else {
+                return Ok(None);
+            };
             if !(binding.allows_peer)(address.peer_device_id.clone()).await {
                 return Ok(None);
             }

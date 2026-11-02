@@ -97,7 +97,13 @@ impl<T: TransportPort> PrivateRelaySession<T> {
             transport,
             admission,
             purpose: purpose.into(),
-            nonce_factory: Box::new(|| format!("nonce.{}.{}", generate_opaque_id(), chrono::Utc::now().timestamp_millis())),
+            nonce_factory: Box::new(|| {
+                format!(
+                    "nonce.{}.{}",
+                    generate_opaque_id(),
+                    chrono::Utc::now().timestamp_millis()
+                )
+            }),
             state: "initiated",
             limits: RelayLimits::default(),
             accounting: FrameAccounting::default(),
@@ -180,7 +186,11 @@ impl<T: TransportPort> PrivateRelaySession<T> {
 
     /// Reconnect after close/hibernation with cursors; rechecks authorization
     /// via a fresh admission.
-    pub fn reconnect(&mut self, revocation_revision: Option<u64>, last_acknowledged: Option<SequenceCursors>) -> Result<bool> {
+    pub fn reconnect(
+        &mut self,
+        revocation_revision: Option<u64>,
+        last_acknowledged: Option<SequenceCursors>,
+    ) -> Result<bool> {
         if self.state != "closed" && self.state != "closing" {
             return Ok(false);
         }
@@ -259,7 +269,12 @@ impl<T: TransportPort> PrivateRelaySession<T> {
 
     /// Offer an outbound opaque payload. Admission to the frame stream is
     /// refused rather than silently queued when bounded buffers are full.
-    pub fn send_payload(&mut self, payload_base64url: &str, message_id: Option<&str>, final_: bool) -> std::result::Result<bool, OutboundRefusal> {
+    pub fn send_payload(
+        &mut self,
+        payload_base64url: &str,
+        message_id: Option<&str>,
+        final_: bool,
+    ) -> std::result::Result<bool, OutboundRefusal> {
         if self.state != "admitted" && self.state != "streaming" {
             return Err(OutboundRefusal::NotStreaming);
         }
@@ -274,15 +289,19 @@ impl<T: TransportPort> PrivateRelaySession<T> {
             final_,
         };
         let Some(accounting) = admit_outbound_frame(self.accounting, &frame, &self.limits) else {
-            return Err(if payload_base64url.len() > (limits::MAX_FRAME_PAYLOAD_BYTES * 4).div_ceil(3) + 8 {
-                OutboundRefusal::PayloadTooLarge
-            } else {
-                OutboundRefusal::Backpressure
-            });
+            return Err(
+                if payload_base64url.len() > (limits::MAX_FRAME_PAYLOAD_BYTES * 4).div_ceil(3) + 8 {
+                    OutboundRefusal::PayloadTooLarge
+                } else {
+                    OutboundRefusal::Backpressure
+                },
+            );
         };
         self.accounting = accounting;
-        self.sent_frames
-            .push((self.next_seq, (payload_base64url.len() * 3).div_ceil(4) as u64));
+        self.sent_frames.push((
+            self.next_seq,
+            (payload_base64url.len() * 3).div_ceil(4) as u64,
+        ));
         self.next_seq += 1;
         self.transition("frame");
         let wire = create_frame(&frame);
@@ -529,7 +548,9 @@ impl<T: TransportPort> PrivateRelaySession<T> {
             }
             "frame-ack" => {
                 let (_route, up_to_seq) = parse_frame_ack(message).unwrap();
-                if let Some(accounting) = acknowledge_frames(self.accounting, up_to_seq, &self.sent_frames) {
+                if let Some(accounting) =
+                    acknowledge_frames(self.accounting, up_to_seq, &self.sent_frames)
+                {
                     self.sent_frames.retain(|(seq, _)| *seq > up_to_seq);
                     self.accounting = accounting;
                     self.outbound_acked = self.outbound_acked.max(up_to_seq);

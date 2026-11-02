@@ -47,7 +47,10 @@ pub fn is_binding(value: &Value) -> bool {
         .get("accountId")
         .and_then(|v| v.as_str())
         .is_some_and(|s| is_opaque_id(s, 128))
-        && value.get("authEpoch").and_then(|v| v.as_u64()).is_some_and(|n| n >= 1)
+        && value
+            .get("authEpoch")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|n| n >= 1)
 }
 
 pub fn parse_binding(value: &Value) -> Option<AccountAuthorityBinding> {
@@ -75,7 +78,9 @@ pub struct AccountActionTarget {
 }
 
 pub fn is_action_target(value: &Value) -> bool {
-    let Some(o) = value.as_object() else { return false };
+    let Some(o) = value.as_object() else {
+        return false;
+    };
     o.get("tenantId").and_then(|v| v.as_str()).is_some()
         && o.get("routeId").and_then(|v| v.as_str()).is_some()
         && o.get("deviceId").and_then(|v| v.as_str()).is_some()
@@ -125,7 +130,10 @@ pub fn canonical_account_action_target(target: &AccountActionTarget) -> String {
                 let kb = b.get("keyId").and_then(|v| v.as_str()).unwrap_or("");
                 ka.cmp(kb)
             });
-            let verifier = rotation.get("recoveryVerifier").cloned().unwrap_or(Value::Null);
+            let verifier = rotation
+                .get("recoveryVerifier")
+                .cloned()
+                .unwrap_or(Value::Null);
             let mut rotation_obj = serde_json::Map::new();
             rotation_obj.insert("vaultId".into(), vault_id);
             rotation_obj.insert("generation".into(), generation);
@@ -148,7 +156,9 @@ pub fn is_account_step_up_permit_id(value: &str) -> bool {
         return false;
     }
     const TAIL: &[u8] = b"AEIMQUYcgkosw048";
-    b[..42].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+    b[..42]
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
         && TAIL.contains(&b[42])
 }
 
@@ -165,13 +175,17 @@ pub struct PairingPeerIdentity {
 
 /// `isPairingPeerIdentity` — validates shape and the expected peer id.
 pub fn is_pairing_peer_identity(value: &Value, expected_peer_id: Option<&str>) -> bool {
-    let Some(o) = value.as_object() else { return false };
+    let Some(o) = value.as_object() else {
+        return false;
+    };
     let peer_id_ok = o.get("peerId").and_then(|v| v.as_str()).is_some_and(|s| {
         let b = s.as_bytes();
         !b.is_empty()
             && b.len() <= 128
             && b[0].is_ascii_alphanumeric()
-            && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'~' | b'-'))
+            && b.iter().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'~' | b'-')
+            })
             && expected_peer_id.is_none_or(|e| s == e)
     });
     peer_id_ok
@@ -179,9 +193,13 @@ pub fn is_pairing_peer_identity(value: &Value, expected_peer_id: Option<&str>) -
         && o.get("registrationId")
             .and_then(|v| v.as_u64())
             .is_some_and(|n| (1..=0x3fff).contains(&n))
-        && o.get("identityKey").and_then(|v| v.as_str()).is_some_and(|s| {
-            s.len() == 44 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-        })
+        && o.get("identityKey")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| {
+                s.len() == 44
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            })
 }
 
 /// A proof made by a device key already enrolled for the exact route/device —
@@ -249,13 +267,17 @@ pub struct AccountDeviceCurrentBinding {
 
 /// `isCurrentBinding` — strict shape validation of the authority response.
 pub fn is_current_binding(value: &Value) -> bool {
-    let Some(o) = value.as_object() else { return false };
+    let Some(o) = value.as_object() else {
+        return false;
+    };
     let binding_ok = o
         .get("account")
         .and_then(|a| a.as_object())
         .is_some_and(|a| {
             a.get("accountId").and_then(|v| v.as_str()).is_some()
-                && a.get("authEpoch").and_then(|v| v.as_u64()).is_some_and(|n| n > 0)
+                && a.get("authEpoch")
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|n| n > 0)
         });
     let target_ok = match o.get("target") {
         None | Some(Value::Null) => true,
@@ -339,11 +361,7 @@ pub fn canonical_account_vault_writer_rotation_input(
             serde_json::to_string(&k.public_key).unwrap(),
         )
     };
-    let writer_list = writers
-        .iter()
-        .map(key_json)
-        .collect::<Vec<_>>()
-        .join(",");
+    let writer_list = writers.iter().map(key_json).collect::<Vec<_>>().join(",");
     format!(
         "{{\"operationId\":{},\"vaultId\":{},\"writers\":[{}],\"recoveryVerifier\":{}}}",
         serde_json::to_string(operation_id).unwrap(),

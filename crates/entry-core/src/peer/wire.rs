@@ -47,10 +47,26 @@ pub const MAX_SIGNATURE_BYTES: usize = 64;
 /// Publish outcomes / bundle states / refusal codes.
 pub const BUNDLE_PUBLISH_OUTCOMES: &[&str] = &["published", "superseded", "refused"];
 pub const BUNDLE_STATES: &[&str] = &["available", "unpublished", "refused"];
-pub const PEER_REFUSALS: &[&str] = &["peer_unpaired", "revoked", "stale_revision", "rate_limited", "authority_stale"];
-pub const FORWARD_OUTCOMES: &[&str] = &["forwarded", "endpoint_unreachable", "backpressured", "refused"];
+pub const PEER_REFUSALS: &[&str] = &[
+    "peer_unpaired",
+    "revoked",
+    "stale_revision",
+    "rate_limited",
+    "authority_stale",
+];
+pub const FORWARD_OUTCOMES: &[&str] = &[
+    "forwarded",
+    "endpoint_unreachable",
+    "backpressured",
+    "refused",
+];
 pub const FORWARD_REQUEST_KINDS: &[&str] = &[PEER_KIND_SEND, PEER_KIND_DELIVERY_ACK];
-pub const FORWARD_REFUSALS: &[&str] = &["peer_unpaired", "revoked", "rate_limited", "authority_stale"];
+pub const FORWARD_REFUSALS: &[&str] = &[
+    "peer_unpaired",
+    "revoked",
+    "rate_limited",
+    "authority_stale",
+];
 pub const PRESENCE_STATES: &[&str] = &["reachable", "unreachable"];
 
 /// Delivery-ack signing domain separator.
@@ -58,12 +74,38 @@ pub const DELIVERY_ACK_DOMAIN: &str = "meshrix-peer-delivery-ack-v1";
 
 /// `PRIVATE_RELAY_PEER_FORBIDDEN_KEYS` — byte-exact port.
 pub const FORBIDDEN_PEER_KEYS: &[&str] = &[
-    "apiKey", "arguments", "authorization", "body", "callbackUrl", "catalog",
-    "catalogName", "content", "credential", "credentials", "execute", "grant",
-    "grantId", "grants", "instructions", "message", "payload", "plaintext",
-    "principal", "privateKey", "prompt", "result", "scope", "scopes",
-    "secret", "serviceLocation", "task", "toolName", "token", "tool",
-    "upstream", "upstreamHost",
+    "apiKey",
+    "arguments",
+    "authorization",
+    "body",
+    "callbackUrl",
+    "catalog",
+    "catalogName",
+    "content",
+    "credential",
+    "credentials",
+    "execute",
+    "grant",
+    "grantId",
+    "grants",
+    "instructions",
+    "message",
+    "payload",
+    "plaintext",
+    "principal",
+    "privateKey",
+    "prompt",
+    "result",
+    "scope",
+    "scopes",
+    "secret",
+    "serviceLocation",
+    "task",
+    "toolName",
+    "token",
+    "tool",
+    "upstream",
+    "upstreamHost",
 ];
 
 /* ------------------------------ field parsers ------------------------------ */
@@ -78,7 +120,8 @@ fn is_opaque_id(value: &str, max_bytes: usize) -> bool {
     b.len() >= 2
         && b.len() <= max_bytes
         && b[0].is_ascii_alphanumeric()
-        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'-'))
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'-'))
 }
 
 fn bounded_text(v: &Value, max_bytes: usize) -> Option<String> {
@@ -100,7 +143,8 @@ fn positive_revision(v: &Value) -> Option<u64> {
 }
 
 fn enum_value<'a>(v: &Value, allowed: &'a [&'a str]) -> Option<&'a str> {
-    v.as_str().and_then(|s| allowed.iter().copied().find(|a| *a == s))
+    v.as_str()
+        .and_then(|s| allowed.iter().copied().find(|a| *a == s))
 }
 
 /// Canonical base64url of exactly `expected_bytes` decoded bytes — re-encode
@@ -111,7 +155,8 @@ fn canonical_b64(v: &Value, expected_bytes: usize, max_bytes: usize) -> Option<S
         return None;
     }
     let bytes = b64u_decode(&s, max_bytes * 4 / 3 + 4).ok()?;
-    (bytes.len() == expected_bytes && bytes.len() <= max_bytes && b64u_encode(&bytes) == s).then_some(s)
+    (bytes.len() == expected_bytes && bytes.len() <= max_bytes && b64u_encode(&bytes) == s)
+        .then_some(s)
 }
 
 /// Canonical base64url bounded by decoded byte count.
@@ -139,7 +184,8 @@ fn opaque_signature(v: &Value) -> Option<String> {
 pub fn contains_forbidden_peer_keys(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
-            map.keys().any(|k| FORBIDDEN_PEER_KEYS.contains(&k.as_str()))
+            map.keys()
+                .any(|k| FORBIDDEN_PEER_KEYS.contains(&k.as_str()))
                 || map.values().any(contains_forbidden_peer_keys)
         }
         Value::Array(items) => items.iter().any(contains_forbidden_peer_keys),
@@ -161,15 +207,25 @@ fn exact_keys<'a>(v: &'a Value, expected: &[&'a str]) -> Option<&'a Map<String, 
 
 fn envelope(kind: &str, extras: Map<String, Value>) -> Value {
     let mut map = Map::new();
-    map.insert("schemaVersion".into(), Value::from(PRIVATE_RELAY_PEER_SCHEMA_VERSION));
+    map.insert(
+        "schemaVersion".into(),
+        Value::from(PRIVATE_RELAY_PEER_SCHEMA_VERSION),
+    );
     map.insert("wireProtocol".into(), Value::from(PRIVATE_RELAY_PEER_WIRE));
     map.insert("kind".into(), Value::from(kind));
     map.extend(extras);
     Value::Object(map)
 }
 
-fn common_remote<'a>(v: &'a Value, kind: &str, extra: &[&'a str]) -> Option<&'a Map<String, Value>> {
-    let obj = exact_keys(v, &[&["schemaVersion", "wireProtocol", "kind"], extra].concat())?;
+fn common_remote<'a>(
+    v: &'a Value,
+    kind: &str,
+    extra: &[&'a str],
+) -> Option<&'a Map<String, Value>> {
+    let obj = exact_keys(
+        v,
+        &[&["schemaVersion", "wireProtocol", "kind"], extra].concat(),
+    )?;
     if contains_forbidden_peer_keys(v) {
         return None;
     }
@@ -208,14 +264,40 @@ pub struct PeerWireEnvelope {
 }
 
 pub fn parse_peer_envelope_headers(v: &Value) -> Option<PeerEnvelopeHeaders> {
-    let obj = exact_keys(v, &["messageType", "senderBundleId", "recipientBundleId", "prekeyId", "signedPrekeyId", "baseKeyId"])?;
+    let obj = exact_keys(
+        v,
+        &[
+            "messageType",
+            "senderBundleId",
+            "recipientBundleId",
+            "prekeyId",
+            "signedPrekeyId",
+            "baseKeyId",
+        ],
+    )?;
     Some(PeerEnvelopeHeaders {
-        message_type: enum_value(&obj["messageType"], &[HEADER_TYPE_PREKEY, HEADER_TYPE_SESSION])?.to_string(),
+        message_type: enum_value(
+            &obj["messageType"],
+            &[HEADER_TYPE_PREKEY, HEADER_TYPE_SESSION],
+        )?
+        .to_string(),
         sender_bundle_id: opaque_id(&obj["senderBundleId"], MAX_OPAQUE_ID_BYTES)?,
         recipient_bundle_id: opaque_id(&obj["recipientBundleId"], MAX_OPAQUE_ID_BYTES)?,
-        prekey_id: if obj["prekeyId"].is_null() { None } else { Some(opaque_id(&obj["prekeyId"], MAX_OPAQUE_ID_BYTES)?) },
-        signed_prekey_id: if obj["signedPrekeyId"].is_null() { None } else { Some(opaque_id(&obj["signedPrekeyId"], MAX_OPAQUE_ID_BYTES)?) },
-        base_key_id: if obj["baseKeyId"].is_null() { None } else { Some(opaque_id(&obj["baseKeyId"], MAX_OPAQUE_ID_BYTES)?) },
+        prekey_id: if obj["prekeyId"].is_null() {
+            None
+        } else {
+            Some(opaque_id(&obj["prekeyId"], MAX_OPAQUE_ID_BYTES)?)
+        },
+        signed_prekey_id: if obj["signedPrekeyId"].is_null() {
+            None
+        } else {
+            Some(opaque_id(&obj["signedPrekeyId"], MAX_OPAQUE_ID_BYTES)?)
+        },
+        base_key_id: if obj["baseKeyId"].is_null() {
+            None
+        } else {
+            Some(opaque_id(&obj["baseKeyId"], MAX_OPAQUE_ID_BYTES)?)
+        },
     })
 }
 
@@ -368,7 +450,18 @@ pub struct PeerBundle {
 /* ------------------------------- typed parses ------------------------------ */
 
 pub fn parse_peer_send(v: &Value) -> Option<PeerSend> {
-    let obj = common_remote(v, PEER_KIND_SEND, &["tenantId", "routeId", "senderDeviceId", "recipientDeviceId", "messageId", "envelope"])?;
+    let obj = common_remote(
+        v,
+        PEER_KIND_SEND,
+        &[
+            "tenantId",
+            "routeId",
+            "senderDeviceId",
+            "recipientDeviceId",
+            "messageId",
+            "envelope",
+        ],
+    )?;
     let out = PeerSend {
         tenant_id: opaque_id(&obj["tenantId"], MAX_OPAQUE_ID_BYTES)?,
         route_id: opaque_id(&obj["routeId"], MAX_OPAQUE_ID_BYTES)?,
@@ -381,7 +474,20 @@ pub fn parse_peer_send(v: &Value) -> Option<PeerSend> {
 }
 
 pub fn parse_peer_forwarded(v: &Value) -> Option<PeerForwarded> {
-    let obj = common_remote(v, PEER_KIND_FORWARDED, &["tenantId", "routeId", "requestKind", "sourceDeviceId", "targetDeviceId", "messageId", "outcome", "refusal"])?;
+    let obj = common_remote(
+        v,
+        PEER_KIND_FORWARDED,
+        &[
+            "tenantId",
+            "routeId",
+            "requestKind",
+            "sourceDeviceId",
+            "targetDeviceId",
+            "messageId",
+            "outcome",
+            "refusal",
+        ],
+    )?;
     let outcome = enum_value(&obj["outcome"], FORWARD_OUTCOMES)?.to_string();
     let refusal = if outcome == "refused" {
         Some(enum_value(&obj["refusal"], FORWARD_REFUSALS)?.to_string())
@@ -403,7 +509,17 @@ pub fn parse_peer_forwarded(v: &Value) -> Option<PeerForwarded> {
 }
 
 pub fn parse_peer_delivery_ack_signing_input(v: &Value) -> Option<PeerDeliveryAckSigningInput> {
-    let obj = exact_keys(v, &["tenantId", "routeId", "senderDeviceId", "recipientDeviceId", "messageId", "ciphertextDigest"])?;
+    let obj = exact_keys(
+        v,
+        &[
+            "tenantId",
+            "routeId",
+            "senderDeviceId",
+            "recipientDeviceId",
+            "messageId",
+            "ciphertextDigest",
+        ],
+    )?;
     if contains_forbidden_peer_keys(v) {
         return None;
     }
@@ -419,7 +535,19 @@ pub fn parse_peer_delivery_ack_signing_input(v: &Value) -> Option<PeerDeliveryAc
 }
 
 pub fn parse_peer_delivery_ack(v: &Value) -> Option<PeerDeliveryAck> {
-    let obj = common_remote(v, PEER_KIND_DELIVERY_ACK, &["tenantId", "routeId", "senderDeviceId", "recipientDeviceId", "messageId", "ciphertextDigest", "signature"])?;
+    let obj = common_remote(
+        v,
+        PEER_KIND_DELIVERY_ACK,
+        &[
+            "tenantId",
+            "routeId",
+            "senderDeviceId",
+            "recipientDeviceId",
+            "messageId",
+            "ciphertextDigest",
+            "signature",
+        ],
+    )?;
     let out = PeerDeliveryAck {
         tenant_id: opaque_id(&obj["tenantId"], MAX_OPAQUE_ID_BYTES)?,
         route_id: opaque_id(&obj["routeId"], MAX_OPAQUE_ID_BYTES)?,
@@ -433,7 +561,11 @@ pub fn parse_peer_delivery_ack(v: &Value) -> Option<PeerDeliveryAck> {
 }
 
 pub fn parse_peer_bundle_publish(v: &Value) -> Option<PeerBundlePublish> {
-    let obj = common_remote(v, PEER_KIND_BUNDLE_PUBLISH, &["tenantId", "routeId", "deviceId", "bundle"])?;
+    let obj = common_remote(
+        v,
+        PEER_KIND_BUNDLE_PUBLISH,
+        &["tenantId", "routeId", "deviceId", "bundle"],
+    )?;
     Some(PeerBundlePublish {
         tenant_id: opaque_id(&obj["tenantId"], MAX_OPAQUE_ID_BYTES)?,
         route_id: opaque_id(&obj["routeId"], MAX_OPAQUE_ID_BYTES)?,
@@ -443,7 +575,18 @@ pub fn parse_peer_bundle_publish(v: &Value) -> Option<PeerBundlePublish> {
 }
 
 pub fn parse_peer_bundle_published(v: &Value) -> Option<PeerBundlePublished> {
-    let obj = common_remote(v, PEER_KIND_BUNDLE_PUBLISHED, &["routeId", "deviceId", "bundleId", "outcome", "currentRevision", "refusal"])?;
+    let obj = common_remote(
+        v,
+        PEER_KIND_BUNDLE_PUBLISHED,
+        &[
+            "routeId",
+            "deviceId",
+            "bundleId",
+            "outcome",
+            "currentRevision",
+            "refusal",
+        ],
+    )?;
     let outcome = enum_value(&obj["outcome"], BUNDLE_PUBLISH_OUTCOMES)?.to_string();
     let refusal = if outcome == "refused" {
         Some(enum_value(&obj["refusal"], PEER_REFUSALS)?.to_string())
@@ -462,7 +605,11 @@ pub fn parse_peer_bundle_published(v: &Value) -> Option<PeerBundlePublished> {
 }
 
 pub fn parse_peer_bundle_fetch(v: &Value) -> Option<PeerBundleFetch> {
-    let obj = common_remote(v, PEER_KIND_BUNDLE_FETCH, &["tenantId", "routeId", "deviceId", "peerDeviceId"])?;
+    let obj = common_remote(
+        v,
+        PEER_KIND_BUNDLE_FETCH,
+        &["tenantId", "routeId", "deviceId", "peerDeviceId"],
+    )?;
     let out = PeerBundleFetch {
         tenant_id: opaque_id(&obj["tenantId"], MAX_OPAQUE_ID_BYTES)?,
         route_id: opaque_id(&obj["routeId"], MAX_OPAQUE_ID_BYTES)?,
@@ -473,7 +620,11 @@ pub fn parse_peer_bundle_fetch(v: &Value) -> Option<PeerBundleFetch> {
 }
 
 pub fn parse_peer_bundle(v: &Value) -> Option<PeerBundle> {
-    let obj = common_remote(v, PEER_KIND_BUNDLE, &["routeId", "deviceId", "state", "bundle", "refusal"])?;
+    let obj = common_remote(
+        v,
+        PEER_KIND_BUNDLE,
+        &["routeId", "deviceId", "state", "bundle", "refusal"],
+    )?;
     let state = enum_value(&obj["state"], BUNDLE_STATES)?.to_string();
     let bundle = if state == "available" {
         Some(parse_prekey_bundle_publication(&obj["bundle"])?)
@@ -497,7 +648,18 @@ pub fn parse_peer_bundle(v: &Value) -> Option<PeerBundle> {
 }
 
 pub fn parse_peer_presence(v: &Value) -> Option<PeerPresence> {
-    let obj = common_remote(v, PEER_KIND_PRESENCE, &["tenantId", "routeId", "deviceId", "peerDeviceId", "state", "sessionId"])?;
+    let obj = common_remote(
+        v,
+        PEER_KIND_PRESENCE,
+        &[
+            "tenantId",
+            "routeId",
+            "deviceId",
+            "peerDeviceId",
+            "state",
+            "sessionId",
+        ],
+    )?;
     let state = enum_value(&obj["state"], PRESENCE_STATES)?.to_string();
     let session_id = if state == "reachable" {
         Some(opaque_id(&obj["sessionId"], MAX_OPAQUE_ID_BYTES)?)
@@ -545,12 +707,39 @@ fn must<T>(v: Option<T>, what: &str) -> T {
 
 fn envelope_to_json(e: &PeerWireEnvelope) -> Value {
     let mut headers = Map::new();
-    headers.insert("messageType".into(), Value::from(e.headers.message_type.clone()));
-    headers.insert("senderBundleId".into(), Value::from(e.headers.sender_bundle_id.clone()));
-    headers.insert("recipientBundleId".into(), Value::from(e.headers.recipient_bundle_id.clone()));
-    headers.insert("prekeyId".into(), e.headers.prekey_id.as_ref().map_or(Value::Null, |v| Value::from(v.clone())));
-    headers.insert("signedPrekeyId".into(), e.headers.signed_prekey_id.as_ref().map_or(Value::Null, |v| Value::from(v.clone())));
-    headers.insert("baseKeyId".into(), e.headers.base_key_id.as_ref().map_or(Value::Null, |v| Value::from(v.clone())));
+    headers.insert(
+        "messageType".into(),
+        Value::from(e.headers.message_type.clone()),
+    );
+    headers.insert(
+        "senderBundleId".into(),
+        Value::from(e.headers.sender_bundle_id.clone()),
+    );
+    headers.insert(
+        "recipientBundleId".into(),
+        Value::from(e.headers.recipient_bundle_id.clone()),
+    );
+    headers.insert(
+        "prekeyId".into(),
+        e.headers
+            .prekey_id
+            .as_ref()
+            .map_or(Value::Null, |v| Value::from(v.clone())),
+    );
+    headers.insert(
+        "signedPrekeyId".into(),
+        e.headers
+            .signed_prekey_id
+            .as_ref()
+            .map_or(Value::Null, |v| Value::from(v.clone())),
+    );
+    headers.insert(
+        "baseKeyId".into(),
+        e.headers
+            .base_key_id
+            .as_ref()
+            .map_or(Value::Null, |v| Value::from(v.clone())),
+    );
     let mut env = Map::new();
     env.insert("format".into(), Value::from(e.format.clone()));
     env.insert("headers".into(), Value::Object(headers));
@@ -571,8 +760,14 @@ pub fn create_peer_send(v: &PeerSend) -> Value {
     let mut extras = Map::new();
     extras.insert("tenantId".into(), Value::from(v.tenant_id.clone()));
     extras.insert("routeId".into(), Value::from(v.route_id.clone()));
-    extras.insert("senderDeviceId".into(), Value::from(v.sender_device_id.clone()));
-    extras.insert("recipientDeviceId".into(), Value::from(v.recipient_device_id.clone()));
+    extras.insert(
+        "senderDeviceId".into(),
+        Value::from(v.sender_device_id.clone()),
+    );
+    extras.insert(
+        "recipientDeviceId".into(),
+        Value::from(v.recipient_device_id.clone()),
+    );
     extras.insert("messageId".into(), Value::from(v.message_id.clone()));
     extras.insert("envelope".into(), envelope_to_json(&v.envelope));
     let out = envelope(PEER_KIND_SEND, extras);
@@ -609,11 +804,16 @@ pub fn create_peer_presence(v: &PeerPresence) -> Value {
     extras.insert("deviceId".into(), Value::from(v.device_id.clone()));
     extras.insert("peerDeviceId".into(), Value::from(v.peer_device_id.clone()));
     extras.insert("state".into(), Value::from(v.state.clone()));
-    extras.insert("sessionId".into(), if v.state == "reachable" {
-        v.session_id.as_ref().map_or(Value::Null, |s| Value::from(s.clone()))
-    } else {
-        Value::Null
-    });
+    extras.insert(
+        "sessionId".into(),
+        if v.state == "reachable" {
+            v.session_id
+                .as_ref()
+                .map_or(Value::Null, |s| Value::from(s.clone()))
+        } else {
+            Value::Null
+        },
+    );
     let out = envelope(PEER_KIND_PRESENCE, extras);
     must(parse_peer_presence(&out), "peer-presence");
     out
@@ -623,10 +823,19 @@ pub fn create_peer_delivery_ack(v: &PeerDeliveryAck) -> Value {
     let mut extras = Map::new();
     extras.insert("tenantId".into(), Value::from(v.tenant_id.clone()));
     extras.insert("routeId".into(), Value::from(v.route_id.clone()));
-    extras.insert("senderDeviceId".into(), Value::from(v.sender_device_id.clone()));
-    extras.insert("recipientDeviceId".into(), Value::from(v.recipient_device_id.clone()));
+    extras.insert(
+        "senderDeviceId".into(),
+        Value::from(v.sender_device_id.clone()),
+    );
+    extras.insert(
+        "recipientDeviceId".into(),
+        Value::from(v.recipient_device_id.clone()),
+    );
     extras.insert("messageId".into(), Value::from(v.message_id.clone()));
-    extras.insert("ciphertextDigest".into(), Value::from(v.ciphertext_digest.clone()));
+    extras.insert(
+        "ciphertextDigest".into(),
+        Value::from(v.ciphertext_digest.clone()),
+    );
     extras.insert("signature".into(), Value::from(v.signature.clone()));
     let out = envelope(PEER_KIND_DELIVERY_ACK, extras);
     must(parse_peer_delivery_ack(&out), "peer-delivery-ack");
@@ -637,13 +846,15 @@ pub fn create_peer_delivery_ack(v: &PeerDeliveryAck) -> Value {
 
 /// `digestPeerSendCiphertext` — sha256 of the *decoded* ciphertext bytes.
 pub fn digest_peer_send_ciphertext(send: &PeerSend) -> String {
-    let bytes = b64u_decode(&send.envelope.ciphertext, MAX_ENVELOPE_BYTES * 4 / 3 + 4)
-        .unwrap_or_default();
+    let bytes =
+        b64u_decode(&send.envelope.ciphertext, MAX_ENVELOPE_BYTES * 4 / 3 + 4).unwrap_or_default();
     format!("sha256:{}", b64u_encode(&Sha256::digest(&bytes)))
 }
 
 /// Build the recipient's signing input from the exact received send.
-pub fn peer_delivery_ack_signing_input_for_send(send: &PeerSend) -> Option<PeerDeliveryAckSigningInput> {
+pub fn peer_delivery_ack_signing_input_for_send(
+    send: &PeerSend,
+) -> Option<PeerDeliveryAckSigningInput> {
     let input = serde_json::json!({
         "tenantId": send.tenant_id,
         "routeId": send.route_id,
@@ -691,11 +902,15 @@ pub fn peer_send_replay_class(first: &Value, replay: &Value) -> Option<&'static 
     {
         return Some("distinct");
     }
-    Some(if serde_json::to_value(&a.envelope).unwrap_or(Value::Null) == serde_json::to_value(&b.envelope).unwrap_or(Value::Null) {
-        "retry"
-    } else {
-        "conflict"
-    })
+    Some(
+        if serde_json::to_value(&a.envelope).unwrap_or(Value::Null)
+            == serde_json::to_value(&b.envelope).unwrap_or(Value::Null)
+        {
+            "retry"
+        } else {
+            "conflict"
+        },
+    )
 }
 
 /// `peer_channel_not_admitted` — thrown when a peer request is offered while
@@ -714,7 +929,9 @@ pub fn peer_channel_not_admitted_error() -> crate::error::EntryError {
 /// into the peer client inbox regardless of whether strict parsing succeeds.
 pub fn is_peer_schema_message(v: &Value) -> bool {
     v.get("schemaVersion").and_then(Value::as_str) == Some(PRIVATE_RELAY_PEER_SCHEMA_VERSION)
-        && v.get("kind").and_then(Value::as_str).is_some_and(|k| k.starts_with("peer-"))
+        && v.get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.starts_with("peer-"))
 }
 
 /// The `kind` field of a peer-schema message, when present.

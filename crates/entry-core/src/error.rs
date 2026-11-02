@@ -39,7 +39,10 @@ impl EntryError {
         self
     }
 
-    pub fn caused_by(mut self, source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+    pub fn caused_by(
+        mut self,
+        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
         let src = source.into();
         self.source = Some(Box::new(EntryError::new("cause", src.to_string())));
         self
@@ -70,7 +73,10 @@ pub fn entry_error(code: impl Into<String>, message: impl Into<String>) -> Entry
 
 impl From<serde_json::Error> for EntryError {
     fn from(e: serde_json::Error) -> Self {
-        entry_error("serialization_invalid", format!("JSON processing failed: {e}"))
+        entry_error(
+            "serialization_invalid",
+            format!("JSON processing failed: {e}"),
+        )
     }
 }
 

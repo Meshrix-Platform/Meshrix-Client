@@ -27,10 +27,13 @@ pub const CUSTODY_REF_PATTERN: &str = "^[a-z0-9][a-z0-9._-]{0,127}$";
 pub fn assert_custody_ref(ref_: &str) -> Result<&str> {
     let ok = !ref_.is_empty()
         && ref_.len() <= 128
-        && ref_.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         && ref_
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-');
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && ref_.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-'
+        });
     if !ok {
         return Err(entry_error(
             "custody_invalid_ref",
@@ -94,20 +97,31 @@ pub fn select_custody_adapter(options: CustodyOptions) -> Result<Box<dyn Custody
                     "File custody fallback requires an explicit dataDir and wrap secret.",
                 )
             })?;
-            Ok(Box::new(FileCustodyAdapter::new(file.data_dir, file.wrap_secret)?))
+            Ok(Box::new(FileCustodyAdapter::new(
+                file.data_dir,
+                file.wrap_secret,
+            )?))
         }
         CustodyPreference::Os | CustodyPreference::Auto => {
             #[cfg(target_os = "macos")]
             {
-                return Ok(Box::new(MacosKeychainCustodyAdapter::new()));
+                Ok(Box::new(MacosKeychainCustodyAdapter::new()))
             }
             #[cfg(target_os = "windows")]
             {
                 let dir = options
                     .file
                     .map(|f| f.data_dir)
-                    .or_else(|| directories::ProjectDirs::from("ai", "meshrix", "entry").map(|d| d.data_dir().join("custody")))
-                    .ok_or_else(|| entry_error("custody_file_options_missing", "Windows DPAPI custody requires a data directory."))?;
+                    .or_else(|| {
+                        directories::ProjectDirs::from("ai", "meshrix", "entry")
+                            .map(|d| d.data_dir().join("custody"))
+                    })
+                    .ok_or_else(|| {
+                        entry_error(
+                            "custody_file_options_missing",
+                            "Windows DPAPI custody requires a data directory.",
+                        )
+                    })?;
                 return Ok(Box::new(WindowsDpapiCustodyAdapter::new(dir)));
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -127,7 +141,10 @@ pub fn select_custody_adapter(options: CustodyOptions) -> Result<Box<dyn Custody
                         "File custody fallback requires an explicit dataDir and wrap secret.",
                     )
                 })?;
-                Ok(Box::new(FileCustodyAdapter::new(file.data_dir, file.wrap_secret)?))
+                Ok(Box::new(FileCustodyAdapter::new(
+                    file.data_dir,
+                    file.wrap_secret,
+                )?))
             }
         }
     }

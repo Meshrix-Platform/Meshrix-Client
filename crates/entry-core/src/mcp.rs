@@ -69,7 +69,10 @@ fn is_gateway_outcome(value: &Value) -> bool {
             value.get("code").and_then(|v| v.as_str()).is_some()
                 && value.get("message").and_then(|v| v.as_str()).is_some()
                 && value.get("status").and_then(|v| v.as_i64()).is_some()
-                && value.get("effectOutcome").and_then(|v| v.as_str()).is_some()
+                && value
+                    .get("effectOutcome")
+                    .and_then(|v| v.as_str())
+                    .is_some()
         }
         _ => false,
     }
@@ -113,7 +116,9 @@ fn complete_tool_result(outcome: &Value) -> Value {
     {
         let mut v = value.clone();
         if v.get("content").and_then(|c| c.as_array()).is_none() {
-            v.as_object_mut().unwrap().insert("content".into(), json!([]));
+            v.as_object_mut()
+                .unwrap()
+                .insert("content".into(), json!([]));
         }
         v
     } else {
@@ -146,7 +151,11 @@ fn project_outcome_result(outcome: &Value, method: &str) -> Value {
     let kind = outcome.get("kind").and_then(|k| k.as_str()).unwrap_or("");
     if let Some((catalog, key)) = catalog_kind(method) {
         if kind == "complete" {
-            if let Some(items) = outcome.get("value").and_then(|v| v.get("items")).and_then(|i| i.as_array()) {
+            if let Some(items) = outcome
+                .get("value")
+                .and_then(|v| v.get("items"))
+                .and_then(|i| i.as_array())
+            {
                 let projected: Vec<Value> = items
                     .iter()
                     .filter(|item| item.get("kind").and_then(|k| k.as_str()) == Some(catalog))
@@ -154,7 +163,10 @@ fn project_outcome_result(outcome: &Value, method: &str) -> Value {
                     .collect();
                 let mut result = json!({ "resultType": "complete", key: projected });
                 if let Some(cursor) = outcome.get("value").and_then(|v| v.get("nextCursor")) {
-                    result.as_object_mut().unwrap().insert("nextCursor".into(), cursor.clone());
+                    result
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("nextCursor".into(), cursor.clone());
                 }
                 return result;
             }
@@ -168,7 +180,10 @@ fn project_outcome_result(outcome: &Value, method: &str) -> Value {
                     || value.get("messages").and_then(|m| m.as_array()).is_some())
             {
                 let mut result = value;
-                result.as_object_mut().unwrap().insert("resultType".into(), "complete".into());
+                result
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("resultType".into(), "complete".into());
                 return result;
             }
         }
@@ -177,7 +192,10 @@ fn project_outcome_result(outcome: &Value, method: &str) -> Value {
             let value = outcome.get("value").cloned().unwrap_or(Value::Null);
             if is_plain_object(&value) {
                 let mut result = value;
-                result.as_object_mut().unwrap().insert("resultType".into(), "complete".into());
+                result
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("resultType".into(), "complete".into());
                 return result;
             }
             return json!({ "resultType": "complete", "value": value });
@@ -198,7 +216,10 @@ fn project_outcome_result(outcome: &Value, method: &str) -> Value {
                 "value": outcome.get("value").cloned().unwrap_or(Value::Null),
             });
             if let Some(state) = outcome.get("requestState") {
-                result.as_object_mut().unwrap().insert("requestState".into(), state.clone());
+                result
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("requestState".into(), state.clone());
             }
             return result;
         }
@@ -206,7 +227,10 @@ fn project_outcome_result(outcome: &Value, method: &str) -> Value {
     let value = outcome.get("value").cloned().unwrap_or(Value::Null);
     if is_plain_object(&value) {
         let mut result = value;
-        result.as_object_mut().unwrap().insert("resultType".into(), "complete".into());
+        result
+            .as_object_mut()
+            .unwrap()
+            .insert("resultType".into(), "complete".into());
         result
     } else {
         json!({ "resultType": "complete", "value": value })
@@ -214,14 +238,20 @@ fn project_outcome_result(outcome: &Value, method: &str) -> Value {
 }
 
 fn project_outcome_failure(id: &Value, outcome: &Value) -> Value {
-    let status = outcome.get("status").and_then(|v| v.as_i64()).unwrap_or(500);
+    let status = outcome
+        .get("status")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(500);
     let code = match status {
         401 => -32001,
         403 => -32003,
         404 => -32004,
         _ => -32000,
     };
-    let outcome_code = outcome.get("code").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let outcome_code = outcome
+        .get("code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
     let peer_code = if outcome.get("origin").and_then(|v| v.as_str()) == Some("peer")
         && outcome_code == "upstream_jsonrpc_error"
     {
@@ -237,13 +267,22 @@ fn project_outcome_failure(id: &Value, outcome: &Value) -> Value {
         "code": outcome_code,
         "effectOutcome": outcome.get("effectOutcome").cloned().unwrap_or(Value::Null),
     });
-    if let Some(receipt) = outcome.get("details").and_then(|d| d.get("receiptId")).and_then(|r| r.as_str()) {
-        data.as_object_mut().unwrap().insert("receiptId".into(), receipt.into());
+    if let Some(receipt) = outcome
+        .get("details")
+        .and_then(|d| d.get("receiptId"))
+        .and_then(|r| r.as_str())
+    {
+        data.as_object_mut()
+            .unwrap()
+            .insert("receiptId".into(), receipt.into());
     }
     rpc_error(
         id,
         peer_code,
-        outcome.get("message").and_then(|v| v.as_str()).unwrap_or("The operation failed."),
+        outcome
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("The operation failed."),
         Some(data),
     )
 }
@@ -295,10 +334,7 @@ fn project_dispatch_error(id: &Value, error: &EntryError, operation_id: &str) ->
 /// The session surface the bridge needs — implemented by `EntrySession`.
 pub trait McpSession: Send + Sync {
     fn accepts_new_work(&self) -> bool;
-    fn request(
-        &self,
-        message: Value,
-    ) -> impl std::future::Future<Output = Result<Value>> + Send;
+    fn request(&self, message: Value) -> impl std::future::Future<Output = Result<Value>> + Send;
 }
 
 #[derive(Clone)]
@@ -318,7 +354,11 @@ impl<S: McpSession> EntryMcpBridge<S> {
         if let Some(extra) = capabilities.and_then(|v| v.as_object().cloned()) {
             caps.as_object_mut().unwrap().extend(extra);
         }
-        Self { session, server_info: info, capabilities: caps }
+        Self {
+            session,
+            server_info: info,
+            capabilities: caps,
+        }
     }
 
     /// Handle one decoded JSON-RPC body; `None` means notification — no
@@ -336,12 +376,17 @@ impl<S: McpSession> EntryMcpBridge<S> {
             || body.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0")
             || body.get("method").and_then(|v| v.as_str()).is_none()
         {
-            return Some(rpc_error(&Value::Null, -32600, "Invalid JSON-RPC request.", None));
+            return Some(rpc_error(
+                &Value::Null,
+                -32600,
+                "Invalid JSON-RPC request.",
+                None,
+            ));
         }
         let method = body.get("method").and_then(|v| v.as_str()).unwrap();
         // Notifications (no id) are acknowledged silently — they never
         // execute the forwarded work surface.
-        let Some(id) = body.get("id") else { return None };
+        let id = body.get("id")?;
         if id.is_null() && !body.as_object().unwrap().contains_key("id") {
             return None;
         }
@@ -371,7 +416,12 @@ impl<S: McpSession> EntryMcpBridge<S> {
         }
 
         let Some(wire_method) = forwarded_method(method) else {
-            return Some(rpc_error(id, -32601, &format!("Method not found: {method}"), None));
+            return Some(rpc_error(
+                id,
+                -32601,
+                &format!("Method not found: {method}"),
+                None,
+            ));
         };
         if !self.session.accepts_new_work() {
             return Some(rpc_error(
@@ -424,25 +474,36 @@ impl<S: McpSession> EntryMcpBridge<S> {
 /// Newline-framed MCP over stdio: one JSON-RPC request per stdin line, one
 /// response per stdout line, nothing else on stdout. Over-budget lines and
 /// unparseable JSON are refused with a JSON-RPC error, not a stream failure.
-pub async fn serve_entry_mcp_stdio<H, F>(input: tokio::io::Stdin, output: &mut tokio::io::Stdout, handle: H) -> Result<()>
+pub async fn serve_entry_mcp_stdio<H, F>(
+    input: tokio::io::Stdin,
+    output: &mut tokio::io::Stdout,
+    handle: H,
+) -> Result<()>
 where
     H: Fn(Value) -> F,
     F: std::future::Future<Output = Option<Value>>,
 {
     let mut lines = BufReader::new(input).lines();
     let mut line = String::new();
-    while let Ok(Some(_)) = lines.next_line().await.map(|l| l.map(|v| { line = v; })) {
+    while let Ok(Some(_)) = lines.next_line().await.map(|l| {
+        l.map(|v| {
+            line = v;
+        })
+    }) {
         if line.trim().is_empty() {
             continue;
         }
         let reply: Option<Value> = if line.len() > ENTRY_STDIO_MAX_LINE_BYTES {
-            Some(rpc_error(&Value::Null, -32600, "The request exceeds the byte budget.", None))
+            Some(rpc_error(
+                &Value::Null,
+                -32600,
+                "The request exceeds the byte budget.",
+                None,
+            ))
         } else {
             match serde_json::from_str::<Value>(&line) {
                 Err(_) => Some(rpc_error(&Value::Null, -32700, "Parse error.", None)),
-                Ok(body) => match handle(body).await {
-                    value => value,
-                },
+                Ok(body) => handle(body).await,
             }
         };
         let Some(reply) = reply else { continue };

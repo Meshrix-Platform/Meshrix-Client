@@ -68,7 +68,11 @@ impl FrameDuplexHandle {
 pub fn frame_duplex(
     max_buffered: usize,
     wake: Option<tokio::sync::mpsc::UnboundedSender<()>>,
-) -> (FrameDuplex, FrameDuplexHandle, std::sync::mpsc::Receiver<Vec<u8>>) {
+) -> (
+    FrameDuplex,
+    FrameDuplexHandle,
+    std::sync::mpsc::Receiver<Vec<u8>>,
+) {
     let (outbound_tx, outbound_rx) = std::sync::mpsc::sync_channel(256);
     let shared = Arc::new(DuplexShared {
         state: Mutex::new(DuplexState {
@@ -79,7 +83,11 @@ pub fn frame_duplex(
         readable: Condvar::new(),
     });
     (
-        FrameDuplex { shared: shared.clone(), outbound: outbound_tx, wake },
+        FrameDuplex {
+            shared: shared.clone(),
+            outbound: outbound_tx,
+            wake,
+        },
         FrameDuplexHandle { shared },
         outbound_rx,
     )
@@ -103,7 +111,7 @@ impl Read for FrameDuplex {
                 .shared
                 .readable
                 .wait_timeout(state, std::time::Duration::from_secs(30))
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "duplex lock poisoned"))?
+                .map_err(|_| std::io::Error::other("duplex lock poisoned"))?
                 .0;
         }
     }
@@ -112,11 +120,14 @@ impl Read for FrameDuplex {
 impl Write for FrameDuplex {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.shared.state.lock().unwrap().closed {
-            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay frame stream closed"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "relay frame stream closed",
+            ));
         }
-        self.outbound
-            .send(buf.to_vec())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay frame sink closed"))?;
+        self.outbound.send(buf.to_vec()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay frame sink closed")
+        })?;
         if let Some(wake) = &self.wake {
             let _ = wake.send(());
         }

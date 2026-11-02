@@ -15,10 +15,8 @@
 //! discoveries/<key>.json           catalog discovery records
 //! ```
 
-
 use std::fs;
 use std::path::{Path, PathBuf};
-
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -37,9 +35,6 @@ fn store_error(detail: &str) -> crate::error::EntryError {
     entry_error("peer_client_store", detail)
 }
 
-
-
-
 /// `PeerApplicationJournal` — synchronous file IO; callers run on the peer
 /// runtime's single-thread executor so no async wrapping is needed.
 pub trait PeerApplicationJournal {
@@ -52,14 +47,26 @@ pub trait PeerApplicationJournal {
         limit: usize,
     ) -> Result<PeerApplicationPage<PeerApplicationOperationRecovery>>;
     fn save_pending_operation_recovery(&self, record: &PeerApplicationRecord) -> Result<()>;
-    fn clear_pending_operation_recovery(&self, key: &str, expected_state_revision: Option<u64>) -> Result<bool>;
+    fn clear_pending_operation_recovery(
+        &self,
+        key: &str,
+        expected_state_revision: Option<u64>,
+    ) -> Result<bool>;
     fn save_operation(&self, record: &PeerApplicationRecord) -> Result<()>;
 
-    fn get_result_part(&self, operation_key: &str, index: u64) -> Result<Option<PeerApplicationResultPart>>;
+    fn get_result_part(
+        &self,
+        operation_key: &str,
+        index: u64,
+    ) -> Result<Option<PeerApplicationResultPart>>;
     fn list_result_parts(&self, operation_key: &str) -> Result<Vec<PeerApplicationResultPart>>;
-    fn save_result_part(&self, operation_key: &str, part: &PeerApplicationResultPart) -> Result<()>;
+    fn save_result_part(&self, operation_key: &str, part: &PeerApplicationResultPart)
+        -> Result<()>;
     fn save_partial_result_chunk(&self, operation_key: &str, index: u64, text: &str) -> Result<()>;
-    fn list_partial_result_chunks(&self, operation_key: &str) -> Result<Vec<PeerApplicationResultPart>>;
+    fn list_partial_result_chunks(
+        &self,
+        operation_key: &str,
+    ) -> Result<Vec<PeerApplicationResultPart>>;
     fn clear_partial_result_chunks(&self, operation_key: &str) -> Result<()>;
 
     fn save_application_fragment(
@@ -92,7 +99,11 @@ pub trait PeerApplicationJournal {
         &self,
         record: &PeerApplicationDiscoveryRecovery,
     ) -> Result<()>;
-    fn clear_pending_discovery_recovery(&self, key: &str, expected_action: Option<&str>) -> Result<bool>;
+    fn clear_pending_discovery_recovery(
+        &self,
+        key: &str,
+        expected_action: Option<&str>,
+    ) -> Result<bool>;
     fn save_discovery(&self, record: &PeerApplicationDiscoveryRecord) -> Result<()>;
 
     fn list_pending_handoff_page(
@@ -126,19 +137,28 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| store_error(&format!("The application journal directory cannot be created: {e}")))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            store_error(&format!(
+                "The application journal directory cannot be created: {e}"
+            ))
+        })?;
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, bytes)
-        .map_err(|e| store_error(&format!("The application journal record cannot be written: {e}")))?;
+    fs::write(&tmp, bytes).map_err(|e| {
+        store_error(&format!(
+            "The application journal record cannot be written: {e}"
+        ))
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, path)
-        .map_err(|e| store_error(&format!("The application journal record cannot be committed: {e}")))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        store_error(&format!(
+            "The application journal record cannot be committed: {e}"
+        ))
+    })?;
     Ok(())
 }
 
@@ -152,8 +172,11 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = fs::read(path)
-        .map_err(|e| store_error(&format!("The application journal record cannot be read: {e}")))?;
+    let bytes = fs::read(path).map_err(|e| {
+        store_error(&format!(
+            "The application journal record cannot be read: {e}"
+        ))
+    })?;
     let value: T = serde_json::from_slice(&bytes)
         .map_err(|e| store_error(&format!("The application journal record is malformed: {e}")))?;
     Ok(Some(value))
@@ -164,9 +187,11 @@ fn list_json_files(dir: &Path) -> Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for entry in fs::read_dir(dir)
-        .map_err(|e| store_error(&format!("The application journal directory cannot be read: {e}")))?
-    {
+    for entry in fs::read_dir(dir).map_err(|e| {
+        store_error(&format!(
+            "The application journal directory cannot be read: {e}"
+        ))
+    })? {
         let entry = entry.map_err(|e| store_error(&e.to_string()))?;
         if entry
             .file_name()
@@ -204,7 +229,10 @@ fn page_of<T: Clone>(
     } else {
         None
     };
-    Ok(PeerApplicationPage { items, next_after_key })
+    Ok(PeerApplicationPage {
+        items,
+        next_after_key,
+    })
 }
 
 fn fragment_dir(address: &PeerApplicationAddress, message_id: &str) -> String {
@@ -255,8 +283,11 @@ const MAX_ACTIVE_FRAGMENT_ASSEMBLIES: usize = 128;
 
 impl FilePeerApplicationJournal {
     pub fn new(dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&dir)
-            .map_err(|e| store_error(&format!("The application journal directory cannot be created: {e}")))?;
+        fs::create_dir_all(&dir).map_err(|e| {
+            store_error(&format!(
+                "The application journal directory cannot be created: {e}"
+            ))
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -266,15 +297,22 @@ impl FilePeerApplicationJournal {
     }
 
     fn operation_path(&self, key: &str) -> PathBuf {
-        self.dir.join("operations").join(format!("{}.json", safe_key(key)))
+        self.dir
+            .join("operations")
+            .join(format!("{}.json", safe_key(key)))
     }
 
     fn op_index_path(&self, operation_id: &str) -> PathBuf {
-        self.dir.join("op-index").join(format!("{}.json", safe_key(operation_id)))
+        self.dir
+            .join("op-index")
+            .join(format!("{}.json", safe_key(operation_id)))
     }
 
     fn recovery_path(&self, kind: &str, key: &str) -> PathBuf {
-        self.dir.join("recovery").join(kind).join(format!("{}.json", safe_key(key)))
+        self.dir
+            .join("recovery")
+            .join(kind)
+            .join(format!("{}.json", safe_key(key)))
     }
 
     fn recovery_keys(&self, kind: &str) -> Result<Vec<String>> {
@@ -309,8 +347,13 @@ impl FilePeerApplicationJournal {
             .join(fragment_dir(address, message_id))
     }
 
-    fn fragment_manifest_path(&self, address: &PeerApplicationAddress, message_id: &str) -> PathBuf {
-        self.fragment_base(address, message_id).join("manifest.json")
+    fn fragment_manifest_path(
+        &self,
+        address: &PeerApplicationAddress,
+        message_id: &str,
+    ) -> PathBuf {
+        self.fragment_base(address, message_id)
+            .join("manifest.json")
     }
 
     fn read_fragment_manifest(
@@ -411,7 +454,10 @@ impl FilePeerApplicationJournal {
 }
 
 fn status_terminal_for(s: &str) -> bool {
-    matches!(s, "completed" | "refused" | "stopped" | "cancelled" | "unknown" | "failed")
+    matches!(
+        s,
+        "completed" | "refused" | "stopped" | "cancelled" | "unknown" | "failed"
+    )
 }
 
 impl PeerApplicationJournal for FilePeerApplicationJournal {
@@ -469,10 +515,17 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
                 return Ok(());
             }
         }
-        write_json(&path, &serde_json::to_value(&recovery).unwrap_or(Value::Null))
+        write_json(
+            &path,
+            &serde_json::to_value(&recovery).unwrap_or(Value::Null),
+        )
     }
 
-    fn clear_pending_operation_recovery(&self, key: &str, expected_state_revision: Option<u64>) -> Result<bool> {
+    fn clear_pending_operation_recovery(
+        &self,
+        key: &str,
+        expected_state_revision: Option<u64>,
+    ) -> Result<bool> {
         let path = self.recovery_path("operations", key);
         let Some(current) = read_json::<PeerApplicationOperationRecovery>(&path)? else {
             return Ok(true);
@@ -502,24 +555,40 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
         Ok(())
     }
 
-    fn get_result_part(&self, operation_key: &str, index: u64) -> Result<Option<PeerApplicationResultPart>> {
-        read_json(&self.parts_dir(operation_key, "parts").join(format!("{index}.json")))
+    fn get_result_part(
+        &self,
+        operation_key: &str,
+        index: u64,
+    ) -> Result<Option<PeerApplicationResultPart>> {
+        read_json(
+            &self
+                .parts_dir(operation_key, "parts")
+                .join(format!("{index}.json")),
+        )
     }
 
     fn list_result_parts(&self, operation_key: &str) -> Result<Vec<PeerApplicationResultPart>> {
         self.list_parts_in(&self.parts_dir(operation_key, "parts"))
     }
 
-    fn save_result_part(&self, operation_key: &str, part: &PeerApplicationResultPart) -> Result<()> {
+    fn save_result_part(
+        &self,
+        operation_key: &str,
+        part: &PeerApplicationResultPart,
+    ) -> Result<()> {
         write_json(
-            &self.parts_dir(operation_key, "parts").join(format!("{}.json", part.index)),
+            &self
+                .parts_dir(operation_key, "parts")
+                .join(format!("{}.json", part.index)),
             &serde_json::to_value(part).unwrap_or(Value::Null),
         )
     }
 
     fn save_partial_result_chunk(&self, operation_key: &str, index: u64, text: &str) -> Result<()> {
         write_json(
-            &self.parts_dir(operation_key, "partial").join(format!("{index}.json")),
+            &self
+                .parts_dir(operation_key, "partial")
+                .join(format!("{index}.json")),
             &serde_json::to_value(&PeerApplicationResultPart {
                 index,
                 text: text.to_string(),
@@ -528,7 +597,10 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
         )
     }
 
-    fn list_partial_result_chunks(&self, operation_key: &str) -> Result<Vec<PeerApplicationResultPart>> {
+    fn list_partial_result_chunks(
+        &self,
+        operation_key: &str,
+    ) -> Result<Vec<PeerApplicationResultPart>> {
         self.list_parts_in(&self.parts_dir(operation_key, "partial"))
     }
 
@@ -546,42 +618,43 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
     ) -> Result<PeerApplicationFragmentSaveResult> {
         // `saveApplicationFragment` — single-threaded journal, so the TS
         // fragment lock is implicit.
-        let mut assembly = match self.read_fragment_manifest(&fragment.address, &fragment.message_id)? {
-            Some(existing) => {
-                if existing.address != fragment.address
-                    || existing.message_id != fragment.message_id
-                    || existing.message_kind != fragment.message_kind
-                    || existing.part_count != fragment.part_count
-                    || existing.total_bytes != fragment.total_bytes
-                {
-                    return Ok(PeerApplicationFragmentSaveResult {
-                        status: PeerApplicationFragmentSaveStatus::Conflict,
-                        received_parts: 0,
-                    });
+        let mut assembly =
+            match self.read_fragment_manifest(&fragment.address, &fragment.message_id)? {
+                Some(existing) => {
+                    if existing.address != fragment.address
+                        || existing.message_id != fragment.message_id
+                        || existing.message_kind != fragment.message_kind
+                        || existing.part_count != fragment.part_count
+                        || existing.total_bytes != fragment.total_bytes
+                    {
+                        return Ok(PeerApplicationFragmentSaveResult {
+                            status: PeerApplicationFragmentSaveStatus::Conflict,
+                            received_parts: 0,
+                        });
+                    }
+                    existing
                 }
-                existing
-            }
-            None => {
-                if self.count_active_fragment_assemblies()? >= MAX_ACTIVE_FRAGMENT_ASSEMBLIES {
-                    return Ok(PeerApplicationFragmentSaveResult {
-                        status: PeerApplicationFragmentSaveStatus::Backpressured,
-                        received_parts: 0,
-                    });
+                None => {
+                    if self.count_active_fragment_assemblies()? >= MAX_ACTIVE_FRAGMENT_ASSEMBLIES {
+                        return Ok(PeerApplicationFragmentSaveResult {
+                            status: PeerApplicationFragmentSaveStatus::Backpressured,
+                            received_parts: 0,
+                        });
+                    }
+                    let incoming = StoredFragmentAssembly {
+                        version: 1,
+                        address: fragment.address.clone(),
+                        message_id: fragment.message_id.clone(),
+                        message_kind: fragment.message_kind.clone(),
+                        part_count: fragment.part_count,
+                        total_bytes: fragment.total_bytes,
+                        complete: false,
+                        applied: false,
+                    };
+                    self.write_fragment_manifest(&incoming)?;
+                    incoming
                 }
-                let incoming = StoredFragmentAssembly {
-                    version: 1,
-                    address: fragment.address.clone(),
-                    message_id: fragment.message_id.clone(),
-                    message_kind: fragment.message_kind.clone(),
-                    part_count: fragment.part_count,
-                    total_bytes: fragment.total_bytes,
-                    complete: false,
-                    applied: false,
-                };
-                self.write_fragment_manifest(&incoming)?;
-                incoming
-            }
-        };
+            };
         if fragment.part_index >= assembly.part_count {
             return Ok(PeerApplicationFragmentSaveResult {
                 status: PeerApplicationFragmentSaveStatus::Conflict,
@@ -589,7 +662,9 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
             });
         }
         if assembly.applied {
-            let parts = self.fragment_base(&fragment.address, &fragment.message_id).join("parts");
+            let parts = self
+                .fragment_base(&fragment.address, &fragment.message_id)
+                .join("parts");
             if parts.exists() {
                 fs::remove_dir_all(&parts).map_err(|e| store_error(&e.to_string()))?;
             }
@@ -685,13 +760,17 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
         let (received_parts, received_bytes) =
             self.scan_fragment_progress(address, message_id, assembly.part_count)?;
         if received_parts != assembly.part_count || received_bytes != assembly.total_bytes {
-            return Err(store_error("Completed Peer application fragment assembly is incomplete."));
+            return Err(store_error(
+                "Completed Peer application fragment assembly is incomplete.",
+            ));
         }
         let parts_dir = self.fragment_base(address, message_id).join("parts");
         let mut out = Vec::with_capacity(received_bytes as usize);
         for index in 0..assembly.part_count {
             let part = read_json::<StoredFragmentPart>(&parts_dir.join(format!("{index}.json")))?
-                .ok_or_else(|| store_error("Completed Peer application fragment assembly is missing a part."))?;
+                .ok_or_else(|| {
+                store_error("Completed Peer application fragment assembly is missing a part.")
+            })?;
             let bytes = b64u_decode(&part.data, usize::MAX)
                 .map_err(|_| store_error("A Peer application fragment carries invalid data."))?;
             out.extend_from_slice(&bytes);
@@ -728,7 +807,12 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
     }
 
     fn get_discovery(&self, key: &str) -> Result<Option<PeerApplicationDiscoveryRecord>> {
-        read_json(&self.dir.join("discoveries").join(format!("{}.json", safe_key(key))))
+        read_json(
+            &self
+                .dir
+                .join("discoveries")
+                .join(format!("{}.json", safe_key(key))),
+        )
     }
 
     fn list_discoveries(&self) -> Result<Vec<PeerApplicationDiscoveryRecord>> {
@@ -765,7 +849,11 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
                 {
                     continue;
                 }
-                if latest.as_ref().map(|l| record.updated_at > l.updated_at).unwrap_or(true) {
+                if latest
+                    .as_ref()
+                    .map(|l| record.updated_at > l.updated_at)
+                    .unwrap_or(true)
+                {
                     latest = Some(record);
                 }
             }
@@ -788,7 +876,10 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
         })
     }
 
-    fn save_pending_discovery_recovery(&self, record: &PeerApplicationDiscoveryRecovery) -> Result<()> {
+    fn save_pending_discovery_recovery(
+        &self,
+        record: &PeerApplicationDiscoveryRecovery,
+    ) -> Result<()> {
         let path = self.recovery_path("discovery", &record.key);
         if let Some(existing) = read_json::<PeerApplicationDiscoveryRecovery>(&path)? {
             if existing == *record {
@@ -798,7 +889,11 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
         write_json(&path, &serde_json::to_value(record).unwrap_or(Value::Null))
     }
 
-    fn clear_pending_discovery_recovery(&self, key: &str, expected_action: Option<&str>) -> Result<bool> {
+    fn clear_pending_discovery_recovery(
+        &self,
+        key: &str,
+        expected_action: Option<&str>,
+    ) -> Result<bool> {
         let path = self.recovery_path("discovery", key);
         let Some(current) = read_json::<PeerApplicationDiscoveryRecovery>(&path)? else {
             return Ok(true);
@@ -814,7 +909,10 @@ impl PeerApplicationJournal for FilePeerApplicationJournal {
 
     fn save_discovery(&self, record: &PeerApplicationDiscoveryRecord) -> Result<()> {
         write_json(
-            &self.dir.join("discoveries").join(format!("{}.json", safe_key(&record.key))),
+            &self
+                .dir
+                .join("discoveries")
+                .join(format!("{}.json", safe_key(&record.key))),
             &serde_json::to_value(record).unwrap_or(Value::Null),
         )
     }

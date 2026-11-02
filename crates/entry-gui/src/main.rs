@@ -64,7 +64,7 @@ enum Action {
     },
     ProfileUpsert {
         id: String,
-        patch: awp::ProfilePatch,
+        patch: Box<awp::ProfilePatch>,
     },
     ProfileRemove {
         id: String,
@@ -211,7 +211,7 @@ fn spawn_worker(service: EntryService) -> (Bridge, tokio::runtime::Runtime) {
                         loop {
                             match feed.recv().await {
                                 Ok(PeerHostEvent::ApplicationOperation(record)) => {
-                                    let _ = tx.send(Event::Operation(Box::new(record)));
+                                    let _ = tx.send(Event::Operation(record));
                                 }
                                 Ok(PeerHostEvent::ApplicationDiscovery(record)) => {
                                     let _ = tx.send(Event::RemoteAgents {
@@ -428,7 +428,7 @@ fn spawn_worker(service: EntryService) -> (Bridge, tokio::runtime::Runtime) {
                     }
                     Action::ProfileUpsert { id, patch } => {
                         tokio::spawn(async move {
-                            match service.profile_upsert(&id, patch).await {
+                            match service.profile_upsert(&id, *patch).await {
                                 Ok(profile) => {
                                     let _ = tx.send(Event::ProfileSaved(profile.id.clone()));
                                     let _ = tx.send(Event::Log(format!(
@@ -579,7 +579,7 @@ fn spawn_worker(service: EntryService) -> (Bridge, tokio::runtime::Runtime) {
                                                 return Ok(PersonalEndpointStepUpResult {
                                                     account,
                                                     permit_id,
-                                                    target,
+                                                    target: *target,
                                                 });
                                             }
                                         }
@@ -1996,10 +1996,8 @@ impl App {
                 if self.more_row(ui, t, &text) {
                     self.ops_show_all = true;
                 }
-            } else if self.ops_show_all && total > 3 {
-                if self.more_row(ui, t, "Show less") {
-                    self.ops_show_all = false;
-                }
+            } else if self.ops_show_all && total > 3 && self.more_row(ui, t, "Show less") {
+                self.ops_show_all = false;
             }
         });
     }
@@ -2372,7 +2370,7 @@ impl App {
                             self.profile_error = None;
                             self.send(Action::ProfileUpsert {
                                 id: target_id,
-                                patch: awp::ProfilePatch {
+                                patch: Box::new(awp::ProfilePatch {
                                     name: Some(self.profile_name.trim().to_owned()),
                                     agent: Some(self.profile_agent.trim().to_owned()),
                                     model: (!self.profile_model.trim().is_empty())
@@ -2382,7 +2380,7 @@ impl App {
                                     instructions: (!self.profile_instructions.trim().is_empty())
                                         .then(|| self.profile_instructions.clone()),
                                     ..Default::default()
-                                },
+                                }),
                             });
                         }
                     }
@@ -2429,7 +2427,7 @@ impl App {
                                 self.profile_error = None;
                                 self.send(Action::ProfileUpsert {
                                     id: target_id,
-                                    patch,
+                                    patch: Box::new(patch),
                                 });
                             }
                         }
@@ -3119,7 +3117,6 @@ fn main() -> eframe::Result<()> {
             _ => CustodyPreference::Auto,
         },
         file_custody,
-        ..ServiceConfig::default()
     };
     let service = EntryService::open(data_dir, config).expect("failed to open entry service");
     let (bridge, runtime) = spawn_worker(service);

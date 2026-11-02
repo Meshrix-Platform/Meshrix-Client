@@ -22,8 +22,6 @@ pub enum OperationPhase {
     CancelIntent,
 }
 
-
-
 /// `EndpointOperationRecord`.
 #[derive(Debug, Clone)]
 pub struct EndpointOperationRecord {
@@ -104,7 +102,13 @@ impl OperationLedger {
         self.records.get(operation_id)
     }
 
-    fn transition(&mut self, operation_id: &str, phase: OperationPhase, permit_id: Option<String>, result_available: Option<bool>) {
+    fn transition(
+        &mut self,
+        operation_id: &str,
+        phase: OperationPhase,
+        permit_id: Option<String>,
+        result_available: Option<bool>,
+    ) {
         let now = Self::now();
         if let Some(current) = self.records.get_mut(operation_id) {
             current.phase = phase;
@@ -170,7 +174,9 @@ impl Default for EndpointOperationRecovery {
 
 impl EndpointOperationRecovery {
     pub fn new() -> Self {
-        Self { ledger: OperationLedger::default() }
+        Self {
+            ledger: OperationLedger::default(),
+        }
     }
 
     pub fn mark_received(&mut self, operation_id: &str, principal_ref: &str, generation: u64) {
@@ -188,7 +194,8 @@ impl EndpointOperationRecovery {
     }
 
     pub fn mark_refused(&mut self, operation_id: &str) {
-        self.ledger.transition(operation_id, OperationPhase::RefusedPreDispatch, None, None);
+        self.ledger
+            .transition(operation_id, OperationPhase::RefusedPreDispatch, None, None);
     }
 
     pub fn mark_dispatched(&mut self, operation_id: &str, permit_id: &str) {
@@ -203,18 +210,24 @@ impl EndpointOperationRecovery {
     pub fn mark_settled(&mut self, operation_id: &str, complete: bool, result_available: bool) {
         self.ledger.transition(
             operation_id,
-            if complete { OperationPhase::SettledComplete } else { OperationPhase::SettledFailed },
+            if complete {
+                OperationPhase::SettledComplete
+            } else {
+                OperationPhase::SettledFailed
+            },
             None,
             Some(result_available),
         );
     }
 
     pub fn mark_uncertain(&mut self, operation_id: &str) {
-        self.ledger.transition(operation_id, OperationPhase::OutcomeUncertain, None, None);
+        self.ledger
+            .transition(operation_id, OperationPhase::OutcomeUncertain, None, None);
     }
 
     pub fn mark_cancel_intent(&mut self, operation_id: &str) {
-        self.ledger.transition(operation_id, OperationPhase::CancelIntent, None, None);
+        self.ledger
+            .transition(operation_id, OperationPhase::CancelIntent, None, None);
     }
 
     /// `answerQuery` — authorize against the caller context, then resolve the
@@ -250,8 +263,7 @@ impl EndpointOperationRecovery {
                 ));
             }
         }
-        if record.is_none()
-            && (self.ledger.seen(&parsed.operation_id) || self.ledger.overflowed())
+        if record.is_none() && (self.ledger.seen(&parsed.operation_id) || self.ledger.overflowed())
         {
             return Some(create_operation_status(
                 &parsed.operation_id,
@@ -261,18 +273,22 @@ impl EndpointOperationRecovery {
                 parsed.generation,
             ));
         }
-        let permit = if record.is_none() || record.as_ref().unwrap().phase == OperationPhase::Dispatched {
-            permit_lookup(&parsed.operation_id)
-        } else {
-            None
-        };
+        let permit =
+            if record.is_none() || record.as_ref().unwrap().phase == OperationPhase::Dispatched {
+                permit_lookup(&parsed.operation_id)
+            } else {
+                None
+            };
         let (state, evidence, availability) = resolve_state(record.as_ref(), permit);
         Some(create_operation_status(
             &parsed.operation_id,
             &state,
             evidence.as_deref(),
             &availability,
-            record.as_ref().map(|r| r.generation).unwrap_or(parsed.generation),
+            record
+                .as_ref()
+                .map(|r| r.generation)
+                .unwrap_or(parsed.generation),
         ))
     }
 }
@@ -286,14 +302,20 @@ fn resolve_state(
         return match permit {
             Some(PermitState::OutcomeUnknown) => ("dispatched_in_doubt".into(), None, na),
             Some(_) => ("in_progress".into(), None, na),
-            None => ("not_started".into(), Some("local_never_submitted".into()), na),
+            None => (
+                "not_started".into(),
+                Some("local_never_submitted".into()),
+                na,
+            ),
         };
     };
     match record.phase {
         OperationPhase::Received => ("in_progress".into(), None, na),
-        OperationPhase::RefusedPreDispatch => {
-            ("not_started".into(), Some("endpoint_refused_pre_dispatch".into()), na)
-        }
+        OperationPhase::RefusedPreDispatch => (
+            "not_started".into(),
+            Some("endpoint_refused_pre_dispatch".into()),
+            na,
+        ),
         OperationPhase::Dispatched => match permit {
             None | Some(PermitState::OutcomeUnknown) => ("dispatched_in_doubt".into(), None, na),
             Some(PermitState::Consumed) => ("in_progress".into(), None, na),
@@ -304,7 +326,11 @@ fn resolve_state(
             if record.result_available {
                 ("completed".into(), None, "available".into())
             } else {
-                ("completed_result_unavailable".into(), None, "unavailable".into())
+                (
+                    "completed_result_unavailable".into(),
+                    None,
+                    "unavailable".into(),
+                )
             }
         }
         OperationPhase::SettledFailed => ("failed".into(), None, na),

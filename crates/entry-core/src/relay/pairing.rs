@@ -11,8 +11,8 @@ use crate::error::{entry_error, Result};
 use crate::keys::generate_opaque_id;
 use crate::pairing::invite::PairingInvite;
 use crate::pairing::session::{
-    BeginOutcome, CompleteOutcomeRaw, PairingCompletionRequest, PairingEndpointPort,
-    PairingChallenge,
+    BeginOutcome, CompleteOutcomeRaw, PairingChallenge, PairingCompletionRequest,
+    PairingEndpointPort,
 };
 use crate::wire::account::{
     canonical_account_action_target, is_account_step_up_permit_id, is_action_target, is_binding,
@@ -55,13 +55,20 @@ fn is_operation_id(s: &str) -> bool {
     s.len() >= 2
         && s.len() <= 128
         && s.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
 }
 
 fn safe_text(value: &str) -> String {
     value
         .chars()
-        .map(|c| if (c < '\u{20}' && c != '\t') || c == '\u{7f}' { ' ' } else { c })
+        .map(|c| {
+            if (c < '\u{20}' && c != '\t') || c == '\u{7f}' {
+                ' '
+            } else {
+                c
+            }
+        })
         .take(256)
         .collect()
 }
@@ -70,7 +77,10 @@ fn route_peer_id(tenant_id: &str, route_id: &str, device_id: &str) -> String {
     peer_id_for_route_device(tenant_id, route_id, device_id).unwrap_or_default()
 }
 
-fn assert_bootstrap_matches_invite(bootstrap: &PairingRelayBootstrap, invite: &PairingInvite) -> Result<()> {
+fn assert_bootstrap_matches_invite(
+    bootstrap: &PairingRelayBootstrap,
+    invite: &PairingInvite,
+) -> Result<()> {
     if bootstrap.tenant_id != invite.tenant_id
         || bootstrap.route_id != invite.endpoint_route_id
         || bootstrap.endpoint_device_id != invite.endpoint_device_id
@@ -234,9 +244,10 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
             && value.get("outcome").and_then(|v| v.as_str()) == Some("challenge")
             && value.get("challengeId").and_then(|v| v.as_str()).is_some()
             && value.get("nonce").and_then(|v| v.as_str()).is_some()
-            && value.get("expiresAt").and_then(|v| v.as_str()).is_some_and(|s| {
-                chrono::DateTime::parse_from_rfc3339(s).is_ok()
-            })
+            && value
+                .get("expiresAt")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
             && value.get("account").is_some_and(is_binding)
             && value.get("target").is_some_and(is_action_target);
         tracing::debug!(
@@ -256,11 +267,17 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
         }
         let account: AccountAuthorityBinding =
             serde_json::from_value(value.get("account").cloned().unwrap()).map_err(|_| {
-                entry_error("pairing_target_mismatch", "The endpoint returned a malformed account binding.")
+                entry_error(
+                    "pairing_target_mismatch",
+                    "The endpoint returned a malformed account binding.",
+                )
             })?;
         let target: AccountActionTarget =
             serde_json::from_value(value.get("target").cloned().unwrap()).map_err(|_| {
-                entry_error("pairing_target_mismatch", "The endpoint returned a malformed action target.")
+                entry_error(
+                    "pairing_target_mismatch",
+                    "The endpoint returned a malformed action target.",
+                )
             })?;
         if account.account_id != self.bootstrap.account.account_id
             || account.auth_epoch != self.bootstrap.account.auth_epoch
@@ -275,9 +292,21 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
             ));
         }
         let challenge = PairingChallenge {
-            challenge_id: value.get("challengeId").and_then(|v| v.as_str()).unwrap().to_string(),
-            nonce: value.get("nonce").and_then(|v| v.as_str()).unwrap().to_string(),
-            expires_at: value.get("expiresAt").and_then(|v| v.as_str()).unwrap().to_string(),
+            challenge_id: value
+                .get("challengeId")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string(),
+            nonce: value
+                .get("nonce")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string(),
+            expires_at: value
+                .get("expiresAt")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string(),
             account: account.clone(),
             target: target.clone(),
         };
@@ -288,13 +317,21 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
             account,
             target,
         });
-        Ok(BeginOutcome::Challenge(challenge))
+        Ok(BeginOutcome::Challenge(Box::new(challenge)))
     }
 
-    async fn complete_pairing(&self, input: &PairingCompletionRequest) -> Result<CompleteOutcomeRaw> {
+    async fn complete_pairing(
+        &self,
+        input: &PairingCompletionRequest,
+    ) -> Result<CompleteOutcomeRaw> {
         let invite_json = input.invite.clone();
-        let invite = crate::pairing::invite::parse_pairing_invite_json(&invite_json)
-            .ok_or_else(|| entry_error("pairing_invite_mismatch", "The pairing request is not bound to the active endpoint invite."))?;
+        let invite =
+            crate::pairing::invite::parse_pairing_invite_json(&invite_json).ok_or_else(|| {
+                entry_error(
+                    "pairing_invite_mismatch",
+                    "The pairing request is not bound to the active endpoint invite.",
+                )
+            })?;
         assert_same_invite(&invite, &self.invite)?;
         let challenge = self.challenge.lock().unwrap().clone().map(|c| {
             (
@@ -311,7 +348,8 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
                 "The completion permit does not match the active endpoint challenge.",
             ));
         };
-        let expected_entry_peer = route_peer_id(&invite.tenant_id, &invite.endpoint_route_id, &device_id);
+        let expected_entry_peer =
+            route_peer_id(&invite.tenant_id, &invite.endpoint_route_id, &device_id);
         let peer_ok = input.entry_peer_identity.is_null()
             || is_pairing_peer_identity(&input.entry_peer_identity, Some(&expected_entry_peer));
         if input.challenge_id != challenge_id
@@ -321,7 +359,8 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
             || input.account.account_id != account.account_id
             || input.account.auth_epoch != account.auth_epoch
             || input.purpose != "pair_device"
-            || canonical_account_action_target(&input.target) != canonical_account_action_target(&target)
+            || canonical_account_action_target(&input.target)
+                != canonical_account_action_target(&target)
             || input.target.device_public_key != device_public_key
             || !is_account_step_up_permit_id(&input.permit_id)
             || !is_operation_id(&input.operation_id)
@@ -365,7 +404,10 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
             &invite.endpoint_route_id,
             &invite.endpoint_device_id,
         );
-        let endpoint_peer = value.get("endpointPeerIdentity").cloned().unwrap_or(Value::Null);
+        let endpoint_peer = value
+            .get("endpointPeerIdentity")
+            .cloned()
+            .unwrap_or(Value::Null);
         let peer_shape_ok = if endpoint_peer.is_null() {
             input.entry_peer_identity.is_null()
         } else {
@@ -373,9 +415,16 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
                 && is_pairing_peer_identity(&endpoint_peer, Some(&expected_endpoint_peer))
         };
         let enrolled_ok = value.get("outcome").and_then(|v| v.as_str()) == Some("enrolled")
-            && value.get("capabilityGrantRef").and_then(|v| v.as_str()) == Some(input.target.grant_ref.as_str())
-            && value.get("admissionGeneration").and_then(|v| v.as_u64()).is_some()
-            && value.get("revocationRevision").and_then(|v| v.as_u64()).is_some()
+            && value.get("capabilityGrantRef").and_then(|v| v.as_str())
+                == Some(input.target.grant_ref.as_str())
+            && value
+                .get("admissionGeneration")
+                .and_then(|v| v.as_u64())
+                .is_some()
+            && value
+                .get("revocationRevision")
+                .and_then(|v| v.as_u64())
+                .is_some()
             && peer_shape_ok;
         if !enrolled_ok {
             return Err(entry_error(
@@ -385,10 +434,24 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
         }
         *self.challenge.lock().unwrap() = None;
         Ok(CompleteOutcomeRaw::Enrolled {
-            capability_grant_ref: value.get("capabilityGrantRef").and_then(|v| v.as_str()).unwrap().to_string(),
-            admission_generation: value.get("admissionGeneration").and_then(|v| v.as_u64()).unwrap(),
-            revocation_revision: value.get("revocationRevision").and_then(|v| v.as_u64()).unwrap(),
-            endpoint_peer_identity: if endpoint_peer.is_null() { None } else { Some(endpoint_peer) },
+            capability_grant_ref: value
+                .get("capabilityGrantRef")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string(),
+            admission_generation: value
+                .get("admissionGeneration")
+                .and_then(|v| v.as_u64())
+                .unwrap(),
+            revocation_revision: value
+                .get("revocationRevision")
+                .and_then(|v| v.as_u64())
+                .unwrap(),
+            endpoint_peer_identity: if endpoint_peer.is_null() {
+                None
+            } else {
+                Some(endpoint_peer)
+            },
         })
     }
 }
@@ -407,7 +470,12 @@ impl EntryPairingCompletionRelayChannel {
     pub async fn connect(options: CompletionRelayChannelOptions) -> Result<Self> {
         assert_completion_matches_bootstrap(&options.bootstrap, &options.completion)?;
         let invite = crate::pairing::invite::parse_pairing_invite_json(&options.completion.invite)
-            .ok_or_else(|| entry_error("pairing_completion_invalid", "The saved completion carries an invalid invite."))?;
+            .ok_or_else(|| {
+                entry_error(
+                    "pairing_completion_invalid",
+                    "The saved completion carries an invalid invite.",
+                )
+            })?;
         if !options
             .inner_tls
             .pinned_peer_spki
@@ -455,7 +523,10 @@ impl EntryPairingCompletionRelayChannel {
 
     /// Send the saved complete operation once on this fresh forward session.
     pub async fn replay_completion(&self) -> Result<CompleteOutcomeRaw> {
-        if self.attempted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if self
+            .attempted
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             return Err(entry_error(
                 "pairing_completion_replay_used",
                 "This completion-only channel has already submitted its saved operation.",
@@ -505,7 +576,10 @@ impl EntryPairingCompletionRelayChannel {
             &self.invite.endpoint_route_id,
             &self.invite.endpoint_device_id,
         );
-        let endpoint_peer = value.get("endpointPeerIdentity").cloned().unwrap_or(Value::Null);
+        let endpoint_peer = value
+            .get("endpointPeerIdentity")
+            .cloned()
+            .unwrap_or(Value::Null);
         let peer_shape_ok = if endpoint_peer.is_null() {
             input.entry_peer_identity.is_null()
         } else {
@@ -513,9 +587,16 @@ impl EntryPairingCompletionRelayChannel {
                 && is_pairing_peer_identity(&endpoint_peer, Some(&expected_endpoint_peer))
         };
         let enrolled_ok = value.get("outcome").and_then(|v| v.as_str()) == Some("enrolled")
-            && value.get("capabilityGrantRef").and_then(|v| v.as_str()) == Some(input.target.grant_ref.as_str())
-            && value.get("admissionGeneration").and_then(|v| v.as_u64()).is_some_and(|g| g >= 1)
-            && value.get("revocationRevision").and_then(|v| v.as_u64()).is_some()
+            && value.get("capabilityGrantRef").and_then(|v| v.as_str())
+                == Some(input.target.grant_ref.as_str())
+            && value
+                .get("admissionGeneration")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|g| g >= 1)
+            && value
+                .get("revocationRevision")
+                .and_then(|v| v.as_u64())
+                .is_some()
             && peer_shape_ok;
         if !enrolled_ok {
             return Err(entry_error(
@@ -524,10 +605,24 @@ impl EntryPairingCompletionRelayChannel {
             ));
         }
         Ok(CompleteOutcomeRaw::Enrolled {
-            capability_grant_ref: value.get("capabilityGrantRef").and_then(|v| v.as_str()).unwrap().to_string(),
-            admission_generation: value.get("admissionGeneration").and_then(|v| v.as_u64()).unwrap(),
-            revocation_revision: value.get("revocationRevision").and_then(|v| v.as_u64()).unwrap(),
-            endpoint_peer_identity: if endpoint_peer.is_null() { None } else { Some(endpoint_peer) },
+            capability_grant_ref: value
+                .get("capabilityGrantRef")
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string(),
+            admission_generation: value
+                .get("admissionGeneration")
+                .and_then(|v| v.as_u64())
+                .unwrap(),
+            revocation_revision: value
+                .get("revocationRevision")
+                .and_then(|v| v.as_u64())
+                .unwrap(),
+            endpoint_peer_identity: if endpoint_peer.is_null() {
+                None
+            } else {
+                Some(endpoint_peer)
+            },
         })
     }
 
@@ -549,13 +644,14 @@ fn assert_completion_matches_bootstrap(
     bootstrap: &PairingRelayBootstrap,
     input: &PairingCompletionRequest,
 ) -> Result<()> {
-    let invite_ok = crate::pairing::invite::parse_pairing_invite_json(&input.invite).is_some_and(|invite| {
-        bootstrap.tenant_id == invite.tenant_id
-            && bootstrap.route_id == invite.endpoint_route_id
-            && bootstrap.endpoint_device_id == invite.endpoint_device_id
-            && bootstrap.endpoint_pin_ref == invite.endpoint_pin_ref
-            && bootstrap.mode == invite.mode
-    });
+    let invite_ok =
+        crate::pairing::invite::parse_pairing_invite_json(&input.invite).is_some_and(|invite| {
+            bootstrap.tenant_id == invite.tenant_id
+                && bootstrap.route_id == invite.endpoint_route_id
+                && bootstrap.endpoint_device_id == invite.endpoint_device_id
+                && bootstrap.endpoint_pin_ref == invite.endpoint_pin_ref
+                && bootstrap.mode == invite.mode
+        });
     let expected_entry_peer = crate::pairing::invite::parse_pairing_invite_json(&input.invite)
         .map(|i| route_peer_id(&i.tenant_id, &i.endpoint_route_id, &input.device_id))
         .unwrap_or_default();
@@ -577,7 +673,10 @@ fn assert_completion_matches_bootstrap(
         || input.challenge_id.len() < 8
         || !is_account_step_up_permit_id(&input.permit_id)
         || !is_operation_id(&input.operation_id)
-        || !input.signature.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        || !input
+            .signature
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
         || !(80..=100).contains(&input.signature.len())
         || !is_action_target(&serde_json::to_value(&input.target).unwrap_or(Value::Null))
         || bootstrap.admission_generation < 1

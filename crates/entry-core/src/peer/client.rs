@@ -30,7 +30,8 @@ use super::client_store::{
 };
 use super::envelope::{PeerEnvelope, PeerEnvelopeMessageType};
 use super::identity::{
-    replenish_peer_prekeys, sign_peer_identity_message, verify_peer_identity_message, PairedSignalIdentity, PeerIdentity,
+    replenish_peer_prekeys, sign_peer_identity_message, verify_peer_identity_message,
+    PairedSignalIdentity, PeerIdentity,
 };
 use super::overlay::create_peer_crypto_transaction_overlay;
 use super::session::{
@@ -42,12 +43,12 @@ use super::store::{
 use super::types::is_peer_id;
 use super::wire::{
     self, create_peer_bundle_fetch, create_peer_bundle_publish, create_peer_delivery_ack,
-    create_peer_send, parse_peer_bundle, parse_peer_bundle_published,
-    parse_peer_delivery_ack, parse_peer_forwarded, parse_peer_presence, parse_peer_send,
-    parse_private_relay_peer_message, peer_delivery_ack_matches_send,
-    peer_delivery_ack_signing_input_for_send, peer_delivery_ack_transcript, PeerBundleFetch,
-    PeerBundlePublish, PeerDeliveryAck, PeerForwarded, PeerMessageIdentity, PeerPresence, PeerSend,
-    PeerWireEnvelope, PrekeyBundlePublication, PEER_KIND_DELIVERY_ACK, PEER_KIND_SEND,
+    create_peer_send, parse_peer_bundle, parse_peer_bundle_published, parse_peer_delivery_ack,
+    parse_peer_forwarded, parse_peer_presence, parse_peer_send, parse_private_relay_peer_message,
+    peer_delivery_ack_matches_send, peer_delivery_ack_signing_input_for_send,
+    peer_delivery_ack_transcript, PeerBundleFetch, PeerBundlePublish, PeerDeliveryAck,
+    PeerForwarded, PeerMessageIdentity, PeerPresence, PeerSend, PeerWireEnvelope,
+    PrekeyBundlePublication, PEER_KIND_DELIVERY_ACK, PEER_KIND_SEND,
 };
 
 fn client_error(detail: &str) -> EntryError {
@@ -235,7 +236,11 @@ impl PeerOutbox {
         }
     }
 
-    pub fn identity(&self, message_id: &str, recipient_device_id: &str) -> Result<PeerMessageIdentity> {
+    pub fn identity(
+        &self,
+        message_id: &str,
+        recipient_device_id: &str,
+    ) -> Result<PeerMessageIdentity> {
         Ok(PeerMessageIdentity {
             tenant_id: self.scope.tenant_id.clone(),
             route_id: self.scope.route_id.clone(),
@@ -245,11 +250,19 @@ impl PeerOutbox {
         })
     }
 
-    pub fn entry(&self, message_id: &str, recipient_device_id: &str) -> Result<Option<StoredOutboxEntry>> {
-        self.store.load_outbox_entry(&self.identity(message_id, recipient_device_id)?)
+    pub fn entry(
+        &self,
+        message_id: &str,
+        recipient_device_id: &str,
+    ) -> Result<Option<StoredOutboxEntry>> {
+        self.store
+            .load_outbox_entry(&self.identity(message_id, recipient_device_id)?)
     }
 
-    pub fn entry_for_identity(&self, identity: &PeerMessageIdentity) -> Result<Option<StoredOutboxEntry>> {
+    pub fn entry_for_identity(
+        &self,
+        identity: &PeerMessageIdentity,
+    ) -> Result<Option<StoredOutboxEntry>> {
         self.store.load_outbox_entry(identity)
     }
 
@@ -258,7 +271,13 @@ impl PeerOutbox {
         after_sequence: u64,
         limit: usize,
     ) -> Result<PeerClientPage<StoredOutboxEntry>> {
-        self.store.list_pending_outbox_page(&self.scope, PeerClientPageQuery { after_sequence, limit })
+        self.store.list_pending_outbox_page(
+            &self.scope,
+            PeerClientPageQuery {
+                after_sequence,
+                limit,
+            },
+        )
     }
 
     pub fn history_page(
@@ -266,7 +285,13 @@ impl PeerOutbox {
         after_sequence: u64,
         limit: usize,
     ) -> Result<PeerClientPage<StoredOutboxEntry>> {
-        self.store.list_outbox_history_page(&self.scope, PeerClientPageQuery { after_sequence, limit })
+        self.store.list_outbox_history_page(
+            &self.scope,
+            PeerClientPageQuery {
+                after_sequence,
+                limit,
+            },
+        )
     }
 
     /// Create (not yet persisted) a pending outbox entry.
@@ -297,7 +322,9 @@ impl PeerOutbox {
     pub fn enqueue(&self, input: NewOutboxEntry) -> Result<StoredOutboxEntry> {
         let identity = self.identity(&input.message_id, &input.recipient_device_id)?;
         if let Some(existing) = self.store.load_outbox_entry(&identity)? {
-            if serde_json::to_value(&existing.envelope).unwrap_or(Value::Null) == serde_json::to_value(&input.envelope).unwrap_or(Value::Null) {
+            if serde_json::to_value(&existing.envelope).unwrap_or(Value::Null)
+                == serde_json::to_value(&input.envelope).unwrap_or(Value::Null)
+            {
                 return Ok(existing);
             }
             return Err(conflict_error(&format!(
@@ -311,9 +338,14 @@ impl PeerOutbox {
     }
 
     pub fn save_entry(&self, entry: &StoredOutboxEntry) -> Result<()> {
-        let identity = self.identity(&entry.identity.message_id, &entry.identity.recipient_device_id)?;
+        let identity = self.identity(
+            &entry.identity.message_id,
+            &entry.identity.recipient_device_id,
+        )?;
         if let Some(existing) = self.store.load_outbox_entry(&identity)? {
-            if serde_json::to_value(&existing).unwrap_or(Value::Null) == serde_json::to_value(entry).unwrap_or(Value::Null) {
+            if serde_json::to_value(&existing).unwrap_or(Value::Null)
+                == serde_json::to_value(entry).unwrap_or(Value::Null)
+            {
                 return Ok(());
             }
             return Err(conflict_error(&format!(
@@ -324,7 +356,11 @@ impl PeerOutbox {
         self.store.save_outbox_entry(entry)
     }
 
-    pub fn mark_attempt(&self, identity: &PeerMessageIdentity, last_error: Option<String>) -> Result<Option<StoredOutboxEntry>> {
+    pub fn mark_attempt(
+        &self,
+        identity: &PeerMessageIdentity,
+        last_error: Option<String>,
+    ) -> Result<Option<StoredOutboxEntry>> {
         self.update(identity, |entry| {
             let mut next = entry.clone();
             next.attempts += 1;
@@ -334,12 +370,18 @@ impl PeerOutbox {
         })
     }
 
-    pub fn note_forwarded(&self, identity: &PeerMessageIdentity, forwarded: &PeerForwarded) -> Result<Option<StoredOutboxEntry>> {
+    pub fn note_forwarded(
+        &self,
+        identity: &PeerMessageIdentity,
+        forwarded: &PeerForwarded,
+    ) -> Result<Option<StoredOutboxEntry>> {
         self.update(identity, |entry| {
             if entry.state != "pending" {
                 return Ok(entry.clone());
             }
-            if serde_json::to_value(&entry.last_forwarded).unwrap_or(Value::Null) == serde_json::to_value(Some(forwarded)).unwrap_or(Value::Null) {
+            if serde_json::to_value(&entry.last_forwarded).unwrap_or(Value::Null)
+                == serde_json::to_value(Some(forwarded)).unwrap_or(Value::Null)
+            {
                 return Ok(entry.clone());
             }
             let mut next = entry.clone();
@@ -349,10 +391,16 @@ impl PeerOutbox {
         })
     }
 
-    pub fn apply_delivery_ack(&self, identity: &PeerMessageIdentity, ack: &PeerDeliveryAck) -> Result<Option<StoredOutboxEntry>> {
+    pub fn apply_delivery_ack(
+        &self,
+        identity: &PeerMessageIdentity,
+        ack: &PeerDeliveryAck,
+    ) -> Result<Option<StoredOutboxEntry>> {
         self.update(identity, |entry| {
             if entry.state == "delivered" {
-                if serde_json::to_value(&entry.delivery_ack).unwrap_or(Value::Null) != serde_json::to_value(Some(ack)).unwrap_or(Value::Null) {
+                if serde_json::to_value(&entry.delivery_ack).unwrap_or(Value::Null)
+                    != serde_json::to_value(Some(ack)).unwrap_or(Value::Null)
+                {
                     return Err(conflict_error(
                         "A delivered outbox identity received a different signed delivery ACK.",
                     ));
@@ -371,7 +419,11 @@ impl PeerOutbox {
         })
     }
 
-    pub fn mark_conflict(&self, identity: &PeerMessageIdentity, detail: &str) -> Result<Option<StoredOutboxEntry>> {
+    pub fn mark_conflict(
+        &self,
+        identity: &PeerMessageIdentity,
+        detail: &str,
+    ) -> Result<Option<StoredOutboxEntry>> {
         self.update(identity, |entry| {
             if entry.state == "conflict" {
                 return Ok(entry.clone());
@@ -393,7 +445,9 @@ impl PeerOutbox {
             return Ok(None);
         };
         let next = mutate(&existing)?;
-        if serde_json::to_value(&next).unwrap_or(Value::Null) != serde_json::to_value(&existing).unwrap_or(Value::Null) {
+        if serde_json::to_value(&next).unwrap_or(Value::Null)
+            != serde_json::to_value(&existing).unwrap_or(Value::Null)
+        {
             self.store.save_outbox_entry(&next)?;
         }
         Ok(Some(next))
@@ -436,7 +490,11 @@ impl PeerInbox {
         }
     }
 
-    pub fn identity(&self, message_id: &str, sender_device_id: &str) -> Result<PeerMessageIdentity> {
+    pub fn identity(
+        &self,
+        message_id: &str,
+        sender_device_id: &str,
+    ) -> Result<PeerMessageIdentity> {
         Ok(PeerMessageIdentity {
             tenant_id: self.scope.tenant_id.clone(),
             route_id: self.scope.route_id.clone(),
@@ -446,11 +504,17 @@ impl PeerInbox {
         })
     }
 
-    pub fn lookup(&self, identity: &PeerMessageIdentity, envelope: &PeerWireEnvelope) -> Result<PeerInboxLookup> {
+    pub fn lookup(
+        &self,
+        identity: &PeerMessageIdentity,
+        envelope: &PeerWireEnvelope,
+    ) -> Result<PeerInboxLookup> {
         let Some(existing) = self.store.load_inbox_entry(identity)? else {
             return Ok(PeerInboxLookup::New);
         };
-        if serde_json::to_value(&existing.envelope).unwrap_or(Value::Null) == serde_json::to_value(envelope).unwrap_or(Value::Null) {
+        if serde_json::to_value(&existing.envelope).unwrap_or(Value::Null)
+            == serde_json::to_value(envelope).unwrap_or(Value::Null)
+        {
             Ok(PeerInboxLookup::Duplicate(existing))
         } else {
             Ok(PeerInboxLookup::Conflict(existing))
@@ -464,7 +528,9 @@ impl PeerInbox {
     /// Strict idempotent insert: a differing tuple is a conflict.
     pub fn record(&self, entry: &StoredInboxEntry) -> Result<()> {
         if let Some(existing) = self.store.load_inbox_entry(&entry.identity)? {
-            if serde_json::to_value(&existing).unwrap_or(Value::Null) == serde_json::to_value(entry).unwrap_or(Value::Null) {
+            if serde_json::to_value(&existing).unwrap_or(Value::Null)
+                == serde_json::to_value(entry).unwrap_or(Value::Null)
+            {
                 return Ok(());
             }
             return Err(conflict_error(
@@ -477,7 +543,9 @@ impl PeerInbox {
     /// Forgiving persist used during WAL recovery.
     pub fn save_entry(&self, entry: &StoredInboxEntry) -> Result<()> {
         if let Some(existing) = self.store.load_inbox_entry(&entry.identity)? {
-            if serde_json::to_value(&existing).unwrap_or(Value::Null) == serde_json::to_value(entry).unwrap_or(Value::Null) {
+            if serde_json::to_value(&existing).unwrap_or(Value::Null)
+                == serde_json::to_value(entry).unwrap_or(Value::Null)
+            {
                 return Ok(());
             }
         }
@@ -489,7 +557,13 @@ impl PeerInbox {
         after_sequence: u64,
         limit: usize,
     ) -> Result<PeerClientPage<StoredInboxEntry>> {
-        let mut page = self.store.list_pending_inbox_page(&self.scope, PeerClientPageQuery { after_sequence, limit })?;
+        let mut page = self.store.list_pending_inbox_page(
+            &self.scope,
+            PeerClientPageQuery {
+                after_sequence,
+                limit,
+            },
+        )?;
         page.items.retain(|e| e.plaintext.is_some());
         Ok(page)
     }
@@ -499,7 +573,13 @@ impl PeerInbox {
         after_sequence: u64,
         limit: usize,
     ) -> Result<PeerClientPage<StoredInboxEntry>> {
-        self.store.list_pending_delivery_ack_page(&self.scope, PeerClientPageQuery { after_sequence, limit })
+        self.store.list_pending_delivery_ack_page(
+            &self.scope,
+            PeerClientPageQuery {
+                after_sequence,
+                limit,
+            },
+        )
     }
 
     pub fn history_page(
@@ -507,10 +587,20 @@ impl PeerInbox {
         after_sequence: u64,
         limit: usize,
     ) -> Result<PeerClientPage<StoredInboxEntry>> {
-        self.store.list_inbox_history_page(&self.scope, PeerClientPageQuery { after_sequence, limit })
+        self.store.list_inbox_history_page(
+            &self.scope,
+            PeerClientPageQuery {
+                after_sequence,
+                limit,
+            },
+        )
     }
 
-    pub fn mark_dispatch(&self, identity: &PeerMessageIdentity, dispatch: &str) -> Result<Option<StoredInboxEntry>> {
+    pub fn mark_dispatch(
+        &self,
+        identity: &PeerMessageIdentity,
+        dispatch: &str,
+    ) -> Result<Option<StoredInboxEntry>> {
         let Some(entry) = self.store.load_inbox_entry(identity)? else {
             return Ok(None);
         };
@@ -524,13 +614,21 @@ impl PeerInbox {
         Ok(Some(next))
     }
 
-    pub fn mark_delivery_ack(&self, identity: &PeerMessageIdentity, ack: &PeerDeliveryAck) -> Result<Option<StoredInboxEntry>> {
+    pub fn mark_delivery_ack(
+        &self,
+        identity: &PeerMessageIdentity,
+        ack: &PeerDeliveryAck,
+    ) -> Result<Option<StoredInboxEntry>> {
         let Some(entry) = self.store.load_inbox_entry(identity)? else {
             return Ok(None);
         };
         if let Some(existing) = entry.delivery_ack.as_ref() {
-            if serde_json::to_value(existing).unwrap_or(Value::Null) != serde_json::to_value(ack).unwrap_or(Value::Null) {
-                return Err(conflict_error("A durable inbox tuple already has a different signed ACK."));
+            if serde_json::to_value(existing).unwrap_or(Value::Null)
+                != serde_json::to_value(ack).unwrap_or(Value::Null)
+            {
+                return Err(conflict_error(
+                    "A durable inbox tuple already has a different signed ACK.",
+                ));
             }
             return Ok(Some(entry));
         }
@@ -628,6 +726,11 @@ pub struct PeerClientOptions {
     pub events: mpsc::UnboundedSender<PeerClientEvent>,
 }
 
+/// Shared fetch slot for a peer pre-key bundle — deduplicates concurrent
+/// `peerBundle` fetches for the same device.
+type BundleFetchSlot =
+    Rc<tokio::sync::Mutex<Option<Result<(PairedSignalIdentity, PeerPreKeyBundle)>>>>;
+
 /// Reliable-delivery peer client bound to one route identity.
 pub struct PeerClient {
     pub outbox: PeerOutbox,
@@ -660,7 +763,7 @@ pub struct PeerClient {
     forwarding: RefCell<std::collections::HashSet<String>>,
     acknowledging: RefCell<HashMap<String, Rc<Cell<bool>>>>,
     forward_retries: RefCell<HashMap<String, Rc<RefCell<ForwardRetry>>>>,
-    bundle_fetches: RefCell<HashMap<String, Rc<tokio::sync::Mutex<Option<Result<(PairedSignalIdentity, PeerPreKeyBundle)>>>>>>,
+    bundle_fetches: RefCell<HashMap<String, BundleFetchSlot>>,
     prepared_route: RefCell<Option<Result<()>>>,
     disposed: Cell<bool>,
 }
@@ -672,7 +775,10 @@ impl PeerClient {
             route_id: assert_opaque_id(&options.route.route_id, "route.routeId")?,
             device_id: assert_opaque_id(&options.route.device_id, "route.deviceId")?,
         };
-        let page_size = options.page_size.unwrap_or(PEER_CLIENT_DEFAULT_PAGE_SIZE).clamp(1, 256);
+        let page_size = options
+            .page_size
+            .unwrap_or(PEER_CLIENT_DEFAULT_PAGE_SIZE)
+            .clamp(1, 256);
         Ok(Rc::new(Self {
             outbox: PeerOutbox::new(options.client_store.clone(), &route),
             inbox: PeerInbox::new(options.client_store.clone(), &route),
@@ -682,7 +788,9 @@ impl PeerClient {
             transport: options.transport,
             route,
             directory: options.directory,
-            wire_profile: options.wire_profile.unwrap_or_else(|| PEER_CLIENT_DEFAULT_WIRE_PROFILE.to_string()),
+            wire_profile: options
+                .wire_profile
+                .unwrap_or_else(|| PEER_CLIENT_DEFAULT_WIRE_PROFILE.to_string()),
             page_size,
             events: options.events,
             pending_requests: RefCell::new(Vec::new()),
@@ -769,7 +877,8 @@ impl PeerClient {
         if self.disposed.get() {
             return Err(client_error("The Peer client was disposed."));
         }
-        self.crypto_queue_depth.set(self.crypto_queue_depth.get() + 1);
+        self.crypto_queue_depth
+            .set(self.crypto_queue_depth.get() + 1);
         let result = async {
             let _guard = self.crypto_lock.lock().await;
             self.prepare_route().await?;
@@ -777,7 +886,8 @@ impl PeerClient {
             operation().await
         }
         .await;
-        self.crypto_queue_depth.set(self.crypto_queue_depth.get() - 1);
+        self.crypto_queue_depth
+            .set(self.crypto_queue_depth.get() - 1);
         result
     }
 
@@ -806,16 +916,21 @@ impl PeerClient {
             .finalize_prepared_operation(&prepared.message_id, &prepared.kind)
     }
 
-    fn decode_prepared_record(&self, prepared: &PeerCryptoPreparedOperation) -> Result<DecodedPreparedRecord> {
+    fn decode_prepared_record(
+        &self,
+        prepared: &PeerCryptoPreparedOperation,
+    ) -> Result<DecodedPreparedRecord> {
         let bytes = b64u_decode(&prepared.application_record, 4 * 1024 * 1024)
             .map_err(|_| store_error("A prepared Peer operation record is malformed."))?;
-        let value = json_decode(&bytes).filter(|v| v.is_object()).ok_or_else(|| {
-            store_error("A prepared Peer operation record is malformed.")
-        })?;
+        let value = json_decode(&bytes)
+            .filter(|v| v.is_object())
+            .ok_or_else(|| store_error("A prepared Peer operation record is malformed."))?;
         if value.get("version").and_then(Value::as_u64) != Some(PEER_CLIENT_STORE_RECORD_VERSION)
             || value.get("messageId").and_then(Value::as_str) != Some(prepared.message_id.as_str())
         {
-            return Err(store_error("A prepared Peer operation does not match its message id."));
+            return Err(store_error(
+                "A prepared Peer operation does not match its message id.",
+            ));
         }
         if prepared.kind == "send" {
             let entry: StoredOutboxEntry = serde_json::from_value(value.clone())
@@ -841,12 +956,18 @@ impl PeerClient {
         if let Some(meta) = self.meta_cache.borrow().as_ref() {
             return Ok(meta.clone());
         }
-        let meta = self.store.load_meta()?.unwrap_or_else(empty_peer_client_meta);
+        let meta = self
+            .store
+            .load_meta()?
+            .unwrap_or_else(empty_peer_client_meta);
         *self.meta_cache.borrow_mut() = Some(meta.clone());
         Ok(meta)
     }
 
-    async fn save_meta_patch(&self, patch: impl FnOnce(&mut PeerClientMeta)) -> Result<PeerClientMeta> {
+    async fn save_meta_patch(
+        &self,
+        patch: impl FnOnce(&mut PeerClientMeta),
+    ) -> Result<PeerClientMeta> {
         let mut meta = self.meta().await?;
         patch(&mut meta);
         meta.version = PEER_CLIENT_STORE_RECORD_VERSION;
@@ -871,18 +992,26 @@ impl PeerClient {
         })));
         self.pending_requests.borrow_mut().push(pending.clone());
         if self.transport.send(message).await.is_err() {
-            self.remove_pending(&pending, Err(transport_error(
+            self.remove_pending(
+                &pending,
+                Err(transport_error(
+                    "The session channel could not carry a Peer control request.",
+                )),
+            );
+            return Err(transport_error(
                 "The session channel could not carry a Peer control request.",
-            )));
-            return Err(transport_error("The session channel could not carry a Peer control request."));
+            ));
         }
-        rx.await.map_err(|_| client_error("The Peer client was disposed."))?
+        rx.await
+            .map_err(|_| client_error("The Peer client was disposed."))?
     }
 
     fn remove_pending(&self, pending: &Rc<RefCell<Option<PendingRequest>>>, result: Result<Value>) {
         if let Some(request) = pending.borrow_mut().take() {
-            self.pending_requests.borrow_mut().retain(|p| !Rc::ptr_eq(p, pending));
-            let _ = request.sender.send(result.map_err(|e| e));
+            self.pending_requests
+                .borrow_mut()
+                .retain(|p| !Rc::ptr_eq(p, pending));
+            let _ = request.sender.send(result);
         }
     }
 
@@ -897,15 +1026,23 @@ impl PeerClient {
         };
         match message.get("kind").and_then(Value::as_str).unwrap_or("") {
             "peer-presence" => {
-                let Some(presence) = parse_peer_presence(&message) else { return };
+                let Some(presence) = parse_peer_presence(&message) else {
+                    return;
+                };
                 if presence.tenant_id != self.route.tenant_id
                     || presence.route_id != self.route.route_id
                     || presence.device_id != self.route.device_id
                 {
                     return;
                 }
-                let prior = self.presence.borrow().get(&presence.peer_device_id).cloned();
-                self.presence.borrow_mut().insert(presence.peer_device_id.clone(), presence.clone());
+                let prior = self
+                    .presence
+                    .borrow()
+                    .get(&presence.peer_device_id)
+                    .cloned();
+                self.presence
+                    .borrow_mut()
+                    .insert(presence.peer_device_id.clone(), presence.clone());
                 self.emit(PeerClientEvent::PeerPresence(presence.clone()));
                 if presence.state == "reachable"
                     && (prior.as_ref().map(|p| p.state.as_str()) != Some("reachable")
@@ -921,7 +1058,9 @@ impl PeerClient {
                 }
             }
             "peer-delivery-ack" => {
-                let Some(ack) = parse_peer_delivery_ack(&message) else { return };
+                let Some(ack) = parse_peer_delivery_ack(&message) else {
+                    return;
+                };
                 let this = Rc::clone(self);
                 tokio::task::spawn_local(async move {
                     if let Err(e) = this.apply_delivery_ack(&ack).await {
@@ -930,7 +1069,9 @@ impl PeerClient {
                 });
             }
             "peer-forwarded" => {
-                let Some(forwarded) = parse_peer_forwarded(&message) else { return };
+                let Some(forwarded) = parse_peer_forwarded(&message) else {
+                    return;
+                };
                 let this = Rc::clone(self);
                 tokio::task::spawn_local(async move {
                     if let Err(e) = this.apply_forwarded(&forwarded).await {
@@ -939,7 +1080,9 @@ impl PeerClient {
                 });
             }
             "peer-send" => {
-                let Some(send) = parse_peer_send(&message) else { return };
+                let Some(send) = parse_peer_send(&message) else {
+                    return;
+                };
                 self.admit_receive(send);
             }
             _ => {
@@ -974,9 +1117,12 @@ impl PeerClient {
         }
         let pendings: Vec<_> = self.pending_requests.borrow().iter().cloned().collect();
         for pending in pendings {
-            self.remove_pending(&pending, Err(transport_error(
-                "The admitted transport was lost before its Peer control response.",
-            )));
+            self.remove_pending(
+                &pending,
+                Err(transport_error(
+                    "The admitted transport was lost before its Peer control response.",
+                )),
+            );
         }
     }
 
@@ -994,9 +1140,12 @@ impl PeerClient {
         *self.dispatch_handler.borrow_mut() = None;
         let pendings: Vec<_> = self.pending_requests.borrow().iter().cloned().collect();
         for pending in pendings {
-            self.remove_pending(&pending, Err(client_error(
-                "The Peer client was disposed while a control request was pending.",
-            )));
+            self.remove_pending(
+                &pending,
+                Err(client_error(
+                    "The Peer client was disposed while a control request was pending.",
+                )),
+            );
         }
         let _ = self.store_lock.lock().await;
         let _ = self.crypto_lock.lock().await;
@@ -1008,7 +1157,8 @@ impl PeerClient {
         }
         self.dispatch_retry_requested.set(false);
         self.dispatch_retry_waiting_for_active.set(false);
-        self.dispatch_retry_delay_ms.set(FORWARD_RETRY_INITIAL_DELAY_MS);
+        self.dispatch_retry_delay_ms
+            .set(FORWARD_RETRY_INITIAL_DELAY_MS);
         self.dispatch_retry_after_sequence.set(0);
     }
 
@@ -1056,7 +1206,8 @@ impl PeerClient {
                 this.schedule_dispatch_retry();
                 return;
             }
-            this.dispatch_retry_delay_ms.set(FORWARD_RETRY_INITIAL_DELAY_MS);
+            this.dispatch_retry_delay_ms
+                .set(FORWARD_RETRY_INITIAL_DELAY_MS);
             this.dispatch_retry_after_sequence.set(0);
         });
         *self.dispatch_retry.borrow_mut() = Some(timer);
@@ -1112,7 +1263,8 @@ impl PeerClient {
         if self.crypto_queue_depth.get() >= CLIENT_RECEIVE_WINDOW {
             self.emit(PeerClientEvent::Error {
                 code: "peer_client_backpressured".to_string(),
-                detail: "The bounded local receive window is full; sender retains its ciphertext.".to_string(),
+                detail: "The bounded local receive window is full; sender retains its ciphertext."
+                    .to_string(),
             });
             return;
         }
@@ -1121,7 +1273,8 @@ impl PeerClient {
             let received = {
                 let inner = Rc::clone(&this);
                 let send_wire = send.clone();
-                this.with_crypto(async move || inner.receive_send(&send_wire).await).await
+                this.with_crypto(async move || inner.receive_send(&send_wire).await)
+                    .await
             };
             match received {
                 Ok(Some(entry)) => this.replay_inbox_entry(entry, &send).await,
@@ -1153,7 +1306,10 @@ impl PeerClient {
             PeerInboxLookup::New => {}
         }
 
-        let Ok(ciphertext) = b64u_decode(&send.envelope.ciphertext, wire::MAX_ENVELOPE_BYTES * 4 / 3 + 4) else {
+        let Ok(ciphertext) = b64u_decode(
+            &send.envelope.ciphertext,
+            wire::MAX_ENVELOPE_BYTES * 4 / 3 + 4,
+        ) else {
             return Ok(None);
         };
         let raw_envelope = json_decode(&ciphertext);
@@ -1162,14 +1318,21 @@ impl PeerClient {
             return Ok(None);
         };
 
-        let (descriptor, identity_key) = self.paired_signal_identity(&send.sender_device_id).await?;
-        if descriptor.peer_id != parsed.sender_peer_id || parsed.sender_device_id != descriptor.signal_device_id {
+        let (descriptor, identity_key) =
+            self.paired_signal_identity(&send.sender_device_id).await?;
+        if descriptor.peer_id != parsed.sender_peer_id
+            || parsed.sender_device_id != descriptor.signal_device_id
+        {
             self.emit(PeerClientEvent::RequiresRePair {
                 peer_id: descriptor.peer_id.clone(),
                 source: "inbound".to_string(),
-                detail: "The encrypted sender does not match the pinned pairing identity.".to_string(),
+                detail: "The encrypted sender does not match the pinned pairing identity."
+                    .to_string(),
             });
-            return Err(crypto_error("peer_identity_changed", "The encrypted sender does not match the pinned pairing identity."));
+            return Err(crypto_error(
+                "peer_identity_changed",
+                "The encrypted sender does not match the pinned pairing identity.",
+            ));
         }
         let meta = self.meta().await?;
         if let Some(bound) = meta.peers.get(&send.sender_device_id) {
@@ -1177,9 +1340,13 @@ impl PeerClient {
                 self.emit(PeerClientEvent::RequiresRePair {
                     peer_id: descriptor.peer_id.clone(),
                     source: "inbound".to_string(),
-                    detail: "The route device now resolves to a different pinned crypto peer.".to_string(),
+                    detail: "The route device now resolves to a different pinned crypto peer."
+                        .to_string(),
                 });
-                return Err(crypto_error("peer_identity_changed", "The route device now resolves to a different pinned crypto peer."));
+                return Err(crypto_error(
+                    "peer_identity_changed",
+                    "The route device now resolves to a different pinned crypto peer.",
+                ));
             }
         }
 
@@ -1193,12 +1360,9 @@ impl PeerClient {
         let plaintext: Vec<u8> = {
             let decrypt = async {
                 if parsed.message_type == PeerEnvelopeMessageType::PreKey {
-                    let (_, plaintext) = PeerSession::accept(
-                        self.identity.clone(),
-                        overlay.store.clone(),
-                        &parsed,
-                    )
-                    .await?;
+                    let (_, plaintext) =
+                        PeerSession::accept(self.identity.clone(), overlay.store.clone(), &parsed)
+                            .await?;
                     Ok(plaintext)
                 } else {
                     let mut session = PeerSession::resume(
@@ -1218,10 +1382,11 @@ impl PeerClient {
                     // A Signal duplicate under a new transport tuple is not
                     // durable evidence; record it without a receipt.
                     if error.code == "peer_duplicate_message" {
-                        let sequence = self.store.allocate_inbox_sequence(&PeerClientRouteScope {
-                            tenant_id: self.route.tenant_id.clone(),
-                            route_id: self.route.route_id.clone(),
-                        })?;
+                        let sequence =
+                            self.store.allocate_inbox_sequence(&PeerClientRouteScope {
+                                tenant_id: self.route.tenant_id.clone(),
+                                route_id: self.route.route_id.clone(),
+                            })?;
                         let skipped = self.inbox.create_entry(NewInboxEntry {
                             identity: identity.clone(),
                             sequence,
@@ -1259,11 +1424,14 @@ impl PeerClient {
             message_id: send.message_id.clone(),
             mutations: mutations_to_json(&overlay.mutations()),
             application_record: b64u_encode(
-                &serde_json::to_vec(&entry).map_err(|_| store_error("The inbox record could not be encoded."))?,
+                &serde_json::to_vec(&entry)
+                    .map_err(|_| store_error("The inbox record could not be encoded."))?,
             ),
             prepared_at: iso_now(),
         };
-        let record_bytes = serde_json::to_vec(&entry).map_err(|_| store_error("The inbox record could not be encoded."))?.len();
+        let record_bytes = serde_json::to_vec(&entry)
+            .map_err(|_| store_error("The inbox record could not be encoded."))?
+            .len();
         self.store.assert_available_capacity(record_bytes + 4_096)?;
         self.crypto.borrow().prepare_operation(&prepared)?;
         self.recover_prepared_operation().await?;
@@ -1281,14 +1449,20 @@ impl PeerClient {
         }
     }
 
-    async fn create_and_forward_ack(self: &Rc<Self>, entry: &StoredInboxEntry, send: &PeerSend) -> Result<()> {
+    async fn create_and_forward_ack(
+        self: &Rc<Self>,
+        entry: &StoredInboxEntry,
+        send: &PeerSend,
+    ) -> Result<()> {
         let key = tuple_key(&entry.identity);
         if let Some(active) = self.acknowledging.borrow().get(&key) {
             active.set(true);
             return Ok(());
         }
         let state = Rc::new(Cell::new(false));
-        self.acknowledging.borrow_mut().insert(key.clone(), state.clone());
+        self.acknowledging
+            .borrow_mut()
+            .insert(key.clone(), state.clone());
         let result: Result<()> = async {
             let mut attempts = 0;
             loop {
@@ -1300,7 +1474,11 @@ impl PeerClient {
                 }
             }
             if state.get() {
-                self.schedule_forward_retry(PEER_KIND_DELIVERY_ACK, entry.identity.clone(), entry.identity.sender_device_id.clone());
+                self.schedule_forward_retry(
+                    PEER_KIND_DELIVERY_ACK,
+                    entry.identity.clone(),
+                    entry.identity.sender_device_id.clone(),
+                );
             }
             Ok(())
         }
@@ -1309,7 +1487,11 @@ impl PeerClient {
         result
     }
 
-    async fn forward_stored_ack(self: &Rc<Self>, entry: &StoredInboxEntry, send: &PeerSend) -> Result<()> {
+    async fn forward_stored_ack(
+        self: &Rc<Self>,
+        entry: &StoredInboxEntry,
+        send: &PeerSend,
+    ) -> Result<()> {
         let result: Result<()> = async {
             let Some(current) = self.inbox.entry(&entry.identity)? else {
                 return Ok(());
@@ -1325,7 +1507,8 @@ impl PeerClient {
                         }
                     }
                 }
-                if let Some(retry) = self.forward_retries.borrow().get(&key).cloned() {
+                let retry = self.forward_retries.borrow().get(&key).cloned();
+                if let Some(retry) = retry {
                     retry.borrow_mut().wait_for_presence = false;
                     return self.retry_forward(&retry).await;
                 }
@@ -1335,7 +1518,9 @@ impl PeerClient {
                 return Ok(());
             }
             let Some(signing_input) = peer_delivery_ack_signing_input_for_send(send) else {
-                return Err(client_error("The committed send cannot produce a signed delivery receipt."));
+                return Err(client_error(
+                    "The committed send cannot produce a signed delivery receipt.",
+                ));
             };
             let signature = b64u_encode(&sign_peer_identity_message(
                 &self.identity,
@@ -1350,7 +1535,9 @@ impl PeerClient {
                 ciphertext_digest: signing_input.ciphertext_digest,
                 signature,
             };
-            let saved = self.with_store(|| self.inbox.mark_delivery_ack(&current.identity, &ack)).await?;
+            let saved = self
+                .with_store(|| self.inbox.mark_delivery_ack(&current.identity, &ack))
+                .await?;
             if let Some(ack) = saved.and_then(|s| s.delivery_ack) {
                 self.send_ack(&ack).await?;
             }
@@ -1397,7 +1584,10 @@ impl PeerClient {
             recipient_device_id: ack.recipient_device_id.clone(),
             message_id: ack.message_id.clone(),
         };
-        let Some(entry) = self.with_store(|| self.outbox.entry_for_identity(&identity)).await? else {
+        let Some(entry) = self
+            .with_store(|| self.outbox.entry_for_identity(&identity))
+            .await?
+        else {
             return Ok(());
         };
         if entry.state == "conflict" {
@@ -1418,16 +1608,27 @@ impl PeerClient {
             });
             return Ok(());
         }
-        let (descriptor, _) = self.paired_signal_identity(&ack.recipient_device_id).await?;
-        let binding = self.crypto.borrow().load_peer_binding(&descriptor.peer_id)?;
+        let (descriptor, _) = self
+            .paired_signal_identity(&ack.recipient_device_id)
+            .await?;
+        let binding = self
+            .crypto
+            .borrow()
+            .load_peer_binding(&descriptor.peer_id)?;
         let pinned_identity_key = binding
             .as_ref()
             .filter(|b| b.state == "active")
             .and_then(|b| b64u_decode(&b.identity_key, 512).ok());
         let paired_identity_key = b64u_decode(&descriptor.identity_key, 512).ok();
-        let signature_bytes = b64u_decode(&ack.signature, 128).ok()
+        let signature_bytes = b64u_decode(&ack.signature, 128)
+            .ok()
             .filter(|sig| sig.len() == 64);
-        let valid = match (&binding, &pinned_identity_key, &paired_identity_key, &signature_bytes) {
+        let valid = match (
+            &binding,
+            &pinned_identity_key,
+            &paired_identity_key,
+            &signature_bytes,
+        ) {
             (Some(binding), Some(pinned), Some(paired), Some(sig))
                 if binding.state == "active" && pinned == paired =>
             {
@@ -1450,11 +1651,16 @@ impl PeerClient {
         if !valid {
             self.emit(PeerClientEvent::Error {
                 code: "peer_client_invalid_delivery_ack".to_string(),
-                detail: "A receipt signature did not match the active pairing-pinned Signal identity.".to_string(),
+                detail:
+                    "A receipt signature did not match the active pairing-pinned Signal identity."
+                        .to_string(),
             });
             return Ok(());
         }
-        if let Some(next) = self.with_store(|| self.outbox.apply_delivery_ack(&identity, ack)).await? {
+        if let Some(next) = self
+            .with_store(|| self.outbox.apply_delivery_ack(&identity, ack))
+            .await?
+        {
             self.clear_forward_retry(PEER_KIND_SEND, &identity);
             self.emit_send(&next);
             let this = Rc::clone(self);
@@ -1476,8 +1682,12 @@ impl PeerClient {
             return Ok(());
         }
         if forwarded.request_kind == PEER_KIND_SEND {
-            let identity = self.outbox.identity(&forwarded.message_id, &forwarded.target_device_id)?;
-            let entry = self.with_store(|| self.outbox.note_forwarded(&identity, forwarded)).await?;
+            let identity = self
+                .outbox
+                .identity(&forwarded.message_id, &forwarded.target_device_id)?;
+            let entry = self
+                .with_store(|| self.outbox.note_forwarded(&identity, forwarded))
+                .await?;
             if let Some(entry) = &entry {
                 self.emit_send(entry);
             }
@@ -1497,7 +1707,11 @@ impl PeerClient {
                 return Ok(());
             }
             if forwarded.outcome == "forwarded" || Self::is_retryable_forward(forwarded) {
-                self.schedule_forward_retry(PEER_KIND_SEND, identity, forwarded.target_device_id.clone());
+                self.schedule_forward_retry(
+                    PEER_KIND_SEND,
+                    identity,
+                    forwarded.target_device_id.clone(),
+                );
             } else {
                 self.clear_forward_retry(PEER_KIND_SEND, &identity);
             }
@@ -1526,12 +1740,16 @@ impl PeerClient {
         }
         match forwarded.outcome.as_str() {
             "forwarded" => self.clear_forward_retry(PEER_KIND_DELIVERY_ACK, &identity),
-            "endpoint_unreachable" => {
-                self.wait_for_peer_presence(PEER_KIND_DELIVERY_ACK, &identity, &forwarded.target_device_id)
-            }
-            _ if Self::is_retryable_forward(forwarded) => {
-                self.schedule_forward_retry(PEER_KIND_DELIVERY_ACK, identity, forwarded.target_device_id.clone())
-            }
+            "endpoint_unreachable" => self.wait_for_peer_presence(
+                PEER_KIND_DELIVERY_ACK,
+                &identity,
+                &forwarded.target_device_id,
+            ),
+            _ if Self::is_retryable_forward(forwarded) => self.schedule_forward_retry(
+                PEER_KIND_DELIVERY_ACK,
+                identity,
+                forwarded.target_device_id.clone(),
+            ),
             _ => self.clear_forward_retry(PEER_KIND_DELIVERY_ACK, &identity),
         }
         Ok(())
@@ -1540,12 +1758,21 @@ impl PeerClient {
     fn is_retryable_forward(forwarded: &PeerForwarded) -> bool {
         forwarded.outcome == "backpressured"
             || (forwarded.outcome == "refused"
-                && matches!(forwarded.refusal.as_deref(), Some("authority_stale") | Some("rate_limited")))
+                && matches!(
+                    forwarded.refusal.as_deref(),
+                    Some("authority_stale") | Some("rate_limited")
+                ))
     }
 
     fn forward_retry_key(&self, kind: &str, identity: &PeerMessageIdentity) -> String {
-        json!([kind, identity.tenant_id, identity.route_id, identity.sender_device_id,
-               identity.recipient_device_id, identity.message_id])
+        json!([
+            kind,
+            identity.tenant_id,
+            identity.route_id,
+            identity.sender_device_id,
+            identity.recipient_device_id,
+            identity.message_id
+        ])
         .to_string()
     }
 
@@ -1558,7 +1785,12 @@ impl PeerClient {
         }
     }
 
-    fn retry_for(&self, kind: &'static str, identity: &PeerMessageIdentity, peer_device_id: &str) -> Rc<RefCell<ForwardRetry>> {
+    fn retry_for(
+        &self,
+        kind: &'static str,
+        identity: &PeerMessageIdentity,
+        peer_device_id: &str,
+    ) -> Rc<RefCell<ForwardRetry>> {
         let key = self.forward_retry_key(kind, identity);
         if let Some(retry) = self.forward_retries.borrow().get(&key) {
             return retry.clone();
@@ -1576,7 +1808,12 @@ impl PeerClient {
         retry
     }
 
-    fn schedule_forward_retry(self: &Rc<Self>, kind: &'static str, identity: PeerMessageIdentity, peer_device_id: String) {
+    fn schedule_forward_retry(
+        self: &Rc<Self>,
+        kind: &'static str,
+        identity: PeerMessageIdentity,
+        peer_device_id: String,
+    ) {
         if self.disposed.get() {
             return;
         }
@@ -1585,7 +1822,11 @@ impl PeerClient {
         if retry.borrow().timer.is_some() {
             return;
         }
-        if self.presence(&peer_device_id).map(|p| p.state != "reachable").unwrap_or(true) {
+        if self
+            .presence(&peer_device_id)
+            .map(|p| p.state != "reachable")
+            .unwrap_or(true)
+        {
             retry.borrow_mut().wait_for_presence = true;
             return;
         }
@@ -1599,14 +1840,24 @@ impl PeerClient {
                 let mut r = retry_clone.borrow_mut();
                 r.timer = None;
             }
-            if this.forward_retries.borrow().get(&key).map(|r| Rc::ptr_eq(r, &retry_clone)) != Some(true) {
+            if this
+                .forward_retries
+                .borrow()
+                .get(&key)
+                .map(|r| Rc::ptr_eq(r, &retry_clone))
+                != Some(true)
+            {
                 return;
             }
             if this.disposed.get() {
                 this.clear_forward_retry(kind, &retry_clone.borrow().identity.clone());
                 return;
             }
-            if this.presence(&retry_clone.borrow().peer_device_id).map(|p| p.state != "reachable").unwrap_or(true) {
+            if this
+                .presence(&retry_clone.borrow().peer_device_id)
+                .map(|p| p.state != "reachable")
+                .unwrap_or(true)
+            {
                 retry_clone.borrow_mut().wait_for_presence = true;
                 return;
             }
@@ -1616,7 +1867,12 @@ impl PeerClient {
             }
             if let Err(e) = this.retry_forward(&retry_clone).await {
                 this.emit_error(&e);
-                let still = this.forward_retries.borrow().get(&key).map(|r| Rc::ptr_eq(r, &retry_clone)) == Some(true)
+                let still = this
+                    .forward_retries
+                    .borrow()
+                    .get(&key)
+                    .map(|r| Rc::ptr_eq(r, &retry_clone))
+                    == Some(true)
                     && retry_clone.borrow().timer.is_none();
                 if still {
                     let identity = retry_clone.borrow().identity.clone();
@@ -1628,7 +1884,12 @@ impl PeerClient {
         retry.borrow_mut().timer = Some(timer);
     }
 
-    fn wait_for_peer_presence(&self, kind: &'static str, identity: &PeerMessageIdentity, peer_device_id: &str) {
+    fn wait_for_peer_presence(
+        &self,
+        kind: &'static str,
+        identity: &PeerMessageIdentity,
+        peer_device_id: &str,
+    ) {
         if self.disposed.get() {
             return;
         }
@@ -1646,12 +1907,21 @@ impl PeerClient {
             (r.kind, r.identity.clone(), r.peer_device_id.clone())
         };
         let key = self.forward_retry_key(kind, &identity);
-        if self.forward_retries.borrow().get(&key).map(|r| Rc::ptr_eq(r, retry)) != Some(true)
+        if self
+            .forward_retries
+            .borrow()
+            .get(&key)
+            .map(|r| Rc::ptr_eq(r, retry))
+            != Some(true)
             || retry.borrow().sending
         {
             return Ok(());
         }
-        if self.presence(&peer_device_id).map(|p| p.state != "reachable").unwrap_or(true) {
+        if self
+            .presence(&peer_device_id)
+            .map(|p| p.state != "reachable")
+            .unwrap_or(true)
+        {
             retry.borrow_mut().wait_for_presence = true;
             return Ok(());
         }
@@ -1659,7 +1929,9 @@ impl PeerClient {
         retry.borrow_mut().sending = true;
         let result: Result<()> = async {
             if kind == PEER_KIND_SEND {
-                let entry = self.with_store(|| self.outbox.entry_for_identity(&identity)).await?;
+                let entry = self
+                    .with_store(|| self.outbox.entry_for_identity(&identity))
+                    .await?;
                 let Some(entry) = entry else {
                     self.clear_forward_retry(kind, &identity);
                     return Ok(());
@@ -1668,7 +1940,13 @@ impl PeerClient {
                     self.clear_forward_retry(kind, &identity);
                     return Ok(());
                 }
-                if self.forward_retries.borrow().get(&key).map(|r| Rc::ptr_eq(r, retry)) != Some(true) {
+                if self
+                    .forward_retries
+                    .borrow()
+                    .get(&key)
+                    .map(|r| Rc::ptr_eq(r, retry))
+                    != Some(true)
+                {
                     return Ok(());
                 }
                 return self.forward_entry(&entry).await;
@@ -1679,7 +1957,12 @@ impl PeerClient {
                 return Ok(());
             };
             if self.disposed.get()
-                || self.forward_retries.borrow().get(&key).map(|r| Rc::ptr_eq(r, retry)) != Some(true)
+                || self
+                    .forward_retries
+                    .borrow()
+                    .get(&key)
+                    .map(|r| Rc::ptr_eq(r, retry))
+                    != Some(true)
             {
                 return Ok(());
             }
@@ -1723,7 +2006,9 @@ impl PeerClient {
             Some(dir) => dir.resolve_peer_identity(peer_device_id).await,
             None => None,
         }
-        .ok_or_else(|| client_error("The route device has no authenticated paired Signal identity."))?;
+        .ok_or_else(|| {
+            client_error("The route device has no authenticated paired Signal identity.")
+        })?;
         let peer_id = assert_peer_id(&descriptor.peer_id, "pairedIdentity.peerId")?;
         let expected = crate::wire::recovery::peer_id_for_route_device(
             &self.route.tenant_id,
@@ -1731,7 +2016,9 @@ impl PeerClient {
             peer_device_id,
         );
         if expected.as_deref() != Some(peer_id.as_str()) {
-            return Err(client_error("The pairing identity is not bound to this exact route device."));
+            return Err(client_error(
+                "The pairing identity is not bound to this exact route device.",
+            ));
         }
         let identity_key = b64u_decode(&descriptor.identity_key, 512)
             .map_err(|_| client_error("The paired Signal identity descriptor is malformed."))?;
@@ -1739,9 +2026,17 @@ impl PeerClient {
             || descriptor.registration_id < 1
             || descriptor.registration_id > 0x3fff
         {
-            return Err(client_error("The paired Signal identity descriptor is malformed."));
+            return Err(client_error(
+                "The paired Signal identity descriptor is malformed.",
+            ));
         }
-        Ok((PairedSignalIdentity { peer_id, ..descriptor }, identity_key))
+        Ok((
+            PairedSignalIdentity {
+                peer_id,
+                ..descriptor
+            },
+            identity_key,
+        ))
     }
 
     async fn remote_bundle(
@@ -1750,14 +2045,17 @@ impl PeerClient {
         descriptor: &PairedSignalIdentity,
     ) -> Result<Option<PeerPreKeyBundle>> {
         // Dedupe concurrent fetches per device.
-        if let Some(pending) = self.bundle_fetches.borrow().get(peer_device_id).cloned() {
+        let pending = self.bundle_fetches.borrow().get(peer_device_id).cloned();
+        if let Some(pending) = pending {
             let guard = pending.lock().await;
             if let Some(result) = guard.clone() {
                 return result.map(|(_, b)| Some(b));
             }
         }
         let cell = Rc::new(Mutex::new(None));
-        self.bundle_fetches.borrow_mut().insert(peer_device_id.to_string(), cell.clone());
+        self.bundle_fetches
+            .borrow_mut()
+            .insert(peer_device_id.to_string(), cell.clone());
         let result: Result<(PairedSignalIdentity, PeerPreKeyBundle)> = async {
             let response = self
                 .request(
@@ -1773,18 +2071,24 @@ impl PeerClient {
                         move |m| {
                             m.get("kind").and_then(Value::as_str) == Some("peer-bundle")
                                 && m.get("deviceId").and_then(Value::as_str) == Some(peer.as_str())
-                                && m.get("routeId").and_then(Value::as_str) == Some(route_id.as_str())
+                                && m.get("routeId").and_then(Value::as_str)
+                                    == Some(route_id.as_str())
                         }
                     },
                 )
                 .await?;
             let bundle_message = parse_peer_bundle(&response)
                 .filter(|b| b.device_id == peer_device_id)
-                .ok_or_else(|| transport_error("The peer bundle response is malformed or out of route scope."))?;
+                .ok_or_else(|| {
+                    transport_error("The peer bundle response is malformed or out of route scope.")
+                })?;
             if bundle_message.state == "refused" {
                 return Err(entry_error(
                     "peer_client_bundle_unavailable",
-                    &format!("The bundle was refused: {}.", bundle_message.refusal.unwrap_or_default()),
+                    format!(
+                        "The bundle was refused: {}.",
+                        bundle_message.refusal.unwrap_or_default()
+                    ),
                 ));
             }
             if bundle_message.state != "available" || bundle_message.bundle.is_none() {
@@ -1796,7 +2100,8 @@ impl PeerClient {
             let publication = bundle_message.bundle.clone().unwrap();
             let bytes = b64u_decode(&publication.material, wire::MAX_BUNDLE_BYTES * 4 / 3 + 8)
                 .map_err(|_| transport_error("The peer bundle material cannot be decoded."))?;
-            let json = json_decode(&bytes).ok_or_else(|| transport_error("The peer bundle material is malformed."))?;
+            let json = json_decode(&bytes)
+                .ok_or_else(|| transport_error("The peer bundle material is malformed."))?;
             let bundle = PeerPreKeyBundle::from_json(&json)
                 .map_err(|_| transport_error("The peer bundle material is malformed."))?;
             if bundle.peer_id != descriptor.peer_id
@@ -1807,9 +2112,13 @@ impl PeerClient {
                 self.emit(PeerClientEvent::RequiresRePair {
                     peer_id: descriptor.peer_id.clone(),
                     source: "send".to_string(),
-                    detail: "The bundle differs from the authenticated pairing identity.".to_string(),
+                    detail: "The bundle differs from the authenticated pairing identity."
+                        .to_string(),
                 });
-                return Err(crypto_error("peer_identity_changed", "The fetched prekey bundle does not match the pairing identity."));
+                return Err(crypto_error(
+                    "peer_identity_changed",
+                    "The fetched prekey bundle does not match the pairing identity.",
+                ));
             }
             let observation = StoredBundleObservation {
                 bundle_id: publication.bundle_id.clone(),
@@ -1818,8 +2127,10 @@ impl PeerClient {
                 signed_prekey_id: Some(bundle.signed_pre_key_id),
             };
             self.save_meta_patch(|meta| {
-                meta.peers.insert(peer_device_id.to_string(), descriptor.peer_id.clone());
-                meta.bundle_observations.insert(peer_device_id.to_string(), observation);
+                meta.peers
+                    .insert(peer_device_id.to_string(), descriptor.peer_id.clone());
+                meta.bundle_observations
+                    .insert(peer_device_id.to_string(), observation);
             })
             .await?;
             Ok((descriptor.clone(), bundle))
@@ -1842,9 +2153,13 @@ impl PeerClient {
                 self.emit(PeerClientEvent::RequiresRePair {
                     peer_id: descriptor.peer_id.clone(),
                     source: "send".to_string(),
-                    detail: "The paired device resolves to a different retained Signal identity.".to_string(),
+                    detail: "The paired device resolves to a different retained Signal identity."
+                        .to_string(),
                 });
-                return Err(crypto_error("peer_identity_changed", "The route's authenticated Signal identity changed."));
+                return Err(crypto_error(
+                    "peer_identity_changed",
+                    "The route's authenticated Signal identity changed.",
+                ));
             }
         }
         pin_peer_identity(
@@ -1853,18 +2168,28 @@ impl PeerClient {
             descriptor.signal_device_id,
             &identity_key,
         )?;
-        if let Some(binding) = self.crypto.borrow().load_peer_binding(&descriptor.peer_id)? {
+        if let Some(binding) = self
+            .crypto
+            .borrow()
+            .load_peer_binding(&descriptor.peer_id)?
+        {
             if binding.state != "active" {
                 self.emit(PeerClientEvent::RequiresRePair {
                     peer_id: descriptor.peer_id.clone(),
                     source: "send".to_string(),
                     detail: "The pinned peer identity is blocked.".to_string(),
                 });
-                return Err(crypto_error("peer_identity_changed", "The pinned peer identity is blocked."));
+                return Err(crypto_error(
+                    "peer_identity_changed",
+                    "The pinned peer identity is blocked.",
+                ));
             }
         }
         let observation = meta.bundle_observations.get(peer_device_id).cloned();
-        let address = super::store::peer_session_address_key(&descriptor.peer_id, descriptor.signal_device_id);
+        let address = super::store::peer_session_address_key(
+            &descriptor.peer_id,
+            descriptor.signal_device_id,
+        );
         if self.crypto.borrow().load_session(&address)?.is_some() {
             let session = PeerSession::resume(
                 self.identity.clone(),
@@ -1876,10 +2201,18 @@ impl PeerClient {
             return Ok((session, descriptor.peer_id, observation));
         }
         let Some(bundle) = self.remote_bundle(peer_device_id, &descriptor).await? else {
-            return Err(entry_error("peer_client_bundle_unavailable", "The prekey bundle could not be decoded."));
+            return Err(entry_error(
+                "peer_client_bundle_unavailable",
+                "The prekey bundle could not be decoded.",
+            ));
         };
         let session = PeerSession::initiate(self.identity.clone(), local_store, &bundle).await?;
-        let observation = self.meta().await?.bundle_observations.get(peer_device_id).cloned();
+        let observation = self
+            .meta()
+            .await?
+            .bundle_observations
+            .get(peer_device_id)
+            .cloned();
         Ok((session, descriptor.peer_id, observation))
     }
 
@@ -1901,8 +2234,10 @@ impl PeerClient {
                 recipient_bundle_id: observation
                     .map(|o| o.bundle_id.clone())
                     .unwrap_or_else(|| "unpublished".to_string()),
-                prekey_id: observation.and_then(|o| o.one_time_pre_key_id.map(|id| format!("opk.{id}"))),
-                signed_prekey_id: observation.and_then(|o| o.signed_prekey_id.map(|id| format!("spk.{id}"))),
+                prekey_id: observation
+                    .and_then(|o| o.one_time_pre_key_id.map(|id| format!("opk.{id}"))),
+                signed_prekey_id: observation
+                    .and_then(|o| o.signed_prekey_id.map(|id| format!("spk.{id}"))),
                 base_key_id: None,
             },
             ciphertext: b64u_encode(&envelope.serialize()?),
@@ -1921,7 +2256,8 @@ impl PeerClient {
             format: self.wire_profile.clone(),
             material: None,
         };
-        self.save_meta_patch(|m| m.local_bundle = Some(bundle.clone())).await?;
+        self.save_meta_patch(|m| m.local_bundle = Some(bundle.clone()))
+            .await?;
         Ok(bundle)
     }
 
@@ -1941,7 +2277,9 @@ impl PeerClient {
             return Err(client_error("A device cannot send to itself."));
         }
         if plaintext.is_empty() || plaintext.len() > PEER_CLIENT_MAX_PLAINTEXT_BYTES {
-            return Err(client_error("The Peer plaintext is empty or exceeds the supported encoded size."));
+            return Err(client_error(
+                "The Peer plaintext is empty or exceeds the supported encoded size.",
+            ));
         }
         let message_id = match message_id {
             Some(id) => assert_opaque_id(&id, "messageId")?,
@@ -1950,7 +2288,9 @@ impl PeerClient {
         let identity = self.outbox.identity(&message_id, &recipient)?;
         if let Some(existing) = self.outbox.entry_for_identity(&identity)? {
             if existing.state == "conflict" {
-                return Err(conflict_error("This message identity is already conflicted."));
+                return Err(conflict_error(
+                    "This message identity is already conflicted.",
+                ));
             }
             if existing.state == "pending"
                 && !self
@@ -1960,7 +2300,10 @@ impl PeerClient {
             {
                 self.forward_entry(&existing).await?;
             }
-            return Ok(self.outbox.entry_for_identity(&identity)?.unwrap_or(existing));
+            return Ok(self
+                .outbox
+                .entry_for_identity(&identity)?
+                .unwrap_or(existing));
         }
 
         let entry = self
@@ -1976,16 +2319,19 @@ impl PeerClient {
                     // the same logical identity again.
                     if let Some(recovered) = this.outbox.entry_for_identity(&identity)? {
                         if recovered.state == "conflict" {
-                            return Err(conflict_error("This message identity is already conflicted."));
+                            return Err(conflict_error(
+                                "This message identity is already conflicted.",
+                            ));
                         }
                         return Ok(recovered);
                     }
                     let overlay = create_peer_crypto_transaction_overlay(this.crypto.clone());
-                    let (mut session, peer_id, observation) = this
-                        .session_for(&recipient, overlay.store.clone())
-                        .await?;
+                    let (mut session, peer_id, observation) =
+                        this.session_for(&recipient, overlay.store.clone()).await?;
                     let crypto_envelope = session.encrypt(&plaintext).await?;
-                    let envelope = this.wire_envelope(&crypto_envelope, observation.as_ref()).await?;
+                    let envelope = this
+                        .wire_envelope(&crypto_envelope, observation.as_ref())
+                        .await?;
                     let sequence = this.store.allocate_outbox_sequence(&PeerClientRouteScope {
                         tenant_id: this.route.tenant_id.clone(),
                         route_id: this.route.route_id.clone(),
@@ -1997,21 +2343,23 @@ impl PeerClient {
                         envelope,
                         sequence: Some(sequence),
                     })?;
-                    let prepared = PeerCryptoPreparedOperation {
-                        version: 1,
-                        kind: "send".to_string(),
-                        message_id: message_id.clone(),
-                        mutations: mutations_to_json(&overlay.mutations()),
-                        application_record: b64u_encode(
-                            &serde_json::to_vec(&entry)
-                                .map_err(|_| store_error("The outbox record could not be encoded."))?,
-                        ),
-                        prepared_at: iso_now(),
-                    };
+                    let prepared =
+                        PeerCryptoPreparedOperation {
+                            version: 1,
+                            kind: "send".to_string(),
+                            message_id: message_id.clone(),
+                            mutations: mutations_to_json(&overlay.mutations()),
+                            application_record: b64u_encode(&serde_json::to_vec(&entry).map_err(
+                                |_| store_error("The outbox record could not be encoded."),
+                            )?),
+                            prepared_at: iso_now(),
+                        };
                     this.crypto.borrow().prepare_operation(&prepared)?;
                     this.recover_prepared_operation().await?;
                     let Some(saved) = this.outbox.entry_for_identity(&identity)? else {
-                        return Err(store_error("The prepared ciphertext was not committed to the durable outbox."));
+                        return Err(store_error(
+                            "The prepared ciphertext was not committed to the durable outbox.",
+                        ));
                     };
                     this.emit_send(&saved);
                     Ok(saved)
@@ -2038,8 +2386,14 @@ impl PeerClient {
             }) {
                 return Ok(());
             }
-            let identity = self.outbox.identity(&entry.identity.message_id, &entry.identity.recipient_device_id)?;
-            let Some(updated) = self.with_store(|| self.outbox.mark_attempt(&identity, None)).await? else {
+            let identity = self.outbox.identity(
+                &entry.identity.message_id,
+                &entry.identity.recipient_device_id,
+            )?;
+            let Some(updated) = self
+                .with_store(|| self.outbox.mark_attempt(&identity, None))
+                .await?
+            else {
                 return Ok(());
             };
             if updated.state != "pending" || self.disposed.get() {
@@ -2055,9 +2409,17 @@ impl PeerClient {
             };
             // A relay-forwarded frame may still fail receiver admission or
             // durable storage; keep retrying until a signed ACK settles it.
-            self.schedule_forward_retry(PEER_KIND_SEND, updated.identity.clone(), updated.identity.recipient_device_id.clone());
+            self.schedule_forward_retry(
+                PEER_KIND_SEND,
+                updated.identity.clone(),
+                updated.identity.recipient_device_id.clone(),
+            );
             if let Err(error) = self.transport.send(create_peer_send(&send)).await {
-                self.schedule_forward_retry(PEER_KIND_SEND, identity, updated.identity.recipient_device_id.clone());
+                self.schedule_forward_retry(
+                    PEER_KIND_SEND,
+                    identity,
+                    updated.identity.recipient_device_id.clone(),
+                );
                 return Err(error);
             }
             Ok(())
@@ -2070,7 +2432,11 @@ impl PeerClient {
         Ok(())
     }
 
-    async fn drive_pending(self: &Rc<Self>, peer_device_id: Option<&str>, force: bool) -> Result<()> {
+    async fn drive_pending(
+        self: &Rc<Self>,
+        peer_device_id: Option<&str>,
+        force: bool,
+    ) -> Result<()> {
         let page = self.outbox.pending_page(0, CLIENT_RECEIVE_WINDOW)?;
         for entry in page.items {
             if let Some(peer) = peer_device_id {
@@ -2108,7 +2474,9 @@ impl PeerClient {
     async fn retry_acks_for_peer(self: &Rc<Self>, peer_device_id: Option<&str>) -> Result<()> {
         let mut after_sequence = 0u64;
         loop {
-            let page = self.inbox.pending_delivery_ack_page(after_sequence, self.page_size)?;
+            let page = self
+                .inbox
+                .pending_delivery_ack_page(after_sequence, self.page_size)?;
             for entry in page.items {
                 if entry.plaintext.is_none() || entry.delivery_ack.is_some() {
                     continue;
@@ -2159,7 +2527,9 @@ impl PeerClient {
         self.prepare_route().await?;
         let mut after_sequence = 0u64;
         loop {
-            let page = self.inbox.pending_dispatch_page(after_sequence, self.page_size)?;
+            let page = self
+                .inbox
+                .pending_dispatch_page(after_sequence, self.page_size)?;
             for entry in page.items {
                 self.dispatch_entry(entry).await?;
             }
@@ -2170,7 +2540,10 @@ impl PeerClient {
         }
     }
 
-    async fn dispatch_entry(self: &Rc<Self>, entry: StoredInboxEntry) -> Result<DispatchAttemptResult> {
+    async fn dispatch_entry(
+        self: &Rc<Self>,
+        entry: StoredInboxEntry,
+    ) -> Result<DispatchAttemptResult> {
         let handler = self.dispatch_handler.borrow().clone();
         let Some(handler) = handler else {
             return Ok(DispatchAttemptResult::NotAttempted);
@@ -2186,7 +2559,9 @@ impl PeerClient {
             self.dispatch_retry_waiting_for_active.set(true);
             return Ok(DispatchAttemptResult::NotAttempted);
         }
-        self.dispatching.borrow_mut().insert(key.clone(), Rc::new(RefCell::new(())));
+        self.dispatching
+            .borrow_mut()
+            .insert(key.clone(), Rc::new(RefCell::new(())));
         let result = self.dispatch_entry_once(&entry, handler).await;
         self.dispatching.borrow_mut().remove(&key);
         let result = match result {
@@ -2211,10 +2586,19 @@ impl PeerClient {
         snapshot: &StoredInboxEntry,
         handler: PeerDispatchHandler,
     ) -> Result<DispatchAttemptResult> {
-        let Some(entry) = self.with_store(|| self.inbox.entry(&snapshot.identity)).await? else {
+        let Some(entry) = self
+            .with_store(|| self.inbox.entry(&snapshot.identity))
+            .await?
+        else {
             return Ok(DispatchAttemptResult::Settled);
         };
-        if self.dispatch_handler.borrow().as_ref().map(|h| Rc::ptr_eq(h, &handler)) != Some(true) {
+        if self
+            .dispatch_handler
+            .borrow()
+            .as_ref()
+            .map(|h| Rc::ptr_eq(h, &handler))
+            != Some(true)
+        {
             return Ok(DispatchAttemptResult::NotAttempted);
         }
         if entry.dispatch != "pending" {
@@ -2247,7 +2631,8 @@ impl PeerClient {
                 Ok(DispatchAttemptResult::Deferred)
             }
             kind @ ("accepted_by_agent" | "rejected") => {
-                self.with_store(|| self.inbox.mark_dispatch(&entry.identity, kind)).await?;
+                self.with_store(|| self.inbox.mark_dispatch(&entry.identity, kind))
+                    .await?;
                 self.emit(PeerClientEvent::Inbound(message));
                 Ok(DispatchAttemptResult::Settled)
             }
@@ -2295,16 +2680,21 @@ impl PeerClient {
                         let bundle_id = local.bundle_id.clone();
                         move |m| {
                             m.get("kind").and_then(Value::as_str) == Some("peer-bundle-published")
-                                && m.get("routeId").and_then(Value::as_str) == Some(route_id.as_str())
-                                && m.get("deviceId").and_then(Value::as_str) == Some(device_id.as_str())
-                                && m.get("bundleId").and_then(Value::as_str) == Some(bundle_id.as_str())
+                                && m.get("routeId").and_then(Value::as_str)
+                                    == Some(route_id.as_str())
+                                && m.get("deviceId").and_then(Value::as_str)
+                                    == Some(device_id.as_str())
+                                && m.get("bundleId").and_then(Value::as_str)
+                                    == Some(bundle_id.as_str())
                         }
                     },
                 )
                 .await?;
             let published = parse_peer_bundle_published(&response)
                 .filter(|p| p.device_id == self.route.device_id && p.bundle_id == local.bundle_id)
-                .ok_or_else(|| transport_error("The prekey publish response is malformed or out of scope."))?;
+                .ok_or_else(|| {
+                    transport_error("The prekey publish response is malformed or out of scope.")
+                })?;
             if published.outcome == "refused" {
                 if published.refusal.as_deref() == Some("stale_revision") && !retried_stale {
                     retried_stale = true;
@@ -2312,11 +2702,17 @@ impl PeerClient {
                     continue;
                 }
                 self.emit(PeerClientEvent::BundleRefused {
-                    refusal: published.refusal.clone().unwrap_or_else(|| "authority_stale".to_string()),
+                    refusal: published
+                        .refusal
+                        .clone()
+                        .unwrap_or_else(|| "authority_stale".to_string()),
                 });
                 return Err(entry_error(
                     "peer_client_bundle_unavailable",
-                    &format!("The prekey bundle was refused: {}.", published.refusal.unwrap_or_default()),
+                    format!(
+                        "The prekey bundle was refused: {}.",
+                        published.refusal.unwrap_or_default()
+                    ),
                 ));
             }
             self.save_meta_patch(|meta| {
@@ -2334,7 +2730,11 @@ impl PeerClient {
                 revision: published.current_revision,
                 outcome: published.outcome.clone(),
             });
-            return Ok((local.bundle_id.clone(), published.current_revision, published.outcome));
+            return Ok((
+                local.bundle_id.clone(),
+                published.current_revision,
+                published.outcome,
+            ));
         }
     }
 
@@ -2359,7 +2759,12 @@ impl PeerClient {
     }
 
     /// Re-pairing: bump the trust generation and drop stale ratchet sessions.
-    pub fn repin_peer(&self, peer_id: &str, device_id: u32, new_identity_key: &[u8]) -> Result<PeerIdentityBinding> {
+    pub fn repin_peer(
+        &self,
+        peer_id: &str,
+        device_id: u32,
+        new_identity_key: &[u8],
+    ) -> Result<PeerIdentityBinding> {
         repin_peer_identity(&*self.crypto.borrow(), peer_id, device_id, new_identity_key)
     }
 
@@ -2388,7 +2793,11 @@ impl PeerClient {
     }
 
     pub async fn local_bundle_header(&self) -> Result<Option<(String, u64)>> {
-        Ok(self.meta().await?.local_bundle.map(|b| (b.bundle_id, b.revision)))
+        Ok(self
+            .meta()
+            .await?
+            .local_bundle
+            .map(|b| (b.bundle_id, b.revision)))
     }
 }
 

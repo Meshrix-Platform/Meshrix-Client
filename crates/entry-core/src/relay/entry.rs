@@ -17,14 +17,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::b64::b64u_encode;
 use crate::error::{entry_error, EntryError, Result};
-use crate::wire::recovery::{create_operation_query, parse_operation_status, recovery_message_kind};
+use crate::wire::recovery::{
+    create_operation_query, parse_operation_status, recovery_message_kind,
+};
 use crate::wire::session::RelayAdmission;
 
 use super::frame_io::{frame_io_default, FrameIoHandle};
 use super::inner_channel::{spawn_inner_channel, InnerChannelHandle, INNER_LINE_MAX_BYTES};
 use super::inner_tls::{inner_server_name, pinned_connector};
 use super::session::{PrivateRelaySession, SessionEvent, TransportPort};
-use super::transport::{WssRelayTransport, WsEvent, WsSink};
+use super::transport::{WsEvent, WsSink, WssRelayTransport};
 
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_OPERATION_QUERY_TIMEOUT_MS: u64 = 15_000;
@@ -68,7 +70,11 @@ pub struct EntrySessionOptions {
 }
 
 impl EntrySessionOptions {
-    pub fn forward(relay_session_url: impl Into<String>, admission: RelayAdmission, inner_tls: InnerTlsOptions) -> Self {
+    pub fn forward(
+        relay_session_url: impl Into<String>,
+        admission: RelayAdmission,
+        inner_tls: InnerTlsOptions,
+    ) -> Self {
         Self {
             relay_session_url: relay_session_url.into(),
             headers: Vec::new(),
@@ -97,7 +103,11 @@ pub enum EntrySessionEvent {
     /// Relay rejected the admission.
     Rejected { reason: String, retryable: bool },
     /// Endpoint route status changed.
-    RouteStatus { route_id: String, state: String, generation: u64 },
+    RouteStatus {
+        route_id: String,
+        state: String,
+        generation: u64,
+    },
     /// Relay session closed (peer close, transport drop or local close).
     Closed { reason: String },
     /// The inner TLS handshake or channel failed; the session is closing.
@@ -149,13 +159,27 @@ impl PeerLaneStub {
 
 enum Command {
     /// Transport reopen + session-reconnect + wait ready.
-    Reopen { revocation_revision: Option<u64>, reply: oneshot::Sender<Result<()>> },
-    Request { message: Value, reply: oneshot::Sender<Result<Value>> },
-    QueryOperation { operation_id: String, reply: oneshot::Sender<Result<Value>> },
+    Reopen {
+        revocation_revision: Option<u64>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Request {
+        message: Value,
+        reply: oneshot::Sender<Result<Value>>,
+    },
+    QueryOperation {
+        operation_id: String,
+        reply: oneshot::Sender<Result<Value>>,
+    },
     /// A peer-schema wire object offered to the relay forward stream —
     /// admitted sessions only, like `createPeerSessionChannel`'s gate.
-    SendPeer { message: Value, reply: oneshot::Sender<Result<()>> },
-    Close { reason: String },
+    SendPeer {
+        message: Value,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Close {
+        reason: String,
+    },
 }
 
 /// Notes async subsystems post back into the actor — handshake results and
@@ -183,8 +207,14 @@ impl EntrySession {
             options.allow_insecure_loopback,
             options.max_ws_message_bytes,
         )?;
-        let session = PrivateRelaySession::new(transport.sink(), options.admission.clone(), &options.purpose);
-        let (events_tx, events_rx) = watch::channel(EntrySessionEvent::Closed { reason: "initiated".into() });
+        let session = PrivateRelaySession::new(
+            transport.sink(),
+            options.admission.clone(),
+            &options.purpose,
+        );
+        let (events_tx, events_rx) = watch::channel(EntrySessionEvent::Closed {
+            reason: "initiated".into(),
+        });
         let state = Arc::new(Mutex::new(SessionStateView {
             session_state: session.state().to_string(),
             route_state: session.route_state().to_string(),
@@ -222,7 +252,10 @@ impl EntrySession {
             Some(budget) => match tokio::time::timeout(budget, ready_rx).await {
                 Ok(Ok(result)) => result?,
                 Ok(Err(_)) => {
-                    return Err(entry_error("entry_session_closed", "The entry session actor is gone."));
+                    return Err(entry_error(
+                        "entry_session_closed",
+                        "The entry session actor is gone.",
+                    ));
                 }
                 Err(_) => {
                     let session_state = state.lock().unwrap().session_state.clone();
@@ -236,11 +269,19 @@ impl EntrySession {
             None => match ready_rx.await {
                 Ok(result) => result?,
                 Err(_) => {
-                    return Err(entry_error("entry_session_closed", "The entry session actor is gone."));
+                    return Err(entry_error(
+                        "entry_session_closed",
+                        "The entry session actor is gone.",
+                    ));
                 }
             },
         }
-        Ok(Self { cmd_tx, events: events_rx, state, peer_inbox })
+        Ok(Self {
+            cmd_tx,
+            events: events_rx,
+            state,
+            peer_inbox,
+        })
     }
 
     /// Session-level reconnect per the wire contract: the transport is
@@ -249,7 +290,10 @@ impl EntrySession {
     pub async fn reconnect(&self, revocation_revision: Option<u64>) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .send(Command::Reopen { revocation_revision, reply: reply_tx })
+            .send(Command::Reopen {
+                revocation_revision,
+                reply: reply_tx,
+            })
             .map_err(|_| entry_error("entry_session_closed", "The entry session actor is gone."))?;
         reply_rx
             .await
@@ -261,7 +305,10 @@ impl EntrySession {
     pub async fn request(&self, message: Value) -> Result<Value> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .send(Command::Request { message, reply: reply_tx })
+            .send(Command::Request {
+                message,
+                reply: reply_tx,
+            })
             .map_err(|_| entry_error("entry_session_closed", "The entry session actor is gone."))?;
         reply_rx
             .await
@@ -299,7 +346,9 @@ impl EntrySession {
 
     /// Best-effort close; pending requests settle by dispatch evidence.
     pub fn close(&self, reason: &str) {
-        let _ = self.cmd_tx.send(Command::Close { reason: reason.to_string() });
+        let _ = self.cmd_tx.send(Command::Close {
+            reason: reason.to_string(),
+        });
     }
 
     /// Offer one peer-schema wire object to the relay forward stream.
@@ -308,7 +357,10 @@ impl EntrySession {
     pub async fn send_peer(&self, message: Value) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .send(Command::SendPeer { message, reply: reply_tx })
+            .send(Command::SendPeer {
+                message,
+                reply: reply_tx,
+            })
             .map_err(|_| entry_error("entry_session_closed", "The entry session actor is gone."))?;
         reply_rx
             .await
@@ -326,13 +378,10 @@ impl EntrySession {
     /// objects into the returned `wire_rx` and whose inbound peer lane is fed
     /// through `PeerLaneStub::inject`. Exposed for host-level integration
     /// tests only; production sessions come from `EntrySession::connect`.
-    pub fn stub_for_tests() -> (
-        Self,
-        mpsc::UnboundedReceiver<Value>,
-        PeerLaneStub,
-    ) {
-        let (events_tx, events_rx) =
-            watch::channel(EntrySessionEvent::Closed { reason: "stub".into() });
+    pub fn stub_for_tests() -> (Self, mpsc::UnboundedReceiver<Value>, PeerLaneStub) {
+        let (events_tx, events_rx) = watch::channel(EntrySessionEvent::Closed {
+            reason: "stub".into(),
+        });
         let state = Arc::new(Mutex::new(SessionStateView {
             session_state: "stub".into(),
             route_state: "stub".into(),
@@ -401,7 +450,11 @@ impl EntrySession {
                 peer_inbox: Arc::new(Mutex::new(Some(peer_rx))),
             },
             wire_rx,
-            PeerLaneStub { peer_tx, events_tx, state },
+            PeerLaneStub {
+                peer_tx,
+                events_tx,
+                state,
+            },
         )
     }
 }
@@ -493,16 +546,25 @@ impl Actor {
             let connect_result = async {
                 let (connector, _pin) =
                     pinned_connector(tls.pinned_peer_spki.clone(), tls.cert_der, tls.key_der)?;
-                tokio::time::timeout(tls.handshake_timeout, connector.connect(inner_server_name(), io))
-                    .await
-                    .map_err(|_| {
-                        entry_error("entry_handshake_failed", "The pinned inner TLS handshake timed out.")
-                            .with_effect("not_started")
-                    })?
-                    .map_err(|e| {
-                        entry_error("entry_handshake_failed", format!("The pinned inner TLS handshake failed: {e}"))
-                            .with_effect("not_started")
-                    })
+                tokio::time::timeout(
+                    tls.handshake_timeout,
+                    connector.connect(inner_server_name(), io),
+                )
+                .await
+                .map_err(|_| {
+                    entry_error(
+                        "entry_handshake_failed",
+                        "The pinned inner TLS handshake timed out.",
+                    )
+                    .with_effect("not_started")
+                })?
+                .map_err(|e| {
+                    entry_error(
+                        "entry_handshake_failed",
+                        format!("The pinned inner TLS handshake failed: {e}"),
+                    )
+                    .with_effect("not_started")
+                })
             }
             .await;
             let result = connect_result.map(|stream| {
@@ -514,7 +576,10 @@ impl Actor {
                     max_line,
                     request_timeout,
                     Box::new(move |error| {
-                        let _ = note_lost.send(ActorNote::ChannelLost { id: channel_id, error });
+                        let _ = note_lost.send(ActorNote::ChannelLost {
+                            id: channel_id,
+                            error,
+                        });
                     }),
                 )
             });
@@ -527,7 +592,9 @@ impl Actor {
     /// bypass the driver entirely — `isPeerSchemaMessage` in the TS host.
     fn handle_message(&mut self, message: &Value) -> Option<String> {
         if crate::peer::wire::is_peer_schema_message(message) {
-            let kind = crate::peer::wire::peer_message_kind(message).unwrap_or("peer").to_string();
+            let kind = crate::peer::wire::peer_message_kind(message)
+                .unwrap_or("peer")
+                .to_string();
             let _ = self.peer_tx.send(message.clone());
             return Some(kind);
         }
@@ -537,7 +604,10 @@ impl Actor {
             let pump = self.pump.clone();
             let bound = &mut self.bound_peer_session_id;
             let needed = &rebuild_needed;
-            let mut deliver = move |payload: &str, _message_id: &str, peer_session_id: &str| -> bool {
+            let mut deliver = move |payload: &str,
+                                    _message_id: &str,
+                                    peer_session_id: &str|
+                  -> bool {
                 // The relay forwards the sender's sessionId verbatim. An
                 // endpoint session replacement means a fresh TLS endpoint on
                 // its side — the channel bound to the previous session
@@ -572,9 +642,15 @@ impl Actor {
                     )
                     .with_effect("not_started");
                     self.settle_ready(Err(error));
-                    let _ = self.events_tx.send(EntrySessionEvent::Rejected { reason, retryable });
+                    let _ = self
+                        .events_tx
+                        .send(EntrySessionEvent::Rejected { reason, retryable });
                 }
-                SessionEvent::RouteStatus { route_id, state, generation } => {
+                SessionEvent::RouteStatus {
+                    route_id,
+                    state,
+                    generation,
+                } => {
                     if state == "unreachable" {
                         // The endpoint session is gone — the inner channel is
                         // dead weight. Settle waiters honestly instead of
@@ -589,11 +665,16 @@ impl Actor {
                     } else if state == "reachable" && self.peer_detached {
                         // A fresh endpoint session re-handshakes from zero.
                         self.peer_detached = false;
-                        if self.session.state() == "admitted" || self.session.state() == "streaming" {
+                        if self.session.state() == "admitted" || self.session.state() == "streaming"
+                        {
                             self.establish_channel();
                         }
                     }
-                    let _ = self.events_tx.send(EntrySessionEvent::RouteStatus { route_id, state, generation });
+                    let _ = self.events_tx.send(EntrySessionEvent::RouteStatus {
+                        route_id,
+                        state,
+                        generation,
+                    });
                 }
                 SessionEvent::Closed { reason } => {
                     self.teardown_channel("entry_session_closed");
@@ -603,11 +684,13 @@ impl Actor {
                     )
                     .with_effect("not_started");
                     self.settle_ready(Err(error));
-                    self.fail_status_queries(&entry_error(
-                        "entry_session_closed",
-                        "The relay session closed before the operation status arrived.",
-                    )
-                    .with_effect("unknown"));
+                    self.fail_status_queries(
+                        &entry_error(
+                            "entry_session_closed",
+                            "The relay session closed before the operation status arrived.",
+                        )
+                        .with_effect("unknown"),
+                    );
                     let _ = self.events_tx.send(EntrySessionEvent::Closed { reason });
                 }
                 SessionEvent::Frame { .. } => {}
@@ -634,13 +717,17 @@ impl Actor {
             )
             .with_effect("unknown")));
         }
-        self.fail_status_queries(&entry_error(
-            "entry_transport_lost",
-            "The relay transport dropped before the operation status arrived.",
-        )
-        .with_effect("unknown"));
+        self.fail_status_queries(
+            &entry_error(
+                "entry_transport_lost",
+                "The relay transport dropped before the operation status arrived.",
+            )
+            .with_effect("unknown"),
+        );
         let _ = self.session.transport_lost();
-        let _ = self.events_tx.send(EntrySessionEvent::Closed { reason: detail.to_string() });
+        let _ = self.events_tx.send(EntrySessionEvent::Closed {
+            reason: detail.to_string(),
+        });
     }
 
     async fn run(mut self) {
@@ -865,16 +952,16 @@ impl Actor {
                                 }
                             }
                         }
-                        Some(ActorNote::ChannelLost { id, error }) => {
-                            if self.channel.as_ref().is_some_and(|c| c.id == id) {
-                                self.teardown_channel("entry_channel_lost");
-                                let _ = self.events_tx.send(EntrySessionEvent::ChannelLost {
-                                    code: error.code.clone(),
-                                    message: error.message.clone(),
-                                });
-                            }
+                        Some(ActorNote::ChannelLost { id, error })
+                            if self.channel.as_ref().is_some_and(|c| c.id == id) =>
+                        {
+                            self.teardown_channel("entry_channel_lost");
+                            let _ = self.events_tx.send(EntrySessionEvent::ChannelLost {
+                                code: error.code.clone(),
+                                message: error.message.clone(),
+                            });
                         }
-                        None => {}
+                        _ => {}
                     }
                 }
                 _ = tick.tick() => {
@@ -897,8 +984,15 @@ impl Actor {
         }
         // Terminal sweep: anything still pending settles honestly.
         self.teardown_channel("entry_session_closed");
-        self.settle_ready(Err(entry_error("entry_session_closed", "The entry session was closed.").with_effect("not_started")));
-        self.fail_status_queries(&entry_error("entry_session_closed", "The entry session was closed.").with_effect("unknown"));
+        self.settle_ready(Err(entry_error(
+            "entry_session_closed",
+            "The entry session was closed.",
+        )
+        .with_effect("not_started")));
+        self.fail_status_queries(
+            &entry_error("entry_session_closed", "The entry session was closed.")
+                .with_effect("unknown"),
+        );
         self.publish_state();
     }
 }

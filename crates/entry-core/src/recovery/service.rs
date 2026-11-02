@@ -10,8 +10,8 @@
 
 use serde_json::Value;
 
-use crate::error::{entry_error, Result};
 use crate::custody::CustodyAdapter;
+use crate::error::{entry_error, Result};
 use crate::identity::DeviceIdentity;
 
 use super::bundle::{assert_bundle_recoverable, BundleConnection, EntryRecoveryBundle};
@@ -56,8 +56,8 @@ pub trait RecoveryAccessPort: Send + Sync {
 pub enum FreshRecoveryOutcome {
     Enrolled {
         device: DeviceIdentity,
-        connection: BundleConnection,
-        bundle: EntryRecoveryBundle,
+        connection: Box<BundleConnection>,
+        bundle: Box<EntryRecoveryBundle>,
         admission_generation: u64,
         generation: u64,
         principal_ref: String,
@@ -90,7 +90,12 @@ impl<'a> RecoveryEndpointPort for RecoveryChannelEndpoint<'a> {
     }
 }
 
-pub struct EntryRecoveryService<'a, T: VaultTransport, J: SnapshotJournalPort, E: RecoveryEndpointPort> {
+pub struct EntryRecoveryService<
+    'a,
+    T: VaultTransport,
+    J: SnapshotJournalPort,
+    E: RecoveryEndpointPort,
+> {
     synchronizer: &'a mut SnapshotSynchronizer<T, J>,
     endpoint: &'a E,
 }
@@ -99,7 +104,10 @@ impl<'a, T: VaultTransport, J: SnapshotJournalPort, E: RecoveryEndpointPort>
     EntryRecoveryService<'a, T, J, E>
 {
     pub fn new(synchronizer: &'a mut SnapshotSynchronizer<T, J>, endpoint: &'a E) -> Self {
-        Self { synchronizer, endpoint }
+        Self {
+            synchronizer,
+            endpoint,
+        }
     }
 
     /// Recover a fresh profile from the user-held recovery text alone.
@@ -120,9 +128,9 @@ impl<'a, T: VaultTransport, J: SnapshotJournalPort, E: RecoveryEndpointPort>
             ));
         }
         let material: RecoveryMaterial = derive_recovery_material(&key.secret)?;
-        let fetched = self
-            .synchronizer
-            .fetch_snapshot(&key.vault_id, &material, None, &[], true)?;
+        let fetched =
+            self.synchronizer
+                .fetch_snapshot(&key.vault_id, &material, None, &[], true)?;
         let bundle = match fetched {
             SyncFetchOutcome::Snapshot { bundle, .. } => bundle,
             SyncFetchOutcome::Refused { refusal, .. } => {
@@ -144,7 +152,9 @@ impl<'a, T: VaultTransport, J: SnapshotJournalPort, E: RecoveryEndpointPort>
                 });
             }
             SyncFetchOutcome::Stale { .. } => {
-                return Ok(FreshRecoveryOutcome::SnapshotUnusable { reason: "stale".into() });
+                return Ok(FreshRecoveryOutcome::SnapshotUnusable {
+                    reason: "stale".into(),
+                });
             }
             SyncFetchOutcome::InvalidResponse => {
                 return Ok(FreshRecoveryOutcome::SnapshotUnusable {
@@ -173,11 +183,13 @@ impl<'a, T: VaultTransport, J: SnapshotJournalPort, E: RecoveryEndpointPort>
             return Err(entry_error(
                 "recovery_state_invalid",
                 match route_id {
-                    Some(route_id) =>
-                        format!("No recovered connection matches endpoint {route_id}."),
-                    None =>
+                    Some(route_id) => {
+                        format!("No recovered connection matches endpoint {route_id}.")
+                    }
+                    None => {
                         "The recovered bundle holds multiple connections; select one by routeId."
-                            .to_string(),
+                            .to_string()
+                    }
                 },
             ));
         };
@@ -201,7 +213,7 @@ impl<'a, T: VaultTransport, J: SnapshotJournalPort, E: RecoveryEndpointPort>
         };
         Ok(FreshRecoveryOutcome::Enrolled {
             device,
-            connection,
+            connection: Box::new(connection),
             bundle,
             admission_generation,
             generation,

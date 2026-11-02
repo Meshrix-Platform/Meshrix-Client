@@ -19,6 +19,7 @@ use crate::Result;
 use super::application::{
     AcpAgentSummary, AcpPermissionResolution, PeerApplicationAddress,
     PeerApplicationDiscoveryRecord, PeerApplicationRecord, PeerApplicationRouteAuthority,
+    PeerApplicationSubmit,
 };
 use super::application_engine::{PeerApplicationEngine, PeerApplicationPeerPort};
 use super::application_journal::FilePeerApplicationJournal;
@@ -53,7 +54,7 @@ pub struct PeerAttachRequest {
 
 pub enum PeerHostCommand {
     Attach {
-        request: PeerAttachRequest,
+        request: Box<PeerAttachRequest>,
         reply: oneshot::Sender<Result<()>>,
     },
     Detach {
@@ -83,12 +84,7 @@ pub enum PeerHostCommand {
     },
     Submit {
         address: PeerApplicationAddress,
-        operation_id: Option<String>,
-        caller_agent_id: Option<String>,
-        target_agent_id: String,
-        prompt: String,
-        model: Option<String>,
-        effort: Option<String>,
+        submit: PeerApplicationSubmit,
         reply: oneshot::Sender<Result<PeerApplicationRecord>>,
     },
     Discover {
@@ -131,7 +127,7 @@ pub enum PeerHostCommand {
     },
     ProfileUpsert {
         id: String,
-        patch: awp::ProfilePatch,
+        patch: Box<awp::ProfilePatch>,
         reply: oneshot::Sender<Result<awp::Profile>>,
     },
     ProfileRemove {
@@ -199,12 +195,12 @@ pub enum PeerHostCommand {
 #[derive(Debug, Clone)]
 pub enum PeerHostEvent {
     /// One durable application change (operation or discovery record).
-    ApplicationOperation(PeerApplicationRecord),
-    ApplicationDiscovery(PeerApplicationDiscoveryRecord),
+    ApplicationOperation(Box<PeerApplicationRecord>),
+    ApplicationDiscovery(Box<PeerApplicationDiscoveryRecord>),
     /// A peer-runtime lifecycle/transport event for one connection.
     PeerClient {
         connection_id: String,
-        event: PeerClientEvent,
+        event: Box<PeerClientEvent>,
     },
     /// Personal endpoint snapshot change — emitted by the runtime's
     /// `on_state` hook so the UI tracks relay/authority transitions live.
@@ -284,8 +280,11 @@ impl PeerHost {
     }
 
     pub async fn attach_connection(&self, request: PeerAttachRequest) -> Result<()> {
-        self.call(|reply| PeerHostCommand::Attach { request, reply })
-            .await
+        self.call(|reply| PeerHostCommand::Attach {
+            request: Box::new(request),
+            reply,
+        })
+        .await
     }
 
     pub fn detach_connection(&self, connection_id: &str) {
@@ -355,21 +354,11 @@ impl PeerHost {
     pub async fn application_submit(
         &self,
         address: PeerApplicationAddress,
-        operation_id: Option<String>,
-        caller_agent_id: Option<String>,
-        target_agent_id: String,
-        prompt: String,
-        model: Option<String>,
-        effort: Option<String>,
+        submit: PeerApplicationSubmit,
     ) -> Result<PeerApplicationRecord> {
         self.call(|reply| PeerHostCommand::Submit {
             address,
-            operation_id,
-            caller_agent_id,
-            target_agent_id,
-            prompt,
-            model,
-            effort,
+            submit,
             reply,
         })
         .await
@@ -454,7 +443,7 @@ impl PeerHost {
     pub async fn profile_upsert(&self, id: &str, patch: awp::ProfilePatch) -> Result<awp::Profile> {
         self.call(|reply| PeerHostCommand::ProfileUpsert {
             id: id.to_owned(),
-            patch,
+            patch: Box::new(patch),
             reply,
         })
         .await
@@ -722,7 +711,7 @@ async fn host_main(
     while let Some(command) = cmd.recv().await {
         match command {
             PeerHostCommand::Attach { request, reply } => {
-                let _ = reply.send(attach(&state, request).await);
+                let _ = reply.send(attach(&state, *request).await);
             }
             PeerHostCommand::Detach { connection_id } => {
                 detach(&state, &connection_id).await;
@@ -734,7 +723,8 @@ async fn host_main(
                 message_id,
                 reply,
             } => {
-                let result = match state.borrow().runtimes.get(&connection_id) {
+                let runtime = state.borrow().runtimes.get(&connection_id).cloned();
+                let result = match runtime {
                     Some(runtime) => {
                         runtime
                             .send_message(&peer_device_id, plaintext, message_id)
@@ -794,50 +784,26 @@ async fn host_main(
             }
             PeerHostCommand::Submit {
                 address,
-                operation_id,
-                caller_agent_id,
-                target_agent_id,
-                prompt,
-                model,
-                effort,
+                submit,
                 reply,
             } => {
-                let _ = reply.send(
-                    state
-                        .borrow()
-                        .engine
-                        .clone()
-                        .submit(
-                            address,
-                            operation_id,
-                            caller_agent_id,
-                            target_agent_id,
-                            prompt,
-                            model,
-                            effort,
-                        )
-                        .await,
-                );
+                let engine = state.borrow().engine.clone();
+                let _ = reply.send(engine.submit(address, submit).await);
             }
             PeerHostCommand::Discover {
                 address,
                 request_id,
                 reply,
             } => {
-                let _ = reply.send(
-                    state
-                        .borrow()
-                        .engine
-                        .clone()
-                        .discover_agents(address, request_id)
-                        .await,
-                );
+                let engine = state.borrow().engine.clone();
+                let _ = reply.send(engine.discover_agents(address, request_id).await);
             }
             PeerHostCommand::Cancel {
                 operation_id,
                 reply,
             } => {
-                let _ = reply.send(state.borrow().engine.clone().cancel(&operation_id).await);
+                let engine = state.borrow().engine.clone();
+                let _ = reply.send(engine.cancel(&operation_id).await);
             }
             PeerHostCommand::ResolvePermission {
                 operation_id,
@@ -845,33 +811,27 @@ async fn host_main(
                 resolution,
                 reply,
             } => {
+                let engine = state.borrow().engine.clone();
                 let _ = reply.send(
-                    state
-                        .borrow()
-                        .engine
-                        .clone()
+                    engine
                         .resolve_permission(&operation_id, &permission_id, resolution)
                         .await,
                 );
             }
             PeerHostCommand::ListOperations { reply } => {
-                let _ = reply.send(state.borrow().engine.clone().list_operations().await);
+                let engine = state.borrow().engine.clone();
+                let _ = reply.send(engine.list_operations().await);
             }
             PeerHostCommand::GetOperation {
                 operation_id,
                 reply,
             } => {
-                let _ = reply.send(
-                    state
-                        .borrow()
-                        .engine
-                        .clone()
-                        .get_operation(&operation_id)
-                        .await,
-                );
+                let engine = state.borrow().engine.clone();
+                let _ = reply.send(engine.get_operation(&operation_id).await);
             }
             PeerHostCommand::LocalAgents { reply } => {
-                let _ = reply.send(state.borrow().engine.clone().local_agents().await);
+                let engine = state.borrow().engine.clone();
+                let _ = reply.send(engine.local_agents().await);
             }
             PeerHostCommand::AgentSpecs { reply } => {
                 let _ = reply.send(state.borrow().registry.clone().list_agents());
@@ -888,7 +848,7 @@ async fn host_main(
             }
             PeerHostCommand::ProfileUpsert { id, patch, reply } => {
                 let registry = state.borrow().registry.clone();
-                let _ = reply.send(registry.upsert_profile(&id, patch).await);
+                let _ = reply.send(registry.upsert_profile(&id, *patch).await);
             }
             PeerHostCommand::ProfileRemove { id, reply } => {
                 let registry = state.borrow().registry.clone();
@@ -915,10 +875,12 @@ async fn host_main(
                 let _ = reply.send(registry.remove_agent(&id).await);
             }
             PeerHostCommand::RemoteAgents { address, reply } => {
-                let _ = reply.send(state.borrow().engine.clone().remote_agents(&address).await);
+                let engine = state.borrow().engine.clone();
+                let _ = reply.send(engine.remote_agents(&address).await);
             }
             PeerHostCommand::Resume => {
-                let _ = state.borrow().engine.clone().resume().await;
+                let engine = state.borrow().engine.clone();
+                let _ = engine.resume().await;
             }
             PeerHostCommand::EndpointAttach { options, reply } => {
                 let mut options = options;
@@ -948,7 +910,10 @@ async fn host_main(
                 let _ = reply.send(endpoint_start(&state).await);
             }
             PeerHostCommand::EndpointStop { reply } => {
-                let _ = reply.send(endpoint_stop(&state).await);
+                let _ = {
+                    let _: () = endpoint_stop(&state).await;
+                    reply.send(())
+                };
             }
             PeerHostCommand::EndpointSnapshot { reply } => {
                 let result = endpoint_of(&state).map(|runtime| runtime.snapshot());
@@ -1101,7 +1066,8 @@ async fn endpoint_stop(state: &Rc<RefCell<HostState>>) {
     if let Some(unbind) = state.borrow_mut().endpoint_unbind.take() {
         unbind();
     }
-    if let Some(runtime) = state.borrow_mut().endpoint.take() {
+    let endpoint = state.borrow_mut().endpoint.take();
+    if let Some(runtime) = endpoint {
         // A stopped runtime cannot restart (`assert_not_stopped`); detach it
         // so the next `endpoint_attach` builds a fresh runtime.
         runtime.stop().await;
@@ -1119,7 +1085,7 @@ async fn attach(state: &Rc<RefCell<HostState>>, request: PeerAttachRequest) -> R
             while let Some(event) = client_events_rx.recv().await {
                 let _ = events.send(PeerHostEvent::PeerClient {
                     connection_id: connection_id.clone(),
-                    event,
+                    event: Box::new(event),
                 });
             }
         });
@@ -1217,20 +1183,17 @@ async fn attach(state: &Rc<RefCell<HostState>>, request: PeerAttachRequest) -> R
     let mut events_rx = session.events();
     let runtime2 = runtime.clone();
     let watcher = tokio::task::spawn_local(async move {
-        loop {
-            match events_rx.changed().await {
-                Ok(()) => match events_rx.borrow().clone() {
-                    EntrySessionEvent::Admitted | EntrySessionEvent::Ready => {
-                        runtime2.on_session_admitted();
-                    }
-                    EntrySessionEvent::Closed { .. }
-                    | EntrySessionEvent::Rejected { .. }
-                    | EntrySessionEvent::ChannelLost { .. } => {
-                        runtime2.on_session_closed();
-                    }
-                    _ => {}
-                },
-                Err(_) => break,
+        while let Ok(()) = events_rx.changed().await {
+            match events_rx.borrow().clone() {
+                EntrySessionEvent::Admitted | EntrySessionEvent::Ready => {
+                    runtime2.on_session_admitted();
+                }
+                EntrySessionEvent::Closed { .. }
+                | EntrySessionEvent::Rejected { .. }
+                | EntrySessionEvent::ChannelLost { .. } => {
+                    runtime2.on_session_closed();
+                }
+                _ => {}
             }
         }
     });

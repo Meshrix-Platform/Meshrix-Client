@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-
 use crate::b64::b64u_encode;
 use crate::canonical::canonical_json;
 use crate::endpoint::identity_store::EndpointIdentityStore;
@@ -35,16 +34,27 @@ pub struct Ed25519RecoverySigner;
 
 impl RecoverySigner for Ed25519RecoverySigner {
     fn verify(&self, public_key: &str, signature: &str, transcript: &Value) -> bool {
-        let Ok(raw) = crate::b64::b64u_decode(public_key, 44) else { return false };
+        let Ok(raw) = crate::b64::b64u_decode(public_key, 44) else {
+            return false;
+        };
         if raw.len() != 32 {
             return false;
         }
-        let Some(raw32) = raw.as_slice().first_chunk::<32>() else { return false };
-        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(raw32) else { return false };
-        let Ok(sig_raw) = crate::b64::b64u_decode(signature, 128) else { return false };
-        let Ok(sig) = ed25519_dalek::Signature::from_slice(&sig_raw) else { return false };
+        let Some(raw32) = raw.as_slice().first_chunk::<32>() else {
+            return false;
+        };
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(raw32) else {
+            return false;
+        };
+        let Ok(sig_raw) = crate::b64::b64u_decode(signature, 128) else {
+            return false;
+        };
+        let Ok(sig) = ed25519_dalek::Signature::from_slice(&sig_raw) else {
+            return false;
+        };
         use ed25519_dalek::Verifier;
-        key.verify(canonical_json(transcript).as_bytes(), &sig).is_ok()
+        key.verify(canonical_json(transcript).as_bytes(), &sig)
+            .is_ok()
     }
 }
 
@@ -96,7 +106,10 @@ impl EndpointRecoveryAuthority {
             .map(|(id, c)| (id.clone(), c.expires_at))
             .collect();
         by_expiry.sort_by_key(|(_, e)| *e);
-        for (id, _) in by_expiry.into_iter().take(self.challenges.len() - MAX_CHALLENGES + 1) {
+        for (id, _) in by_expiry
+            .into_iter()
+            .take(self.challenges.len() - MAX_CHALLENGES + 1)
+        {
             self.challenges.remove(&id);
         }
     }
@@ -160,14 +173,23 @@ impl EndpointRecoveryAuthority {
         let now = chrono::Utc::now().timestamp_millis();
         let challenge = self.challenges.get(&parsed.challenge_id);
         let Some(challenge) = challenge else {
-            return Some(create_recovery_result_refused(&parsed.challenge_id, "challenge_expired"));
+            return Some(create_recovery_result_refused(
+                &parsed.challenge_id,
+                "challenge_expired",
+            ));
         };
         if challenge.consumed {
-            return Some(create_recovery_result_refused(&parsed.challenge_id, "challenge_consumed"));
+            return Some(create_recovery_result_refused(
+                &parsed.challenge_id,
+                "challenge_consumed",
+            ));
         }
         if challenge.expires_at <= now {
             self.challenges.remove(&parsed.challenge_id);
-            return Some(create_recovery_result_refused(&parsed.challenge_id, "challenge_expired"));
+            return Some(create_recovery_result_refused(
+                &parsed.challenge_id,
+                "challenge_expired",
+            ));
         }
         if challenge.fresh_device_id != parsed.fresh_device_id
             || challenge.endpoint_route_id != parsed.endpoint_route_id
@@ -175,17 +197,26 @@ impl EndpointRecoveryAuthority {
             || challenge.generation != parsed.generation
             || challenge.fresh_device_public_key != parsed.fresh_device_public_key
         {
-            return Some(create_recovery_result_refused(&parsed.challenge_id, "key_possession_mismatch"));
+            return Some(create_recovery_result_refused(
+                &parsed.challenge_id,
+                "key_possession_mismatch",
+            ));
         }
         let authority = identity
             .recovery_authorities()
             .into_iter()
             .find(|a| a.state == "active" || a.state == "rotating");
         let Some(authority) = authority else {
-            return Some(create_recovery_result_refused(&parsed.challenge_id, "authority_revoked"));
+            return Some(create_recovery_result_refused(
+                &parsed.challenge_id,
+                "authority_revoked",
+            ));
         };
         if authority.generation > parsed.generation {
-            return Some(create_recovery_result_refused(&parsed.challenge_id, "stale_generation"));
+            return Some(create_recovery_result_refused(
+                &parsed.challenge_id,
+                "stale_generation",
+            ));
         }
         let transcript = crate::canonical::canonical_json(&serde_json::json!({
             "challengeId": parsed.challenge_id,
@@ -202,11 +233,21 @@ impl EndpointRecoveryAuthority {
             &serde_json::from_str::<Value>(&transcript).unwrap_or(Value::Null),
         );
         if !verified {
-            return Some(create_recovery_result_refused(&parsed.challenge_id, "key_possession_mismatch"));
+            return Some(create_recovery_result_refused(
+                &parsed.challenge_id,
+                "key_possession_mismatch",
+            ));
         }
         if let Some(prior) = identity.device(&parsed.fresh_device_id) {
-            let refusal = if prior.revoked { "principal_revoked" } else { "purpose_mismatch" };
-            return Some(create_recovery_result_refused(&parsed.challenge_id, refusal));
+            let refusal = if prior.revoked {
+                "principal_revoked"
+            } else {
+                "purpose_mismatch"
+            };
+            return Some(create_recovery_result_refused(
+                &parsed.challenge_id,
+                refusal,
+            ));
         }
         self.challenges.remove(&parsed.challenge_id);
 
@@ -383,7 +424,10 @@ mod tests {
         let result = service.complete_recovery(&mut store, &proof).unwrap();
         assert_eq!(refusal(&result), "purpose_mismatch");
         assert_eq!(
-            store.device("dev.race.1").unwrap().paired_identity_fingerprint,
+            store
+                .device("dev.race.1")
+                .unwrap()
+                .paired_identity_fingerprint,
             "fp.dev.race.1"
         );
 

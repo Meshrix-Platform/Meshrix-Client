@@ -45,7 +45,10 @@ pub fn enroll_device_identity(
     let device_id = device_id.unwrap_or_else(generate_device_id);
     let pair = generate_ed25519_keypair();
     let pkcs8 = ed25519_pkcs8_der(&pair.signing_key);
-    custody.store_secret(&custody_ref(ref_prefix.unwrap_or("dev"), &device_id), &pkcs8)?;
+    custody.store_secret(
+        &custody_ref(ref_prefix.unwrap_or("dev"), &device_id),
+        &pkcs8,
+    )?;
     Ok(DeviceIdentity {
         device_id,
         public_key: pair.public_key_b64u(),
@@ -74,8 +77,12 @@ pub fn sign_with_device_key(
     device_id: &str,
     transcript: &[u8],
 ) -> Result<String> {
-    let pair = load_device_keypair(custody, ref_prefix, device_id)?
-        .ok_or_else(|| entry_error("custody_unavailable", format!("No custodied device key for {device_id}.")))?;
+    let pair = load_device_keypair(custody, ref_prefix, device_id)?.ok_or_else(|| {
+        entry_error(
+            "custody_unavailable",
+            format!("No custodied device key for {device_id}."),
+        )
+    })?;
     Ok(crate::b64::b64u_encode(&pair.sign(transcript)))
 }
 
@@ -96,7 +103,11 @@ pub fn device_identity_from_custody(
     }))
 }
 
-pub fn delete_device_key(custody: &dyn CustodyAdapter, ref_prefix: Option<&str>, device_id: &str) -> Result<()> {
+pub fn delete_device_key(
+    custody: &dyn CustodyAdapter,
+    ref_prefix: Option<&str>,
+    device_id: &str,
+) -> Result<()> {
     custody.delete_secret(&custody_ref(ref_prefix.unwrap_or("dev"), device_id))?;
     Ok(())
 }

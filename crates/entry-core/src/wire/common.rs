@@ -16,7 +16,9 @@ pub fn is_plain_object(value: &Value) -> bool {
 
 /// Exact key-set match — the contract's `hasExactKeys`.
 pub fn has_exact_keys(value: &Value, expected: &[&str]) -> bool {
-    let Some(obj) = value.as_object() else { return false };
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
     if obj.len() != expected.len() {
         return false;
     }
@@ -40,9 +42,8 @@ pub fn is_opaque_id(s: &str, max_bytes: usize) -> bool {
     if !b[0].is_ascii_alphanumeric() {
         return false;
     }
-    b.iter().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'-')
-    })
+    b.iter()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b':' | b'-'))
 }
 
 pub fn opaque_id(value: &Value, max_bytes: usize) -> Option<String> {
@@ -70,7 +71,9 @@ pub fn nonce_token(value: &Value, max_bytes: usize) -> Option<String> {
 
 pub fn base64url_text(value: &Value, max_bytes: usize) -> Option<String> {
     let s = bounded_text(value, max_bytes)?;
-    if s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+    if s.bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
         Some(s)
     } else {
         None
@@ -90,7 +93,9 @@ pub fn digest_value(value: &Value) -> Option<String> {
     let s = bounded_text(value, DIGEST_MAX)?;
     if s.len() == 71
         && s.starts_with("sha256:")
-        && s[7..].bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        && s[7..]
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     {
         Some(s)
     } else {
@@ -112,7 +117,9 @@ pub fn instant_value(value: &Value) -> Option<String> {
         && b[13] == b':'
         && b[16] == b':'
         && b[..4].iter().all(|c| c.is_ascii_digit())
-        && b[19..].iter().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'Z' | b'z' | b'+' | b'-' | b':'));
+        && b[19..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'Z' | b'z' | b'+' | b'-' | b':'));
     if !shape {
         return None;
     }
@@ -152,7 +159,9 @@ pub fn enum_value<'a>(value: &Value, allowed: &[&'a str]) -> Option<&'a str> {
 pub fn opaque_bytes(value: &Value, max_bytes: usize) -> Option<String> {
     let cap = (max_bytes * 4).div_ceil(3) + 8;
     let s = bounded_text(value, cap)?;
-    if s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+    if s.bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
         Some(s)
     } else {
         None
@@ -167,20 +176,61 @@ pub fn get<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a Value {
 /// The relay-forbidden key list — semantic material that must never appear
 /// in a relay-visible message.
 pub const PRIVATE_RELAY_FORBIDDEN_KEYS: &[&str] = &[
-    "apiKey", "arguments", "authorization", "catalog", "catalogName", "content",
-    "credential", "credentials", "grant", "grantId", "grants", "plaintext",
-    "principal", "privateKey", "prompt", "result", "scope", "scopes", "secret",
-    "serviceLocation", "toolName", "token", "tool", "upstream", "upstreamHost",
+    "apiKey",
+    "arguments",
+    "authorization",
+    "catalog",
+    "catalogName",
+    "content",
+    "credential",
+    "credentials",
+    "grant",
+    "grantId",
+    "grants",
+    "plaintext",
+    "principal",
+    "privateKey",
+    "prompt",
+    "result",
+    "scope",
+    "scopes",
+    "secret",
+    "serviceLocation",
+    "toolName",
+    "token",
+    "tool",
+    "upstream",
+    "upstreamHost",
 ];
 
 pub const PRIVATE_RELAY_SNAPSHOT_FORBIDDEN_KEYS: &[&str] = &[
-    "apiKey", "authorization", "catalog", "config", "credential", "credentials",
-    "devicePrivateKey", "endpointTrust", "grant", "grants", "keyMaterial",
-    "peerName", "plaintext", "principal", "privateKey", "recoverySecret",
-    "secret", "tlsKeyLog", "token", "upstream",
+    "apiKey",
+    "authorization",
+    "catalog",
+    "config",
+    "credential",
+    "credentials",
+    "devicePrivateKey",
+    "endpointTrust",
+    "grant",
+    "grants",
+    "keyMaterial",
+    "peerName",
+    "plaintext",
+    "principal",
+    "privateKey",
+    "recoverySecret",
+    "secret",
+    "tlsKeyLog",
+    "token",
+    "upstream",
 ];
 
-fn contains_forbidden(value: &Value, forbidden: &[&str], seen: &mut std::collections::HashSet<usize>) -> bool {
+fn contains_forbidden(
+    value: &Value,
+    forbidden: &[&str],
+    seen: &mut std::collections::HashSet<usize>,
+) -> bool {
     match value {
         Value::Object(map) => {
             let ptr = map as *const _ as usize;
@@ -204,9 +254,17 @@ fn contains_forbidden(value: &Value, forbidden: &[&str], seen: &mut std::collect
 }
 
 pub fn contains_forbidden_relay_keys(value: &Value) -> bool {
-    contains_forbidden(value, PRIVATE_RELAY_FORBIDDEN_KEYS, &mut std::collections::HashSet::new())
+    contains_forbidden(
+        value,
+        PRIVATE_RELAY_FORBIDDEN_KEYS,
+        &mut std::collections::HashSet::new(),
+    )
 }
 
 pub fn contains_forbidden_snapshot_keys(value: &Value) -> bool {
-    contains_forbidden(value, PRIVATE_RELAY_SNAPSHOT_FORBIDDEN_KEYS, &mut std::collections::HashSet::new())
+    contains_forbidden(
+        value,
+        PRIVATE_RELAY_SNAPSHOT_FORBIDDEN_KEYS,
+        &mut std::collections::HashSet::new(),
+    )
 }

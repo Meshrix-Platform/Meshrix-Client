@@ -17,7 +17,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 
 use crate::error::{entry_error, EntryError, Result};
 use crate::wire::common::is_plain_object;
@@ -55,7 +57,10 @@ struct Inner {
 
 impl WsSink {
     fn new() -> Self {
-        Self { inner: Arc::new(Mutex::new(Inner { tx: None })), open: Arc::new(AtomicBool::new(false)) }
+        Self {
+            inner: Arc::new(Mutex::new(Inner { tx: None })),
+            open: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn install(&self, tx: mpsc::UnboundedSender<String>) {
@@ -85,7 +90,10 @@ impl TransportPort for WsSink {
         let tx = self.inner.lock().unwrap().tx.clone();
         match tx {
             Some(tx) => tx.send(text).map_err(|_| {
-                entry_error("entry_transport_closed", "The relay socket is not open; the message was not sent.")
+                entry_error(
+                    "entry_transport_closed",
+                    "The relay socket is not open; the message was not sent.",
+                )
             }),
             None => Err(entry_error(
                 "entry_transport_closed",
@@ -137,7 +145,14 @@ impl WssRelayTransport {
             max_message_bytes: max_message_bytes.max(1024),
         }
         .spawn();
-        Ok((Self { sink, cmd_tx, terminated }, events_rx))
+        Ok((
+            Self {
+                sink,
+                cmd_tx,
+                terminated,
+            },
+            events_rx,
+        ))
     }
 
     pub fn sink(&self) -> WsSink {
@@ -147,14 +162,23 @@ impl WssRelayTransport {
     /// Re-establish the socket after a drop; refused after close().
     pub async fn reopen(&self) -> Result<()> {
         if self.terminated.load(Ordering::SeqCst) {
-            return Err(entry_error("entry_transport_closed", "A closed transport cannot be reopened."));
+            return Err(entry_error(
+                "entry_transport_closed",
+                "A closed transport cannot be reopened.",
+            ));
         }
         let (tx, rx) = oneshot::channel();
         self.cmd_tx.send(TransportCmd::Reopen(tx)).map_err(|_| {
-            entry_error("entry_transport_closed", "A closed transport cannot be reopened.")
+            entry_error(
+                "entry_transport_closed",
+                "A closed transport cannot be reopened.",
+            )
         })?;
         rx.await.map_err(|_| {
-            entry_error("entry_transport_closed", "A closed transport cannot be reopened.")
+            entry_error(
+                "entry_transport_closed",
+                "A closed transport cannot be reopened.",
+            )
         })?
     }
 
@@ -168,8 +192,12 @@ impl WssRelayTransport {
 }
 
 fn validate_url(url: &str, allow_insecure_loopback: bool) -> Result<()> {
-    let parsed = url::Url::parse(url)
-        .map_err(|_| entry_error("entry_transport_url_invalid", "The relay URL must use wss://."))?;
+    let parsed = url::Url::parse(url).map_err(|_| {
+        entry_error(
+            "entry_transport_url_invalid",
+            "The relay URL must use wss://.",
+        )
+    })?;
     if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
         return Err(entry_error(
             "entry_transport_url_invalid",
@@ -237,7 +265,10 @@ impl TransportActor {
                 },
                 Err(e) => {
                     tracing::warn!(code = %e.code, reason = %e.message, "relay transport connect failed");
-                    let _ = self.events_tx.send(WsEvent::Closed { code: 1006, reason: e.message.clone() });
+                    let _ = self.events_tx.send(WsEvent::Closed {
+                        code: 1006,
+                        reason: e.message.clone(),
+                    });
                     match self.wait_cmd().await {
                         Some(TransportCmd::Reopen(reply)) => {
                             let _ = reply.send(Err(e));
@@ -256,15 +287,20 @@ impl TransportActor {
         // required WS headers (key, upgrade, version, host) and merges the
         // custom ones.
         let uri: http::Uri = self.url.parse().map_err(|e| {
-            entry_error("entry_transport_url_invalid", format!("Relay URL rejected: {e}"))
+            entry_error(
+                "entry_transport_url_invalid",
+                format!("Relay URL rejected: {e}"),
+            )
         })?;
-        let mut builder =
-            tokio_tungstenite::tungstenite::client::ClientRequestBuilder::new(uri);
+        let mut builder = tokio_tungstenite::tungstenite::client::ClientRequestBuilder::new(uri);
         for (name, value) in &self.headers {
             builder = builder.with_header(name.clone(), value.clone());
         }
         let request: Request = builder.into_client_request().map_err(|e| {
-            entry_error("entry_transport_url_invalid", format!("Relay URL rejected: {e}"))
+            entry_error(
+                "entry_transport_url_invalid",
+                format!("Relay URL rejected: {e}"),
+            )
         })?;
         let connector = if self.url.starts_with("wss:") {
             let config = rustls::ClientConfig::builder()
@@ -279,7 +315,12 @@ impl TransportActor {
         tracing::debug!(url = %self.url, "relay transport dialing");
         let (ws, _response) = connect_async_tls_with_config(request, None, false, connector)
             .await
-            .map_err(|e| entry_error("entry_transport_open_failed", format!("The relay socket failed before it opened: {e}")))?;
+            .map_err(|e| {
+                entry_error(
+                    "entry_transport_open_failed",
+                    format!("The relay socket failed before it opened: {e}"),
+                )
+            })?;
         tracing::debug!("relay transport handshake complete");
         Ok(ws)
     }
@@ -292,13 +333,10 @@ impl TransportActor {
         loop {
             tokio::select! {
                 outgoing = out_rx.recv() => {
-                    match outgoing {
-                        Some(text) => {
-                            if write.send(WsMessage::Text(text.into())).await.is_err() {
-                                return SocketOutcome::ClosedByPeer;
-                            }
+                    if let Some(text) = outgoing {
+                        if write.send(WsMessage::Text(text.into())).await.is_err() {
+                            return SocketOutcome::ClosedByPeer;
                         }
-                        None => {}
                     }
                 }
                 incoming = read.next() => {
@@ -361,7 +399,11 @@ fn decode_relay_message(text: &str, max_bytes: usize) -> Result<Value> {
         ));
     }
     let value: Value = serde_json::from_str(text).map_err(|e| {
-        entry_error("entry_transport_protocol", "The relay message is not valid JSON.").caused_by(e)
+        entry_error(
+            "entry_transport_protocol",
+            "The relay message is not valid JSON.",
+        )
+        .caused_by(e)
     })?;
     if !is_plain_object(&value) {
         return Err(entry_error(

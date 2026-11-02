@@ -128,6 +128,9 @@ pub trait PeerApplicationAgentDirectory {
 
 type ChangeListener = Box<dyn Fn(PeerApplicationChange)>;
 
+/// key → cancel handle of a live A4AA execution.
+type RunningCancel = Rc<dyn Fn() -> LocalBoxFuture<'static, ()>>;
+
 fn safe_error_code(error: &EntryError) -> String {
     if !error.code.is_empty() {
         return error.code.clone();
@@ -304,7 +307,7 @@ pub struct PeerApplicationEngine {
     key_locks: RefCell<HashMap<String, Rc<tokio::sync::Mutex<()>>>>,
     deferred_routes: RefCell<HashMap<String, PeerApplicationAddress>>,
     /// key → cancel handle of a live A4AA execution.
-    running: RefCell<HashMap<String, Rc<dyn Fn() -> LocalBoxFuture<'static, ()>>>>,
+    running: RefCell<HashMap<String, RunningCancel>>,
     started: RefCell<HashSet<String>>,
     execution_queue: RefCell<Vec<String>>,
     partial_result_chunk_counts: RefCell<HashMap<String, u64>>,
@@ -451,7 +454,7 @@ impl PeerApplicationEngine {
             self.journal.save_pending_operation_recovery(record)?;
         }
         self.journal.save_operation(record)?;
-        self.emit(PeerApplicationChange::Operation(record.clone()));
+        self.emit(PeerApplicationChange::Operation(Box::new(record.clone())));
         Ok(())
     }
 
@@ -564,13 +567,16 @@ impl PeerApplicationEngine {
     pub async fn submit(
         self: &Rc<Self>,
         address: PeerApplicationAddress,
-        operation_id: Option<String>,
-        caller_agent_id: Option<String>,
-        target_agent_id: String,
-        prompt: String,
-        model: Option<String>,
-        effort: Option<String>,
+        submit: PeerApplicationSubmit,
     ) -> Result<PeerApplicationRecord> {
+        let PeerApplicationSubmit {
+            operation_id,
+            caller_agent_id,
+            target_agent_id,
+            prompt,
+            model,
+            effort,
+        } = submit;
         let operation_id = match operation_id {
             Some(id) => assert_peer_client_opaque_id(&id, "operationId")?,
             None => new_peer_application_operation_id(),
@@ -710,7 +716,7 @@ impl PeerApplicationEngine {
                 action: "request".to_string(),
             })?;
         self.journal.save_discovery(&record)?;
-        self.emit(PeerApplicationChange::Discovery(record.clone()));
+        self.emit(PeerApplicationChange::Discovery(Box::new(record.clone())));
         let record2 = record.clone();
         self.defer_recovery(move |this| {
             Box::pin(async move { this.resume_discovery(&record2).await })
@@ -1986,15 +1992,15 @@ impl PeerApplicationEngine {
         envelope: &Value,
     ) -> Result<()> {
         match envelope.get("kind").and_then(Value::as_str).unwrap_or("") {
-            "operation_request" => match self.receive_request(delivery, envelope).await? {
-                RequestAdmission::Deferred => {
+            "operation_request" => {
+                if let RequestAdmission::Deferred = self.receive_request(delivery, envelope).await?
+                {
                     self.deferred_routes
                         .borrow_mut()
                         .insert(Self::route_key(&delivery.address), delivery.address.clone());
                     return Err(deferred_dispatch());
                 }
-                _ => {}
-            },
+            }
             "operation_state" => self.receive_state(delivery, envelope).await?,
             "operation_result_part" => self.receive_result_part(delivery, envelope).await?,
             "operation_result_end" => self.receive_result_end(delivery, envelope).await?,
@@ -2680,7 +2686,7 @@ impl PeerApplicationEngine {
                     },
                 )?;
                 self.journal.save_discovery(&record)?;
-                self.emit(PeerApplicationChange::Discovery(record.clone()));
+                self.emit(PeerApplicationChange::Discovery(Box::new(record.clone())));
                 Ok(Some(record))
             })
             .await?;
@@ -2730,7 +2736,7 @@ impl PeerApplicationEngine {
             updated.updated_at = now_iso();
             updated.last_error = None;
             self.journal.save_discovery(&updated)?;
-            self.emit(PeerApplicationChange::Discovery(updated));
+            self.emit(PeerApplicationChange::Discovery(Box::new(updated)));
             Ok(())
         })
         .await

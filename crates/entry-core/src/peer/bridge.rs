@@ -66,7 +66,10 @@ impl SessionStore for StoreSessionStore {
     ) -> Result<(), SignalProtocolError> {
         let key = peer_session_address_key(address.name(), address.device_id().into());
         let bytes = record.serialize().map_err(|e| proto_err(&e.to_string()))?;
-        self.store.borrow().save_session(&key, &bytes).map_err(to_proto)
+        self.store
+            .borrow()
+            .save_session(&key, &bytes)
+            .map_err(to_proto)
     }
 }
 
@@ -86,7 +89,7 @@ impl StoreIdentityKeyStore {
 #[async_trait(?Send)]
 impl IdentityKeyStore for StoreIdentityKeyStore {
     async fn get_identity_key_pair(&self) -> Result<IdentityKeyPair, SignalProtocolError> {
-        Ok(self.identity.clone())
+        Ok(self.identity)
     }
 
     async fn get_local_registration_id(&self) -> Result<u32, SignalProtocolError> {
@@ -120,7 +123,10 @@ impl IdentityKeyStore for StoreIdentityKeyStore {
                 peer_id: address.name().to_string(),
                 device_id: address.device_id().into(),
                 identity_key: key,
-                trust_generation: existing.as_ref().map(|b| b.trust_generation + 1).unwrap_or(0),
+                trust_generation: existing
+                    .as_ref()
+                    .map(|b| b.trust_generation + 1)
+                    .unwrap_or(0),
                 pinned_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 state: "active".to_string(),
             })
@@ -159,7 +165,9 @@ impl IdentityKeyStore for StoreIdentityKeyStore {
             .borrow()
             .load_peer_binding(address.name())
             .map_err(to_proto)?;
-        let Some(binding) = binding else { return Ok(None) };
+        let Some(binding) = binding else {
+            return Ok(None);
+        };
         let bytes = b64u_decode(&binding.identity_key, 4096)
             .map_err(|_| proto_err("pinned identity key cannot be decoded"))?;
         IdentityKey::try_from(bytes.as_slice())
@@ -181,7 +189,12 @@ impl StorePreKeyStore {
 #[async_trait(?Send)]
 impl PreKeyStore for StorePreKeyStore {
     async fn get_pre_key(&self, id: PreKeyId) -> Result<PreKeyRecord, SignalProtocolError> {
-        let Some(entry) = self.store.borrow().load_pre_key(id.into()).map_err(to_proto)? else {
+        let Some(entry) = self
+            .store
+            .borrow()
+            .load_pre_key(id.into())
+            .map_err(to_proto)?
+        else {
             return Err(SignalProtocolError::InvalidPreKeyId);
         };
         PreKeyRecord::deserialize(&entry.record).map_err(|e| proto_err(&e.to_string()))
@@ -204,7 +217,10 @@ impl PreKeyStore for StorePreKeyStore {
     }
 
     async fn remove_pre_key(&mut self, id: PreKeyId) -> Result<(), SignalProtocolError> {
-        self.store.borrow().delete_pre_key(id.into()).map_err(to_proto)
+        self.store
+            .borrow()
+            .delete_pre_key(id.into())
+            .map_err(to_proto)
     }
 }
 
@@ -224,7 +240,12 @@ impl SignedPreKeyStore for StoreSignedPreKeyStore {
         &self,
         id: SignedPreKeyId,
     ) -> Result<SignedPreKeyRecord, SignalProtocolError> {
-        let Some(bytes) = self.store.borrow().load_signed_pre_key(id.into()).map_err(to_proto)? else {
+        let Some(bytes) = self
+            .store
+            .borrow()
+            .load_signed_pre_key(id.into())
+            .map_err(to_proto)?
+        else {
             return Err(SignalProtocolError::InvalidSignedPreKeyId);
         };
         SignedPreKeyRecord::deserialize(&bytes).map_err(|e| proto_err(&e.to_string()))
@@ -251,8 +272,14 @@ pub struct StoreKyberPreKeyStore {
 }
 
 impl StoreKyberPreKeyStore {
-    pub fn new(store: Rc<RefCell<dyn PeerCryptoStore>>, pending_used: Rc<RefCell<Vec<u32>>>) -> Self {
-        Self { store, pending_used }
+    pub fn new(
+        store: Rc<RefCell<dyn PeerCryptoStore>>,
+        pending_used: Rc<RefCell<Vec<u32>>>,
+    ) -> Self {
+        Self {
+            store,
+            pending_used,
+        }
     }
 
     pub fn take_pending(&self) -> Vec<u32> {
@@ -266,7 +293,12 @@ impl KyberPreKeyStore for StoreKyberPreKeyStore {
         &self,
         id: KyberPreKeyId,
     ) -> Result<KyberPreKeyRecord, SignalProtocolError> {
-        let Some(entry) = self.store.borrow().load_kyber_pre_key(id.into()).map_err(to_proto)? else {
+        let Some(entry) = self
+            .store
+            .borrow()
+            .load_kyber_pre_key(id.into())
+            .map_err(to_proto)?
+        else {
             return Err(SignalProtocolError::InvalidKyberPreKeyId);
         };
         KyberPreKeyRecord::deserialize(&entry.record).map_err(|e| proto_err(&e.to_string()))

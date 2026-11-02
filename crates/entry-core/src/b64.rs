@@ -16,10 +16,16 @@ pub fn b64u_encode(data: &[u8]) -> String {
 /// character set strict, padding rejected.
 pub fn b64u_decode(value: &str, max_len: usize) -> Result<Vec<u8>> {
     if value.is_empty() || value.len() > max_len || value.contains('=') {
-        return Err(entry_error("base64_invalid", "A base64url value is malformed."));
+        return Err(entry_error(
+            "base64_invalid",
+            "A base64url value is malformed.",
+        ));
     }
     if !value.bytes().all(|b| BASE64URL_CHARS.contains(&b)) {
-        return Err(entry_error("base64_invalid", "A base64url value is malformed."));
+        return Err(entry_error(
+            "base64_invalid",
+            "A base64url value is malformed.",
+        ));
     }
     URL_SAFE_NO_PAD
         .decode(value)

@@ -18,7 +18,7 @@ const ACCENT: (u8, u8, u8) = (0x4c, 0x8d, 0xff);
 
 fn main() {
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let svg_path = crate_dir.join("../../../../assets/brand/logo.svg");
+    let svg_path = crate_dir.join("../../assets/brand/logo.svg");
     let out_png = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("logo.png");
     println!("cargo:rerun-if-changed={}", svg_path.display());
 
@@ -43,10 +43,7 @@ fn compose(svg: &[u8], out: &Path) {
     let mut strokes = tiny_skia::Pixmap::new(SIZE, SIZE).expect("stroke pixmap");
     resvg::render(
         &tree,
-        tiny_skia::Transform::from_scale(
-            SIZE as f32 / size.width(),
-            SIZE as f32 / size.height(),
-        ),
+        tiny_skia::Transform::from_scale(SIZE as f32 / size.width(), SIZE as f32 / size.height()),
         &mut strokes.as_mut(),
     );
 
@@ -91,7 +88,7 @@ fn compose(svg: &[u8], out: &Path) {
 /// Rounded rectangle path; tiny-skia-path 0.11 has no helper, so corners are
 /// quarter-circle cubic Béziers (κ = 4/3·tan(π/8)).
 fn rounded_rect(x: f32, y: f32, w: f32, h: f32, rad: f32) -> tiny_skia::Path {
-    const K: f32 = 0.552_284_75;
+    const K: f32 = 0.552_284_8;
     let k = rad * K;
     let (r, b) = (x + w, y + h);
     let mut p = tiny_skia::PathBuilder::new();

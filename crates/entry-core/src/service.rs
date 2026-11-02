@@ -31,8 +31,8 @@ use crate::pairing::session::{
 };
 use crate::peer::{
     AcpPermissionResolution, PeerApplicationAddress, PeerApplicationDiscoveryRecord,
-    PeerApplicationRecord, PeerApplicationRouteAuthority, PeerAttachRequest, PeerHost,
-    PeerHostEvent, PeerHostOptions,
+    PeerApplicationRecord, PeerApplicationRouteAuthority, PeerApplicationSubmit, PeerAttachRequest,
+    PeerHost, PeerHostEvent, PeerHostOptions,
 };
 use crate::recovery::key::parse_recovery_text;
 use crate::relay::entry::{EntrySession, EntrySessionOptions, InnerTlsOptions};
@@ -142,6 +142,9 @@ pub struct PairingFlow {
     pub state: String,
 }
 
+/// Account proof signer — the desktop device-key signature closure.
+type AccountSigner = Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
 /// Result of one step-up transaction poll.
 #[derive(Debug, Clone)]
 pub enum StepUpPoll {
@@ -151,7 +154,7 @@ pub enum StepUpPoll {
     Complete {
         account: AccountAuthorityBinding,
         permit_id: String,
-        target: AccountActionTarget,
+        target: Box<AccountActionTarget>,
     },
 }
 
@@ -340,7 +343,11 @@ impl EntryService {
                 session_credential_ref: existing.and_then(|a| a.session_credential_ref),
             });
         })?;
-        client.create_transaction("login", &device.public_key, None, None, None, None, None)
+        client.create_transaction(
+            "login",
+            &device.public_key,
+            &crate::account::TransactionOptions::default(),
+        )
     }
 
     /// Poll the account login transaction; on `Complete` the device session
@@ -475,10 +482,10 @@ impl EntryService {
         ))
     }
 
-    fn account_signer(&self) -> Result<(String, impl Fn(&[u8]) -> Vec<u8>)> {
+    fn account_signer(&self) -> Result<(String, AccountSigner)> {
         let device = self.account_device_identity()?;
         let signer = account_signer_for(&*self.custody, &device.device_id)?;
-        Ok((device.public_key, signer))
+        Ok((device.public_key, Box::new(signer)))
     }
 
     /// Per-connection peer store root — `peerStoreDirFor` in the TS host:
@@ -631,7 +638,7 @@ impl EntryService {
         {
             Ok(BeginOutcome::Challenge(challenge)) => {
                 let id = challenge.challenge_id.clone();
-                flow.challenge = Some(challenge);
+                flow.challenge = Some(*challenge);
                 flow.state = "challenge_issued".into();
                 Ok(id)
             }
@@ -675,11 +682,13 @@ impl EntryService {
         client.create_transaction(
             "step_up",
             &client_public_key,
-            Some(&challenge.target),
-            Some("pair_device"),
-            Some(&flow.bootstrap_id),
-            None,
-            Some((&auth, &signer)),
+            &crate::account::TransactionOptions {
+                target: Some(&challenge.target),
+                action_purpose: Some("pair_device"),
+                bootstrap_id: Some(&flow.bootstrap_id),
+                desktop_auth: Some((&auth, &signer)),
+                ..Default::default()
+            },
         )
     }
 
@@ -737,7 +746,7 @@ impl EntryService {
                     return Err(mismatch());
                 }
                 Ok(StepUpPoll::Complete {
-                    account,
+                    account: *account,
                     permit_id,
                     target,
                 })
@@ -1284,25 +1293,10 @@ impl EntryService {
     pub async fn application_submit(
         &self,
         connection_id: &str,
-        operation_id: Option<String>,
-        caller_agent_id: Option<String>,
-        target_agent_id: &str,
-        prompt: &str,
-        model: Option<String>,
-        effort: Option<String>,
+        submit: PeerApplicationSubmit,
     ) -> Result<PeerApplicationRecord> {
         let address = self.peer_connection_address(connection_id)?;
-        self.peer_host()?
-            .application_submit(
-                address,
-                operation_id,
-                caller_agent_id,
-                target_agent_id.to_string(),
-                prompt.to_string(),
-                model,
-                effort,
-            )
-            .await
+        self.peer_host()?.application_submit(address, submit).await
     }
 
     /// Request the remote Agent catalog for one connection.
@@ -1682,10 +1676,12 @@ impl EntryService {
             entry_error("account_origin_missing", "No account origin is configured.")
         })?;
         let receipt = client.revoke_device(
-            &operation.operation_id,
-            &current.tenant_id,
-            &current.route_id,
-            &current.device_id,
+            &crate::account::DeviceRevokeRequest {
+                operation_id: &operation.operation_id,
+                tenant_id: &current.tenant_id,
+                route_id: &current.route_id,
+                device_id: &current.device_id,
+            },
             &auth,
             &client_public_key,
             &signer,
@@ -1764,11 +1760,13 @@ impl EntryService {
         client.create_transaction(
             "step_up",
             &client_public_key,
-            Some(&request.target),
-            Some("pair_device"),
-            None,
-            Some(&request.claim_id),
-            Some((&auth, &signer)),
+            &crate::account::TransactionOptions {
+                target: Some(&request.target),
+                action_purpose: Some("pair_device"),
+                claim_id: Some(&request.claim_id),
+                desktop_auth: Some((&auth, &signer)),
+                ..Default::default()
+            },
         )
     }
 
@@ -1821,7 +1819,7 @@ impl EntryService {
                 let _ = client
                     .acknowledge_transaction(&transaction.transaction_id, &transaction.verifier);
                 Ok(StepUpPoll::Complete {
-                    account,
+                    account: *account,
                     permit_id,
                     target,
                 })
@@ -1854,7 +1852,7 @@ fn hex_32() -> String {
 fn account_signer_for(
     custody: &dyn CustodyAdapter,
     device_id: &str,
-) -> Result<impl Fn(&[u8]) -> Vec<u8>> {
+) -> Result<impl Fn(&[u8]) -> Vec<u8> + Send + Sync> {
     let keypair = load_device_keypair(custody, Some("entry.account.desktop"), device_id)?
         .ok_or_else(|| {
             entry_error(
@@ -2337,8 +2335,7 @@ impl EntryService {
         let rotation = config
             .rotations
             .iter()
-            .filter(|r| r.state != "completed" && r.state != "aborted")
-            .last()
+            .rfind(|r| r.state != "completed" && r.state != "aborted")
             .cloned();
         let writer_state = if let Some(p) = writer.as_ref() {
             match p.state.as_str() {
@@ -2912,11 +2909,12 @@ impl EntryService {
         let transaction = client.create_transaction(
             "step_up",
             &client_public_key,
-            Some(&target),
-            Some("grant_access"),
-            None,
-            None,
-            Some((&auth, &signer as &dyn Fn(&[u8]) -> Vec<u8>)),
+            &crate::account::TransactionOptions {
+                target: Some(&target),
+                action_purpose: Some("grant_access"),
+                desktop_auth: Some((&auth, &signer)),
+                ..Default::default()
+            },
         )?;
         let mut updated = pending.clone();
         updated.flow.browser_transaction = Some(transaction.clone());
@@ -4357,11 +4355,12 @@ impl EntryService {
         let transaction = client.create_transaction(
             "step_up",
             &client_public_key,
-            Some(&target),
-            Some("grant_access"),
-            None,
-            None,
-            Some((&auth, &signer)),
+            &crate::account::TransactionOptions {
+                target: Some(&target),
+                action_purpose: Some("grant_access"),
+                desktop_auth: Some((&auth, &signer)),
+                ..Default::default()
+            },
         )?;
         Ok((
             GrantView {

@@ -16,7 +16,7 @@ use crate::wire::session::RelayAdmission;
 
 use super::address::relay_session_url;
 use super::session::{PrivateRelaySession, SessionEvent, TransportPort};
-use super::transport::{WssRelayTransport, WsEvent};
+use super::transport::{WsEvent, WssRelayTransport};
 
 /// Which response kind settles a pending round-trip — `defaultAcceptsFor`.
 #[derive(Debug, Clone)]
@@ -42,7 +42,10 @@ impl Accepts {
 fn default_accepts_for(message: &Value) -> Accepts {
     let kind = message.get("kind").and_then(|v| v.as_str()).unwrap_or("");
     match kind {
-        "recovery-request" => Accepts { kind: "recovery-challenge".into(), challenge_id: None },
+        "recovery-request" => Accepts {
+            kind: "recovery-challenge".into(),
+            challenge_id: None,
+        },
         "recovery-proof" => Accepts {
             kind: "recovery-result".into(),
             challenge_id: message
@@ -50,13 +53,22 @@ fn default_accepts_for(message: &Value) -> Accepts {
                 .and_then(|v| v.as_str())
                 .map(String::from),
         },
-        "rotation-begin" => Accepts { kind: "rotation-state".into(), challenge_id: None },
-        _ => Accepts { kind: kind.to_string(), challenge_id: None },
+        "rotation-begin" => Accepts {
+            kind: "rotation-state".into(),
+            challenge_id: None,
+        },
+        _ => Accepts {
+            kind: kind.to_string(),
+            challenge_id: None,
+        },
     }
 }
 
 enum Command {
-    RoundTrip { message: Value, reply: oneshot::Sender<Result<Value>> },
+    RoundTrip {
+        message: Value,
+        reply: oneshot::Sender<Result<Value>>,
+    },
     Close,
 }
 
@@ -78,11 +90,17 @@ impl EntryRecoveryChannel {
         bearer: &str,
         allow_insecure_loopback: bool,
     ) -> Result<Self> {
-        let url = relay_session_url(relay_service, &admission.tenant_id, &admission.route_id, allow_insecure_loopback)?;
+        let url = relay_session_url(
+            relay_service,
+            &admission.tenant_id,
+            &admission.route_id,
+            allow_insecure_loopback,
+        )?;
         let headers = vec![("authorization".into(), format!("Bearer {bearer}"))];
         let (transport, ws_events) =
             WssRelayTransport::spawn(&url, headers, allow_insecure_loopback, 4 * 1024 * 1024)?;
-        let session = PrivateRelaySession::new(transport.sink(), admission.clone(), "recover_device");
+        let session =
+            PrivateRelaySession::new(transport.sink(), admission.clone(), "recover_device");
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (open_tx, open_rx) = oneshot::channel::<Result<()>>();
         RecoveryActor {
@@ -97,8 +115,10 @@ impl EntryRecoveryChannel {
         match open_rx.await {
             Ok(result) => result?,
             Err(_) => {
-                return Err(entry_error("entry_session_closed", "The recovery channel was closed.")
-                    .with_effect("unknown"))
+                return Err(
+                    entry_error("entry_session_closed", "The recovery channel was closed.")
+                        .with_effect("unknown"),
+                )
             }
         }
         Ok(Self { cmd_tx })
@@ -110,7 +130,10 @@ impl EntryRecoveryChannel {
     pub async fn round_trip(&self, message: &Value) -> Result<Value> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .send(Command::RoundTrip { message: message.clone(), reply: reply_tx })
+            .send(Command::RoundTrip {
+                message: message.clone(),
+                reply: reply_tx,
+            })
             .map_err(|_| {
                 entry_error("entry_session_closed", "The recovery channel was closed.")
                     .with_effect("unknown")
@@ -164,18 +187,24 @@ impl RecoveryActor {
             match event {
                 SessionEvent::Admitted(_) => self.settle_open(Ok(())),
                 SessionEvent::Rejected { reason, .. } => {
-                    self.fail_all(&entry_error(
-                        "entry_admission_rejected",
-                        format!("The relay rejected the recovery session admission ({reason})."),
-                    )
-                    .with_effect("not_started"));
+                    self.fail_all(
+                        &entry_error(
+                            "entry_admission_rejected",
+                            format!(
+                                "The relay rejected the recovery session admission ({reason})."
+                            ),
+                        )
+                        .with_effect("not_started"),
+                    );
                 }
                 SessionEvent::Closed { reason } => {
-                    self.fail_all(&entry_error(
-                        "entry_session_closed",
-                        format!("The recovery session closed ({reason})."),
-                    )
-                    .with_effect("unknown"));
+                    self.fail_all(
+                        &entry_error(
+                            "entry_session_closed",
+                            format!("The recovery session closed ({reason})."),
+                        )
+                        .with_effect("unknown"),
+                    );
                 }
                 _ => {}
             }
@@ -248,22 +277,19 @@ impl RecoveryActor {
                 }
             }
         }
-        self.fail_all(&entry_error(
-            "entry_session_closed",
-            "The recovery channel was closed.",
-        )
-        .with_effect("unknown"));
+        self.fail_all(
+            &entry_error("entry_session_closed", "The recovery channel was closed.")
+                .with_effect("unknown"),
+        );
     }
 }
 
 /// Bind the channel to the `RecoveryEndpointPort` contract — the concrete
 /// method used by `EntryRecoverySession::recover`.
 impl crate::recovery::session::RecoveryEndpointPort for EntryRecoveryChannel {
-    async fn round_trip(
-        &self,
-        _endpoint_route_id: &str,
-        message: &Value,
-    ) -> Result<Option<Value>> {
-        EntryRecoveryChannel::round_trip(self, message).await.map(Some)
+    async fn round_trip(&self, _endpoint_route_id: &str, message: &Value) -> Result<Option<Value>> {
+        EntryRecoveryChannel::round_trip(self, message)
+            .await
+            .map(Some)
     }
 }

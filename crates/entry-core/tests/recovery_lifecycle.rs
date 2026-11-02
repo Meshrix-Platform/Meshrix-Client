@@ -2,11 +2,12 @@
 //! snapshot synchronizer CAS semantics, rotation manager transitions and
 //! the service-level recovery/vault-writer orchestration.
 
-use std::collections::HashMap;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
+use meshrix_entry_core::custody::CustodyPreference;
 use meshrix_entry_core::recovery::crypto::{
-    deserialize_recovery_material, derive_recovery_material, serialize_recovery_material,
+    derive_recovery_material, deserialize_recovery_material, serialize_recovery_material,
 };
 use meshrix_entry_core::recovery::key::{format_recovery_text, generate_recovery_key};
 use meshrix_entry_core::recovery::rotation::{InMemoryRotationStore, RecoveryRotationManager};
@@ -16,7 +17,6 @@ use meshrix_entry_core::recovery::sync::{
 use meshrix_entry_core::recovery::vault::{RecoveryVaultClient, VaultTransport};
 use meshrix_entry_core::service::{EntryService, FileCustodyOpts, ServiceConfig};
 use meshrix_entry_core::store::StoredVaultWriterOperation;
-use meshrix_entry_core::custody::CustodyPreference;
 
 /* ------------------------- fake vault transport --------------------- */
 
@@ -27,7 +27,9 @@ struct FakeVault {
 
 impl FakeVault {
     fn new() -> Self {
-        Self { inner: std::sync::Mutex::new(HashMap::new()) }
+        Self {
+            inner: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -120,7 +122,7 @@ fn make_bundle(label: &str) -> meshrix_entry_core::recovery::bundle::EntryRecove
 #[test]
 fn recovery_material_roundtrip_preserves_derived_keys() {
     let vault_id = format!("vault.test-{}", std::process::id());
-        let key = generate_recovery_key(Some(vault_id)).unwrap();
+    let key = generate_recovery_key(Some(vault_id)).unwrap();
     let material = derive_recovery_material(&key.secret).unwrap();
     let blob = serialize_recovery_material(&material);
     let restored = deserialize_recovery_material(&blob).unwrap();
@@ -134,7 +136,7 @@ fn recovery_material_roundtrip_preserves_derived_keys() {
 #[test]
 fn recovery_material_rejects_tampered_key_id() {
     let vault_id = format!("vault.test-{}", std::process::id());
-        let key = generate_recovery_key(Some(vault_id)).unwrap();
+    let key = generate_recovery_key(Some(vault_id)).unwrap();
     let material = derive_recovery_material(&key.secret).unwrap();
     let blob = serialize_recovery_material(&material);
     let mut parsed: Value = serde_json::from_slice(&blob).unwrap();
@@ -156,13 +158,21 @@ fn synchronizer_publishes_then_fetches_its_own_snapshot() {
     let outcome = sync
         .publish(&vault_id, &bundle, &material, 1, None, &[])
         .unwrap();
-    assert!(matches!(outcome, PublishOutcome::Committed { revision: 1, .. }));
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Committed { revision: 1, .. }
+    ));
 
     let fetched = sync
         .fetch_snapshot(&vault_id, &material, None, &[], true)
         .unwrap();
     match fetched {
-        SyncFetchOutcome::Snapshot { bundle, revision, generation, .. } => {
+        SyncFetchOutcome::Snapshot {
+            bundle,
+            revision,
+            generation,
+            ..
+        } => {
             assert_eq!(revision, 1);
             assert_eq!(generation, 1);
             assert_eq!(bundle.display_label, "alpha");
@@ -187,14 +197,19 @@ fn synchronizer_conflict_reconciles_one_write() {
     );
     // A commits revision 1.
     assert!(matches!(
-        sync_a.publish(&vault_id, &make_bundle("a1"), &material, 1, None, &[]).unwrap(),
+        sync_a
+            .publish(&vault_id, &make_bundle("a1"), &material, 1, None, &[])
+            .unwrap(),
         PublishOutcome::Committed { revision: 1, .. }
     ));
     // B's journal still believes 0 — its write conflicts, fetches, merges, retries.
     let outcome = sync_b
         .publish(&vault_id, &make_bundle("b1"), &material, 1, None, &[])
         .unwrap();
-    assert!(matches!(outcome, PublishOutcome::Committed { revision: 2, .. }));
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Committed { revision: 2, .. }
+    ));
 }
 
 struct FakeVaultHandle(std::sync::Arc<FakeVault>);
@@ -211,7 +226,14 @@ fn rotation_manager_stages_marks_and_completes() {
     let incumbent = derive_recovery_material(&key.secret).unwrap();
     let mut manager = RecoveryRotationManager::new(InMemoryRotationStore::new());
     let staged = manager
-        .begin(&incumbent, 1, "prin.test", &vault_id, &["route.a".into(), "route.b".into()], None)
+        .begin(
+            &incumbent,
+            1,
+            "prin.test",
+            &vault_id,
+            &["route.a".into(), "route.b".into()],
+            None,
+        )
         .unwrap();
     assert_eq!(staged.rotation.state, "staged");
     assert_eq!(staged.rotation.candidate_generation, 2);
@@ -219,9 +241,13 @@ fn rotation_manager_stages_marks_and_completes() {
 
     let id = staged.rotation.rotation_id.clone();
     manager.mark_published(&id).unwrap();
-    let r = manager.mark_endpoint(&id, "route.a", "acknowledged").unwrap();
+    let r = manager
+        .mark_endpoint(&id, "route.a", "acknowledged")
+        .unwrap();
     assert_eq!(r.state, "acknowledging");
-    let r = manager.mark_endpoint(&id, "route.b", "acknowledged").unwrap();
+    let r = manager
+        .mark_endpoint(&id, "route.b", "acknowledged")
+        .unwrap();
     assert_eq!(r.state, "completed");
     assert!(manager.pending_outbound(&id).unwrap().is_empty());
 }
@@ -233,13 +259,27 @@ fn rotation_manager_aborts_nonterminal() {
     let incumbent = derive_recovery_material(&key.secret).unwrap();
     let mut manager = RecoveryRotationManager::new(InMemoryRotationStore::new());
     let staged = manager
-        .begin(&incumbent, 1, "prin.test", &vault_id, &["route.a".into()], None)
+        .begin(
+            &incumbent,
+            1,
+            "prin.test",
+            &vault_id,
+            &["route.a".into()],
+            None,
+        )
         .unwrap();
     let aborted = manager.abort(&staged.rotation.rotation_id).unwrap();
     assert_eq!(aborted.state, "aborted");
     // A second begin must not collide with the aborted record.
     assert!(manager
-        .begin(&incumbent, 1, "prin.test", &vault_id, &["route.a".into()], None)
+        .begin(
+            &incumbent,
+            1,
+            "prin.test",
+            &vault_id,
+            &["route.a".into()],
+            None
+        )
         .is_ok());
 }
 
@@ -289,7 +329,10 @@ async fn recovery_setup_reveal_once_and_confirm_unmanaged() {
     let store = service.store.lock().unwrap();
     let recovery = store.config().recovery.clone().unwrap();
     drop(store);
-    let blob = service.custody().load_secret(&recovery.material_ref).unwrap();
+    let blob = service
+        .custody()
+        .load_secret(&recovery.material_ref)
+        .unwrap();
     assert!(blob.is_some());
 }
 
@@ -307,25 +350,39 @@ async fn vault_writer_operation_restores_after_restart() {
             "browserTransaction": null,
             "completeRequest": null,
         });
-        service.custody().store_secret(&flow_ref, flow.to_string().as_bytes()).unwrap();
-        service.store.lock().unwrap().update(|c| {
-            c.account_vault_writer_operation = Some(StoredVaultWriterOperation {
-                operation_id: "vault-writer-op1".into(),
-                connection_id: "conn.1".into(),
-                vault_id: "vault.test".into(),
-                candidate_key_id: "rckey.candidate".into(),
-                generation: 2,
-                material_ref: "entry.recovery.vault.test.rckey.candidate".into(),
-                flow_ref: flow_ref.clone(),
-                state: "prepare_pending".into(),
-            });
-        }).unwrap();
+        service
+            .custody()
+            .store_secret(&flow_ref, flow.to_string().as_bytes())
+            .unwrap();
+        service
+            .store
+            .lock()
+            .unwrap()
+            .update(|c| {
+                c.account_vault_writer_operation = Some(StoredVaultWriterOperation {
+                    operation_id: "vault-writer-op1".into(),
+                    connection_id: "conn.1".into(),
+                    vault_id: "vault.test".into(),
+                    candidate_key_id: "rckey.candidate".into(),
+                    generation: 2,
+                    material_ref: "entry.recovery.vault.test.rckey.candidate".into(),
+                    flow_ref: flow_ref.clone(),
+                    state: "prepare_pending".into(),
+                });
+            })
+            .unwrap();
     }
     // Reopen — the operation and its custody-held flow must be restored.
     let service = open_service_at(dir.path());
     let view = service.recovery_view();
-    assert_eq!(view["writerRegistration"]["state"], json!("prepare_pending"));
-    assert_eq!(view["writerRegistration"]["candidateKeyId"], json!("rckey.candidate"));
+    assert_eq!(
+        view["writerRegistration"]["state"],
+        json!("prepare_pending")
+    );
+    assert_eq!(
+        view["writerRegistration"]["candidateKeyId"],
+        json!("rckey.candidate")
+    );
 }
 
 fn open_service_at(path: &std::path::Path) -> EntryService {
@@ -353,7 +410,7 @@ async fn begin_rotation_requires_existing_recovery() {
 #[test]
 fn format_recovery_text_renders_grouped_secret() {
     let vault_id = format!("vault.test-{}", std::process::id());
-        let key = generate_recovery_key(Some(vault_id)).unwrap();
+    let key = generate_recovery_key(Some(vault_id)).unwrap();
     let text = format_recovery_text(&key).unwrap();
     assert!(text.starts_with("mrk1"));
 }

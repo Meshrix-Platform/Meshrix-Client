@@ -30,7 +30,10 @@ pub struct FileCustodyAdapter {
 }
 
 fn custody_path(data_dir: &Path, ref_: &str) -> PathBuf {
-    data_dir.join(format!("{}.custody.json", assert_custody_ref(ref_).unwrap_or("invalid")))
+    data_dir.join(format!(
+        "{}.custody.json",
+        assert_custody_ref(ref_).unwrap_or("invalid")
+    ))
 }
 
 fn aad_for(ref_: &str, salt: &[u8]) -> Vec<u8> {
@@ -75,7 +78,10 @@ impl CustodyAdapter for FileCustodyAdapter {
         if !self.available() {
             return Err(entry_error(
                 "custody_unavailable",
-                format!("File custody directory {} is not writable.", self.data_dir.display()),
+                format!(
+                    "File custody directory {} is not writable.",
+                    self.data_dir.display()
+                ),
             ));
         }
         let mut salt = [0u8; SALT_BYTES];
@@ -129,9 +135,14 @@ impl CustodyAdapter for FileCustodyAdapter {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let body: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|_| entry_error("custody_payload_invalid", format!("Custody file for {ref_} is malformed.")))?;
-        let valid = body.get("schemaVersion").and_then(|v| v.as_str()) == Some(ENTRY_CUSTODY_FILE_SCHEMA)
+        let body: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+            entry_error(
+                "custody_payload_invalid",
+                format!("Custody file for {ref_} is malformed."),
+            )
+        })?;
+        let valid = body.get("schemaVersion").and_then(|v| v.as_str())
+            == Some(ENTRY_CUSTODY_FILE_SCHEMA)
             && body.get("kind").and_then(|v| v.as_str()) == Some("entry-custody-file")
             && body.get("ref").and_then(|v| v.as_str()) == Some(ref_);
         if !valid {
@@ -188,10 +199,18 @@ mod tests {
         let adapter = FileCustodyAdapter::new(dir.clone(), std::array::from_fn(|i| i as u8 ^ (std::process::id() as u8))).unwrap();
         assert!(adapter.available());
         assert!(adapter.load_secret("meshrix.test").unwrap().is_none());
-        adapter.store_secret("meshrix.test", b"seed-bytes-here").unwrap();
-        assert_eq!(adapter.load_secret("meshrix.test").unwrap().unwrap(), b"seed-bytes-here");
+        adapter
+            .store_secret("meshrix.test", b"seed-bytes-here")
+            .unwrap();
+        assert_eq!(
+            adapter.load_secret("meshrix.test").unwrap().unwrap(),
+            b"seed-bytes-here"
+        );
         adapter.store_secret("meshrix.test", b"rotated").unwrap();
-        assert_eq!(adapter.load_secret("meshrix.test").unwrap().unwrap(), b"rotated");
+        assert_eq!(
+            adapter.load_secret("meshrix.test").unwrap().unwrap(),
+            b"rotated"
+        );
         adapter.delete_secret("meshrix.test").unwrap();
         assert!(adapter.load_secret("meshrix.test").unwrap().is_none());
         adapter.delete_secret("meshrix.test").unwrap();

@@ -25,9 +25,11 @@ const ROUTE: &str = "r.route";
 
 /// In-memory relay: stores bundles, answers fetches/publishes, forwards
 /// sends/acks between attached devices, and emits `peer-forwarded` receipts.
+type RelayHandler = Rc<dyn Fn(Value)>;
+
 struct Relay {
     bundles: RefCell<HashMap<String, wire::PrekeyBundlePublication>>,
-    handlers: RefCell<HashMap<String, Rc<dyn Fn(Value)>>>,
+    handlers: RefCell<HashMap<String, RelayHandler>>,
 }
 
 impl Relay {
@@ -38,8 +40,10 @@ impl Relay {
         })
     }
 
-    fn attach(&self, device_id: &str, handler: Rc<dyn Fn(Value)>) {
-        self.handlers.borrow_mut().insert(device_id.to_string(), handler);
+    fn attach(&self, device_id: &str, handler: RelayHandler) {
+        self.handlers
+            .borrow_mut()
+            .insert(device_id.to_string(), handler);
     }
 
     fn deliver(&self, device_id: &str, message: Value) {
@@ -50,7 +54,10 @@ impl Relay {
 
     fn envelope(kind: &str, extras: Value) -> Value {
         let mut map = extras.as_object().unwrap().clone();
-        map.insert("schemaVersion".into(), json!(wire::PRIVATE_RELAY_PEER_SCHEMA_VERSION));
+        map.insert(
+            "schemaVersion".into(),
+            json!(wire::PRIVATE_RELAY_PEER_SCHEMA_VERSION),
+        );
         map.insert("wireProtocol".into(), json!("meshrix-private-relay/0"));
         map.insert("kind".into(), json!(kind));
         Value::Object(map)
@@ -259,7 +266,9 @@ fn peer_client_send_receive_ack() {
                         route_id: ROUTE.to_string(),
                         device_id: device_b.to_string(),
                     },
-                    directory: Some(Rc::new(StaticDirectory { devices: descriptors })),
+                    directory: Some(Rc::new(StaticDirectory {
+                        devices: descriptors,
+                    })),
                     dispatch: None,
                     wire_profile: None,
                     page_size: None,
@@ -272,7 +281,8 @@ fn peer_client_send_receive_ack() {
                 let cb = client_b.clone();
                 relay.attach(device_b, Rc::new(move |m| cb.handle_inbound_message(&m)));
 
-                let received: Rc<RefCell<Vec<PeerInboundMessage>>> = Rc::new(RefCell::new(Vec::new()));
+                let received: Rc<RefCell<Vec<PeerInboundMessage>>> =
+                    Rc::new(RefCell::new(Vec::new()));
                 let received_clone = received.clone();
                 client_b.on_inbound_message(Rc::new(move |msg| {
                     let received = received_clone.clone();
@@ -318,10 +328,9 @@ fn peer_client_send_receive_ack() {
                     received.borrow().len()
                 );
 
-                let msgs = received.borrow();
+                let msgs = received.borrow().clone();
                 assert_eq!(msgs[0].plaintext, b"hello peer");
                 assert_eq!(msgs[0].sender_device_id, device_a);
-                drop(msgs);
 
                 client_a.dispose().await;
                 client_b.dispose().await;

@@ -9,9 +9,7 @@ use serde_json::Value;
 
 use crate::custody::CustodyAdapter;
 use crate::error::{entry_error, Result};
-use crate::identity::{
-    enroll_device_identity, load_device_keypair, DeviceIdentity,
-};
+use crate::identity::{enroll_device_identity, load_device_keypair, DeviceIdentity};
 use crate::keys::generate_opaque_id;
 use crate::transcripts::pairing_proof_transcript;
 use crate::wire::account::{
@@ -77,7 +75,7 @@ pub struct PairingChallenge {
 
 #[derive(Debug, Clone)]
 pub enum BeginOutcome {
-    Challenge(PairingChallenge),
+    Challenge(Box<PairingChallenge>),
     Refused(String),
     Offline,
     Expired,
@@ -85,7 +83,7 @@ pub enum BeginOutcome {
 
 #[derive(Debug, Clone)]
 pub enum CompleteOutcome {
-    Enrolled(EnrolledDeviceRecord),
+    Enrolled(Box<EnrolledDeviceRecord>),
     Refused(String),
     /// Unknown effect — retry only via the same checkpointed operation.
     RetryRequired(String),
@@ -204,7 +202,11 @@ impl<'a, P: PairingEndpointPort> PairingSession<'a, P> {
                 format!(
                     "Pairing session in state {}; expected {}.",
                     self.state.as_str(),
-                    allowed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("|")
+                    allowed
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join("|")
                 ),
             ));
         }
@@ -291,16 +293,23 @@ impl<'a, P: PairingEndpointPort> PairingSession<'a, P> {
     ) -> Result<CompleteOutcome> {
         self.expect_state(&[PairingState::ChallengeIssued, PairingState::RetryRequired])?;
         let device = self.device.clone().ok_or_else(|| {
-            entry_error("pairing_state_invalid", "No issued challenge is bound to this session.")
+            entry_error(
+                "pairing_state_invalid",
+                "No issued challenge is bound to this session.",
+            )
         })?;
         let challenge_id = self.challenge_id.clone().unwrap();
         let own_target = self.target.clone().ok_or_else(|| {
-            entry_error("pairing_state_invalid", "No endpoint target is bound to this session.")
+            entry_error(
+                "pairing_state_invalid",
+                "No endpoint target is bound to this session.",
+            )
         })?;
         let own_account = self.account.clone().unwrap();
         if !is_binding(&serde_json::to_value(account)?)
             || account != &own_account
-            || canonical_account_action_target(target) != canonical_account_action_target(&own_target)
+            || canonical_account_action_target(target)
+                != canonical_account_action_target(&own_target)
             || !is_account_step_up_permit_id(permit_id)
         {
             return Err(entry_error(
@@ -308,23 +317,27 @@ impl<'a, P: PairingEndpointPort> PairingSession<'a, P> {
                 "A fresh action permit bound to this account, device and endpoint target is required.",
             ));
         }
-        let keypair = load_device_keypair(self.custody, None, &device.device_id)?
-            .ok_or_else(|| entry_error("custody_unavailable", "The paired device key is not in custody."))?;
-        let peer_json = self
-            .entry_peer_identity
-            .clone()
-            .unwrap_or(Value::Null);
-        let signature = crate::b64::b64u_encode(&keypair.sign(
-            pairing_proof_transcript(
-                &challenge_id,
-                &self.invite.invite_id,
-                &self.invite.endpoint_route_id,
-                &device.device_id,
-                &device.public_key,
-                self.entry_peer_identity.as_ref(),
-            )
-            .as_bytes(),
-        ));
+        let keypair =
+            load_device_keypair(self.custody, None, &device.device_id)?.ok_or_else(|| {
+                entry_error(
+                    "custody_unavailable",
+                    "The paired device key is not in custody.",
+                )
+            })?;
+        let peer_json = self.entry_peer_identity.clone().unwrap_or(Value::Null);
+        let signature = crate::b64::b64u_encode(
+            &keypair.sign(
+                pairing_proof_transcript(
+                    &challenge_id,
+                    &self.invite.invite_id,
+                    &self.invite.endpoint_route_id,
+                    &device.device_id,
+                    &device.public_key,
+                    self.entry_peer_identity.as_ref(),
+                )
+                .as_bytes(),
+            ),
+        );
         let completion = PairingCompletionRequest {
             invite: self.invite.to_json(),
             challenge_id: challenge_id.clone(),
@@ -347,7 +360,8 @@ impl<'a, P: PairingEndpointPort> PairingSession<'a, P> {
             Err(_) => {
                 self.state = PairingState::RetryRequired;
                 return Ok(CompleteOutcome::RetryRequired(
-                    "The pairing completion outcome is unknown; replay the checkpointed operation.".into(),
+                    "The pairing completion outcome is unknown; replay the checkpointed operation."
+                        .into(),
                 ));
             }
         };
@@ -373,7 +387,10 @@ impl<'a, P: PairingEndpointPort> PairingSession<'a, P> {
                     Some(id) => {
                         self.entry_peer_identity.is_some()
                             && expected_peer.is_some()
-                            && crate::wire::account::is_pairing_peer_identity(id, expected_peer.as_deref())
+                            && crate::wire::account::is_pairing_peer_identity(
+                                id,
+                                expected_peer.as_deref(),
+                            )
                     }
                 };
                 if capability_grant_ref != own_target.grant_ref
@@ -411,7 +428,8 @@ impl<'a, P: PairingEndpointPort> PairingSession<'a, P> {
                     fingerprint: device.fingerprint,
                     trust_binding,
                     invite_id: self.invite.invite_id.clone(),
-                    enrolled_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    enrolled_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     capability_grant_ref,
                     admission_generation,
                     revocation_revision,
@@ -419,7 +437,7 @@ impl<'a, P: PairingEndpointPort> PairingSession<'a, P> {
                 };
                 self.record = Some(record.clone());
                 self.state = PairingState::Enrolled;
-                Ok(CompleteOutcome::Enrolled(record))
+                Ok(CompleteOutcome::Enrolled(Box::new(record)))
             }
         }
     }

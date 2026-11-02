@@ -66,8 +66,14 @@ pub const PRIVATE_RELAY_OFFLINE_NEW_CALL_QUEUES: bool = false;
 
 fn envelope(kind: &str, extras: Map<String, Value>) -> Value {
     let mut map = Map::with_capacity(3 + extras.len());
-    map.insert("schemaVersion".into(), Value::String(PRIVATE_RELAY_SCHEMA_VERSION.into()));
-    map.insert("wireProtocol".into(), Value::String(PRIVATE_RELAY_WIRE_PROTOCOL.into()));
+    map.insert(
+        "schemaVersion".into(),
+        Value::String(PRIVATE_RELAY_SCHEMA_VERSION.into()),
+    );
+    map.insert(
+        "wireProtocol".into(),
+        Value::String(PRIVATE_RELAY_WIRE_PROTOCOL.into()),
+    );
     map.insert("kind".into(), Value::String(kind.into()));
     map.extend(extras);
     Value::Object(map)
@@ -96,7 +102,15 @@ pub struct RelayAdmission {
 pub fn parse_relay_admission_binding(value: &Value) -> Option<RelayAdmission> {
     if !has_exact_keys(
         value,
-        &["admissionGeneration", "deviceId", "mode", "revocationRevision", "role", "routeId", "tenantId"],
+        &[
+            "admissionGeneration",
+            "deviceId",
+            "mode",
+            "revocationRevision",
+            "role",
+            "routeId",
+            "tenantId",
+        ],
     ) {
         return None;
     }
@@ -115,7 +129,10 @@ pub fn parse_relay_admission_binding(value: &Value) -> Option<RelayAdmission> {
 impl RelayAdmission {
     pub fn to_json(&self) -> Value {
         let mut map = Map::new();
-        map.insert("admissionGeneration".into(), self.admission_generation.into());
+        map.insert(
+            "admissionGeneration".into(),
+            self.admission_generation.into(),
+        );
         map.insert("deviceId".into(), self.device_id.clone().into());
         map.insert("mode".into(), self.mode.clone().into());
         map.insert("revocationRevision".into(), self.revocation_revision.into());
@@ -163,10 +180,19 @@ pub fn parse_relay_limits(value: &Value) -> Option<RelayLimits> {
         (n >= 1 && n <= cap).then_some(n)
     };
     Some(RelayLimits {
-        max_frame_payload_bytes: bounded("maxFramePayloadBytes", limits::MAX_FRAME_PAYLOAD_BYTES as u64)?,
-        max_outstanding_bytes: bounded("maxOutstandingBytes", limits::MAX_OUTSTANDING_BYTES as u64)?,
+        max_frame_payload_bytes: bounded(
+            "maxFramePayloadBytes",
+            limits::MAX_FRAME_PAYLOAD_BYTES as u64,
+        )?,
+        max_outstanding_bytes: bounded(
+            "maxOutstandingBytes",
+            limits::MAX_OUTSTANDING_BYTES as u64,
+        )?,
         max_buffered_frames: bounded("maxBufferedFrames", limits::MAX_BUFFERED_FRAMES as u64)?,
-        max_message_rate_per_second: bounded("maxMessageRatePerSecond", limits::MAX_MESSAGE_RATE_PER_SECOND as u64)?,
+        max_message_rate_per_second: bounded(
+            "maxMessageRatePerSecond",
+            limits::MAX_MESSAGE_RATE_PER_SECOND as u64,
+        )?,
     })
 }
 
@@ -201,7 +227,14 @@ pub fn parse_session_open(value: &Value) -> Option<(String, RelayAdmission, Stri
     if !check_envelope(value, "session-open")
         || !has_exact_keys(
             value,
-            &["admission", "clientNonce", "kind", "purpose", "schemaVersion", "wireProtocol"],
+            &[
+                "admission",
+                "clientNonce",
+                "kind",
+                "purpose",
+                "schemaVersion",
+                "wireProtocol",
+            ],
         )
     {
         return None;
@@ -232,8 +265,17 @@ pub fn parse_session_admitted(value: &Value) -> Option<SessionAdmitted> {
         || !has_exact_keys(
             value,
             &[
-                "admittedGeneration", "cursors", "kind", "limits", "purpose", "reconnectGeneration",
-                "revocationRevision", "routeState", "schemaVersion", "serverNonce", "sessionId",
+                "admittedGeneration",
+                "cursors",
+                "kind",
+                "limits",
+                "purpose",
+                "reconnectGeneration",
+                "revocationRevision",
+                "routeState",
+                "schemaVersion",
+                "serverNonce",
+                "sessionId",
                 "wireProtocol",
             ],
         )
@@ -266,7 +308,11 @@ pub fn parse_session_rejected(value: &Value) -> Option<SessionRejected> {
         || !has_exact_keys(
             value,
             &[
-                "expectedRevocationRevision", "kind", "reason", "retryable", "schemaVersion",
+                "expectedRevocationRevision",
+                "kind",
+                "reason",
+                "retryable",
+                "schemaVersion",
                 "wireProtocol",
             ],
         )
@@ -308,7 +354,14 @@ pub fn parse_route_status(value: &Value) -> Option<RouteStatus> {
     if !check_envelope(value, "route-status")
         || !has_exact_keys(
             value,
-            &["generation", "kind", "routeId", "schemaVersion", "state", "wireProtocol"],
+            &[
+                "generation",
+                "kind",
+                "routeId",
+                "schemaVersion",
+                "state",
+                "wireProtocol",
+            ],
         )
     {
         return None;
@@ -348,8 +401,15 @@ pub fn parse_frame(value: &Value) -> Option<Frame> {
         || !has_exact_keys(
             value,
             &[
-                "final", "kind", "messageId", "payload", "routeId", "schemaVersion", "seq",
-                "sessionId", "wireProtocol",
+                "final",
+                "kind",
+                "messageId",
+                "payload",
+                "routeId",
+                "schemaVersion",
+                "seq",
+                "sessionId",
+                "wireProtocol",
             ],
         )
     {
@@ -380,7 +440,16 @@ pub fn create_frame_ack(route_id: &str, up_to_seq: u64) -> Value {
 
 pub fn parse_frame_ack(value: &Value) -> Option<(String, u64)> {
     if !check_envelope(value, "frame-ack")
-        || !has_exact_keys(value, &["kind", "routeId", "schemaVersion", "upToSeq", "wireProtocol"])
+        || !has_exact_keys(
+            value,
+            &[
+                "kind",
+                "routeId",
+                "schemaVersion",
+                "upToSeq",
+                "wireProtocol",
+            ],
+        )
     {
         return None;
     }
@@ -395,7 +464,14 @@ pub fn parse_frame_status(value: &Value) -> Option<(String, String, String)> {
     if !check_envelope(value, "frame-status")
         || !has_exact_keys(
             value,
-            &["kind", "messageId", "routeId", "schemaVersion", "state", "wireProtocol"],
+            &[
+                "kind",
+                "messageId",
+                "routeId",
+                "schemaVersion",
+                "state",
+                "wireProtocol",
+            ],
         )
     {
         return None;
@@ -410,7 +486,11 @@ pub fn parse_frame_status(value: &Value) -> Option<(String, String, String)> {
 
 // ---------------------------------------------------------------- close/etc
 
-pub fn create_session_close(session_id: &str, reason: &str, final_cursors: SequenceCursors) -> Value {
+pub fn create_session_close(
+    session_id: &str,
+    reason: &str,
+    final_cursors: SequenceCursors,
+) -> Value {
     let mut extras = Map::new();
     extras.insert("sessionId".into(), session_id.into());
     extras.insert("reason".into(), reason.into());
@@ -426,7 +506,12 @@ pub fn parse_session_close(value: &Value) -> Option<(String, String, SequenceCur
         || !has_exact_keys(
             value,
             &[
-                "finalCursors", "kind", "reason", "schemaVersion", "sessionId", "wireProtocol",
+                "finalCursors",
+                "kind",
+                "reason",
+                "schemaVersion",
+                "sessionId",
+                "wireProtocol",
             ],
         )
     {
@@ -473,8 +558,14 @@ pub fn parse_session_restored(value: &Value) -> Option<SessionRestored> {
         || !has_exact_keys(
             value,
             &[
-                "cursors", "gaps", "kind", "limits", "reconnectGeneration", "schemaVersion",
-                "sessionId", "wireProtocol",
+                "cursors",
+                "gaps",
+                "kind",
+                "limits",
+                "reconnectGeneration",
+                "schemaVersion",
+                "sessionId",
+                "wireProtocol",
             ],
         )
     {
@@ -498,7 +589,13 @@ pub fn parse_pairing_bootstrap(value: &Value) -> Option<(String, String)> {
     if !check_envelope(value, "pairing-bootstrap")
         || !has_exact_keys(
             value,
-            &["bootstrapId", "entrySessionId", "kind", "schemaVersion", "wireProtocol"],
+            &[
+                "bootstrapId",
+                "entrySessionId",
+                "kind",
+                "schemaVersion",
+                "wireProtocol",
+            ],
         )
     {
         return None;
@@ -521,18 +618,36 @@ pub fn relay_message_kind(value: &Value) -> Option<&'static str> {
         "session-open" => parse_session_open(value).is_some(),
         "session-admitted" => parse_session_admitted(value).is_some(),
         "session-rejected" => parse_session_rejected(value).is_some(),
-        "route-bind" => has_exact_keys(
-            value,
-            &[
-                "admissionGeneration", "kind", "routeId", "schemaVersion", "sessionId",
-                "wireProtocol",
-            ],
-        ) && opaque_id(get(value.as_object()?, "sessionId"), limits::MAX_OPAQUE_ID_BYTES).is_some()
-            && opaque_id(get(value.as_object()?, "routeId"), limits::MAX_OPAQUE_ID_BYTES).is_some()
-            && positive_revision(get(value.as_object()?, "admissionGeneration")).is_some(),
+        "route-bind" => {
+            has_exact_keys(
+                value,
+                &[
+                    "admissionGeneration",
+                    "kind",
+                    "routeId",
+                    "schemaVersion",
+                    "sessionId",
+                    "wireProtocol",
+                ],
+            ) && opaque_id(
+                get(value.as_object()?, "sessionId"),
+                limits::MAX_OPAQUE_ID_BYTES,
+            )
+            .is_some()
+                && opaque_id(
+                    get(value.as_object()?, "routeId"),
+                    limits::MAX_OPAQUE_ID_BYTES,
+                )
+                .is_some()
+                && positive_revision(get(value.as_object()?, "admissionGeneration")).is_some()
+        }
         "route-query" => {
             has_exact_keys(value, &["kind", "routeId", "schemaVersion", "wireProtocol"])
-                && opaque_id(get(value.as_object()?, "routeId"), limits::MAX_OPAQUE_ID_BYTES).is_some()
+                && opaque_id(
+                    get(value.as_object()?, "routeId"),
+                    limits::MAX_OPAQUE_ID_BYTES,
+                )
+                .is_some()
         }
         "route-status" => parse_route_status(value).is_some(),
         "frame" => parse_frame(value).is_some(),
@@ -542,9 +657,18 @@ pub fn relay_message_kind(value: &Value) -> Option<&'static str> {
             has_exact_keys(
                 value,
                 &[
-                    "grantBytes", "grantFrames", "kind", "routeId", "schemaVersion", "wireProtocol",
+                    "grantBytes",
+                    "grantFrames",
+                    "kind",
+                    "routeId",
+                    "schemaVersion",
+                    "wireProtocol",
                 ],
-            ) && opaque_id(get(value.as_object()?, "routeId"), limits::MAX_OPAQUE_ID_BYTES).is_some()
+            ) && opaque_id(
+                get(value.as_object()?, "routeId"),
+                limits::MAX_OPAQUE_ID_BYTES,
+            )
+            .is_some()
                 && positive_revision(get(value.as_object()?, "grantBytes")).is_some()
                 && positive_revision(get(value.as_object()?, "grantFrames")).is_some()
         }
@@ -554,8 +678,14 @@ pub fn relay_message_kind(value: &Value) -> Option<&'static str> {
             has_exact_keys(
                 value,
                 &[
-                    "admission", "clientNonce", "kind", "lastAcknowledged", "previousSessionId",
-                    "reconnectGeneration", "schemaVersion", "wireProtocol",
+                    "admission",
+                    "clientNonce",
+                    "kind",
+                    "lastAcknowledged",
+                    "previousSessionId",
+                    "reconnectGeneration",
+                    "schemaVersion",
+                    "wireProtocol",
                 ],
             ) && opaque_id(get(o, "previousSessionId"), limits::MAX_OPAQUE_ID_BYTES).is_some()
                 && parse_relay_admission_binding(get(o, "admission")).is_some()
@@ -600,7 +730,11 @@ pub struct FrameAccounting {
 
 /// `admitOutboundFrame` — bounded window accounting, refuses silently queued
 /// growth.
-pub fn admit_outbound_frame(accounting: FrameAccounting, frame: &Frame, limits: &RelayLimits) -> Option<FrameAccounting> {
+pub fn admit_outbound_frame(
+    accounting: FrameAccounting,
+    frame: &Frame,
+    limits: &RelayLimits,
+) -> Option<FrameAccounting> {
     let payload_bytes = (frame.payload.len() * 3).div_ceil(4) as u64;
     let bytes = accounting.outstanding_bytes + payload_bytes;
     let frames = accounting.outstanding_frames + 1;
@@ -619,7 +753,11 @@ pub fn acknowledge_frames(
     up_to_seq: u64,
     sent_frames: &[(u64, u64)],
 ) -> Option<FrameAccounting> {
-    let remaining: Vec<(u64, u64)> = sent_frames.iter().copied().filter(|(seq, _)| *seq > up_to_seq).collect();
+    let remaining: Vec<(u64, u64)> = sent_frames
+        .iter()
+        .copied()
+        .filter(|(seq, _)| *seq > up_to_seq)
+        .collect();
     if remaining.len() == sent_frames.len() && up_to_seq > 0 {
         return None;
     }
@@ -686,7 +824,11 @@ pub fn recovery_channel_admits_only_recovery(kind: &str, session_purpose: &str) 
     }
     matches!(
         kind,
-        "recovery-request" | "recovery-challenge" | "recovery-proof" | "recovery-result"
-            | "session-close" | "session-reconnect"
+        "recovery-request"
+            | "recovery-challenge"
+            | "recovery-proof"
+            | "recovery-result"
+            | "session-close"
+            | "session-reconnect"
     )
 }

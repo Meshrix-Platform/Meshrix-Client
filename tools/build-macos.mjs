@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 const scriptPath = fileURLToPath(import.meta.url);
 const toolsDir = path.dirname(scriptPath);
 const nativeDir = path.resolve(toolsDir, "..");
-const repoRoot = path.resolve(nativeDir, "../..");
+const repoRoot = nativeDir;
 const targetRoot = path.join(nativeDir, "target");
 const buildRoot = path.join(targetRoot, "macos-build");
 const cargoTargetDir = path.join(buildRoot, "cargo-target");
@@ -52,13 +52,13 @@ function printHelp() {
     [
       "Build the Meshrix Entry macOS CLI/TUI and GUI binaries for aarch64 and x86_64.",
       "",
-      "Usage: node apps/entry-native/tools/build-macos.mjs",
+      "Usage: node tools/build-macos.mjs",
       "",
       "The command compiles on the local macOS host with cargo and writes",
-      "build-manifest.json plus the four binaries under apps/entry-native/dist/macos.",
+      "build-manifest.json plus the four binaries under dist/macos.",
       "Packaging is separate. Both Rust targets are installed through rustup when",
       "missing. Cargo dependencies resolve from crates.io exactly as pinned in",
-      "apps/entry-native/Cargo.lock.",
+      "Cargo.lock.",
       "",
     ].join("\n"),
   );
@@ -471,7 +471,7 @@ async function main() {
   // inside the checkout would silently inherit the real tree's config.
   const stagedRoot = await mkdtemp(path.join(os.tmpdir(), "meshrix-macos-src-"));
   const stagedSourceDir = path.join(stagedRoot, "src");
-  const stagedNativeDir = path.join(stagedSourceDir, "apps", "entry-native");
+  const stagedNativeDir = stagedSourceDir;
   const env = cargoEnvironment(protocBinary);
   // `cc` resolves the SDK by spawning xcrun, which writes a cache under the
   // per-user temp directory and dlopens Xcode frameworks — neither fits the
@@ -483,7 +483,7 @@ async function main() {
   }
   try {
     await mkdir(stagedSourceDir, { recursive: true });
-    await stageWorkspace(stagedSourceDir, ["apps/entry-native", "assets"]);
+    await stageWorkspace(stagedSourceDir, ["."]);
     await ensureRustTargets(env, stagedNativeDir);
     const toolchain = await resolveRustToolchain(env, stagedNativeDir);
     const buildEnv = toolchain.env;

@@ -2,8 +2,8 @@
 //! `peer-crypto/bundle.ts`. Exact-key JSON, all fields bounded.
 
 use libsignal_protocol::{
-    GenericSignedPreKey, KyberPreKeyId, KyberPreKeyRecord, PreKeyBundle, PreKeyId,
-    PreKeyRecord, ProtocolAddress, PublicKey, SignedPreKeyId, SignedPreKeyRecord,
+    GenericSignedPreKey, KyberPreKeyId, KyberPreKeyRecord, PreKeyBundle, PreKeyId, PreKeyRecord,
+    ProtocolAddress, PublicKey, SignedPreKeyId, SignedPreKeyRecord,
 };
 use serde_json::Value;
 
@@ -17,13 +17,27 @@ use crate::peer::types::{
 };
 
 fn malformed() -> crate::error::EntryError {
-    entry_error("peer_bundle_malformed", "The peer prekey bundle is malformed or out of bounds.")
+    entry_error(
+        "peer_bundle_malformed",
+        "The peer prekey bundle is malformed or out of bounds.",
+    )
 }
 
 const BUNDLE_KEYS: &[&str] = &[
-    "format", "version", "peerId", "deviceId", "registrationId", "identityKey",
-    "signedPreKeyId", "signedPreKey", "signedPreKeySignature",
-    "preKeyId", "preKey", "kyberPreKeyId", "kyberPreKey", "kyberPreKeySignature",
+    "format",
+    "version",
+    "peerId",
+    "deviceId",
+    "registrationId",
+    "identityKey",
+    "signedPreKeyId",
+    "signedPreKey",
+    "signedPreKeySignature",
+    "preKeyId",
+    "preKey",
+    "kyberPreKeyId",
+    "kyberPreKey",
+    "kyberPreKeySignature",
 ];
 
 fn get_u32(v: &Value, key: &str) -> Result<u32> {
@@ -89,9 +103,18 @@ impl PeerPreKeyBundle {
             }
         }
         for required in [
-            "format", "version", "peerId", "deviceId", "registrationId", "identityKey",
-            "signedPreKeyId", "signedPreKey", "signedPreKeySignature",
-            "kyberPreKeyId", "kyberPreKey", "kyberPreKeySignature",
+            "format",
+            "version",
+            "peerId",
+            "deviceId",
+            "registrationId",
+            "identityKey",
+            "signedPreKeyId",
+            "signedPreKey",
+            "signedPreKeySignature",
+            "kyberPreKeyId",
+            "kyberPreKey",
+            "kyberPreKeySignature",
         ] {
             if !obj.contains_key(required) {
                 return Err(malformed());
@@ -149,16 +172,15 @@ impl PeerPreKeyBundle {
     pub fn to_signal_bundle(&self) -> Result<(ProtocolAddress, PreKeyBundle)> {
         let identity_key = libsignal_protocol::IdentityKey::try_from(self.identity_key.as_slice())
             .map_err(|_| malformed())?;
-        let device_id: libsignal_protocol::DeviceId = self
-            .device_id
-            .try_into()
-            .map_err(|_| malformed())?;
+        let device_id: libsignal_protocol::DeviceId =
+            self.device_id.try_into().map_err(|_| malformed())?;
         let address = ProtocolAddress::new(self.peer_id.clone(), device_id);
 
-        let signed_pre_key_public = PublicKey::deserialize(&self.signed_pre_key)
-            .map_err(|_| malformed())?;
-        let kyber_pre_key_public = libsignal_protocol::kem::PublicKey::deserialize(&self.kyber_pre_key)
-            .map_err(|_| malformed())?;
+        let signed_pre_key_public =
+            PublicKey::deserialize(&self.signed_pre_key).map_err(|_| malformed())?;
+        let kyber_pre_key_public =
+            libsignal_protocol::kem::PublicKey::deserialize(&self.kyber_pre_key)
+                .map_err(|_| malformed())?;
 
         let ec_pre_key = match (&self.pre_key_id, &self.pre_key) {
             (Some(id), Some(bytes)) => Some((
@@ -199,10 +221,16 @@ pub fn generate_peer_prekey_bundle(
         ));
     };
     let Some(signed_bytes) = store.load_signed_pre_key(signed_id)? else {
-        return Err(entry_error("peer_state_invalid", "The newest signed prekey cannot be loaded."));
+        return Err(entry_error(
+            "peer_state_invalid",
+            "The newest signed prekey cannot be loaded.",
+        ));
     };
     let signed = SignedPreKeyRecord::deserialize(&signed_bytes).map_err(|_| {
-        entry_error("peer_state_invalid", "The newest signed prekey cannot be deserialized.")
+        entry_error(
+            "peer_state_invalid",
+            "The newest signed prekey cannot be deserialized.",
+        )
     })?;
 
     let one_time = store
@@ -214,10 +242,16 @@ pub fn generate_peer_prekey_bundle(
     let (pre_key_id, pre_key) = match one_time {
         Some(entry) => {
             let Some(record) = store.load_pre_key(entry.id)? else {
-                return Err(entry_error("peer_state_invalid", "The chosen one-time prekey cannot be loaded."));
+                return Err(entry_error(
+                    "peer_state_invalid",
+                    "The chosen one-time prekey cannot be loaded.",
+                ));
             };
             let parsed = PreKeyRecord::deserialize(&record.record).map_err(|_| {
-                entry_error("peer_state_invalid", "The chosen one-time prekey cannot be deserialized.")
+                entry_error(
+                    "peer_state_invalid",
+                    "The chosen one-time prekey cannot be deserialized.",
+                )
             })?;
             store.save_pre_key(&StoredPreKeyRecord {
                 id: entry.id,
@@ -225,9 +259,21 @@ pub fn generate_peer_prekey_bundle(
                 record: record.record.clone(),
             })?;
             claimed_one_time = Some(entry.id);
-            (Some(entry.id), Some(parsed.public_key().map_err(|_| {
-                entry_error("peer_state_invalid", "The chosen one-time prekey has no public key.")
-            })?.serialize().to_vec()))
+            (
+                Some(entry.id),
+                Some(
+                    parsed
+                        .public_key()
+                        .map_err(|_| {
+                            entry_error(
+                                "peer_state_invalid",
+                                "The chosen one-time prekey has no public key.",
+                            )
+                        })?
+                        .serialize()
+                        .to_vec(),
+                ),
+            )
         }
         None => (None, None),
     };
@@ -240,7 +286,11 @@ pub fn generate_peer_prekey_bundle(
     let Some(kyber_entry) = kyber_entry else {
         if let Some(id) = claimed_one_time {
             if let Some(record) = store.load_pre_key(id)? {
-                let _ = store.save_pre_key(&StoredPreKeyRecord { id, state: PeerPrekeyState::Available, record: record.record });
+                let _ = store.save_pre_key(&StoredPreKeyRecord {
+                    id,
+                    state: PeerPrekeyState::Available,
+                    record: record.record,
+                });
             }
         }
         return Err(entry_error(
@@ -249,10 +299,16 @@ pub fn generate_peer_prekey_bundle(
         ));
     };
     let Some(kyber_record) = store.load_kyber_pre_key(kyber_entry.id)? else {
-        return Err(entry_error("peer_state_invalid", "The chosen Kyber prekey cannot be loaded."));
+        return Err(entry_error(
+            "peer_state_invalid",
+            "The chosen Kyber prekey cannot be loaded.",
+        ));
     };
     let kyber = KyberPreKeyRecord::deserialize(&kyber_record.record).map_err(|_| {
-        entry_error("peer_state_invalid", "The chosen Kyber prekey cannot be deserialized.")
+        entry_error(
+            "peer_state_invalid",
+            "The chosen Kyber prekey cannot be deserialized.",
+        )
     })?;
     if let Err(e) = store.save_kyber_pre_key(&StoredPreKeyRecord {
         id: kyber_entry.id,
@@ -261,38 +317,76 @@ pub fn generate_peer_prekey_bundle(
     }) {
         if let Some(id) = claimed_one_time {
             if let Some(record) = store.load_pre_key(id)? {
-                let _ = store.save_pre_key(&StoredPreKeyRecord { id, state: PeerPrekeyState::Available, record: record.record });
+                let _ = store.save_pre_key(&StoredPreKeyRecord {
+                    id,
+                    state: PeerPrekeyState::Available,
+                    record: record.record,
+                });
             }
         }
         return Err(e);
     }
 
-    let kyber_public = kyber
-        .public_key()
-        .map_err(|_| entry_error("peer_state_invalid", "The chosen Kyber prekey has no public key."))?;
-    let kyber_signature = kyber
-        .signature()
-        .map_err(|_| entry_error("peer_state_invalid", "The chosen Kyber prekey has no signature."))?;
+    let kyber_public = kyber.public_key().map_err(|_| {
+        entry_error(
+            "peer_state_invalid",
+            "The chosen Kyber prekey has no public key.",
+        )
+    })?;
+    let kyber_signature = kyber.signature().map_err(|_| {
+        entry_error(
+            "peer_state_invalid",
+            "The chosen Kyber prekey has no signature.",
+        )
+    })?;
 
     Ok(PeerPreKeyBundle {
         peer_id: identity.peer_id.clone(),
         device_id: identity.device_id,
         registration_id: identity.registration_id,
-        identity_key: identity.identity_key_pair().public_key().serialize().to_vec(),
-        signed_pre_key_id: signed.id().map_err(|_| entry_error("peer_state_invalid", "The signed prekey id cannot be read."))?.into(),
-        signed_pre_key: signed.public_key().map_err(|_| entry_error("peer_state_invalid", "The signed prekey public key cannot be read."))?.serialize().to_vec(),
-        signed_pre_key_signature: signed.signature().map_err(|_| entry_error("peer_state_invalid", "The signed prekey signature cannot be read."))?,
+        identity_key: identity
+            .identity_key_pair()
+            .public_key()
+            .serialize()
+            .to_vec(),
+        signed_pre_key_id: signed
+            .id()
+            .map_err(|_| entry_error("peer_state_invalid", "The signed prekey id cannot be read."))?
+            .into(),
+        signed_pre_key: signed
+            .public_key()
+            .map_err(|_| {
+                entry_error(
+                    "peer_state_invalid",
+                    "The signed prekey public key cannot be read.",
+                )
+            })?
+            .serialize()
+            .to_vec(),
+        signed_pre_key_signature: signed.signature().map_err(|_| {
+            entry_error(
+                "peer_state_invalid",
+                "The signed prekey signature cannot be read.",
+            )
+        })?,
         pre_key_id,
         pre_key,
-        kyber_pre_key_id: kyber.id().map_err(|_| entry_error("peer_state_invalid", "The Kyber prekey id cannot be read."))?.into(),
+        kyber_pre_key_id: kyber
+            .id()
+            .map_err(|_| entry_error("peer_state_invalid", "The Kyber prekey id cannot be read."))?
+            .into(),
         kyber_pre_key: kyber_public.serialize().to_vec(),
         kyber_pre_key_signature: kyber_signature,
     })
 }
 
 pub fn peer_bundle_from_json_text(text: &str) -> Result<PeerPreKeyBundle> {
-    let value: Value = serde_json::from_str(text)
-        .map_err(|_| entry_error("peer_bundle_malformed", "The peer prekey bundle is not JSON."))?;
+    let value: Value = serde_json::from_str(text).map_err(|_| {
+        entry_error(
+            "peer_bundle_malformed",
+            "The peer prekey bundle is not JSON.",
+        )
+    })?;
     PeerPreKeyBundle::from_json(&value)
 }
 

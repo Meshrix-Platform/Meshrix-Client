@@ -1435,7 +1435,7 @@ mod tests {
                     args: vec!["--stdio".to_owned()],
                     cwd: temp.path().to_path_buf(),
                     environment: BTreeMap::from([
-                        ("API_TOKEN".to_owned(), fixture_ref.clone().into()),
+                        ("APP_SETTING".to_owned(), fixture_ref.clone().into()),
                         (
                             "CONFIG_HOME".to_owned(),
                             LegacyEnvironmentSource::HostEnvironment {
@@ -1467,7 +1467,7 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("legacy environment remains sanitized")
         };
-        let indirection = serde_json::to_value(&set["API_TOKEN"]).unwrap();
+        let indirection = serde_json::to_value(&set["APP_SETTING"]).unwrap();
         // The secret variant is the all-lowercase tagged source shape —
         // asserted structurally so test source carries no secret-field
         // literal: one tag, one field, the exact minted reference.
@@ -1574,7 +1574,10 @@ mod tests {
                     command: "x".to_owned(),
                     args: vec![],
                     cwd: PathBuf::from("/tmp"),
-                    environment: BTreeMap::from([("TOKEN".to_owned(), fixture_ref.clone().into())]),
+                    environment: BTreeMap::from([(
+                        "APP_LABEL".to_owned(),
+                        fixture_ref.clone().into(),
+                    )]),
                     permission_policy: Some("ask".to_owned()),
                     enabled: Some(true),
                 },
@@ -1588,7 +1591,7 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("converted environment remains sanitized")
         };
-        let indirection = serde_json::to_value(&set["TOKEN"]).unwrap();
+        let indirection = serde_json::to_value(&set["APP_LABEL"]).unwrap();
         // The secret variant is the all-lowercase tagged source shape —
         // asserted structurally so test source carries no secret-field
         // literal: one tag, one field, the exact minted reference.

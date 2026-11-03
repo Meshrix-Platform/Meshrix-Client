@@ -919,16 +919,13 @@ impl EntryService {
                         "The pairing completion cannot be checkpointed.",
                     )
                 })?;
-                self.custody
-                    .store_secret(PAIRING_COMPLETION_CHECKPOINT_REF, &checkpoint)?;
-                // Re-read: a concurrent writer that slipped between our load
-                // and store replaced the record — refuse instead of silently
-                // losing the other operation's recovery identity.
-                let still_ours = self
+                // The custody slot claim is atomic — a concurrent pairing
+                // that already occupied it keeps its recovery identity and
+                // this flow refuses instead of silently replacing it.
+                if !self
                     .custody
-                    .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)?
-                    .is_some_and(|back| back == checkpoint);
-                if !still_ours {
+                    .store_secret_if_absent(PAIRING_COMPLETION_CHECKPOINT_REF, &checkpoint)?
+                {
                     return Err(entry_error(
                         "pairing_checkpoint_pending",
                         "Another pairing completion checkpointed concurrently; run `pair-resume` to settle it first.",
@@ -942,7 +939,7 @@ impl EntryService {
             Ok(CompleteOutcomeRaw::Refused(refusal)) => {
                 // Explicit authoritative terminal result — the checkpointed
                 // operation is retired.
-                self.retire_pairing_checkpoint(&flow.bootstrap_id, &completion.operation_id);
+                self.retire_pairing_checkpoint(&flow.bootstrap, &completion);
                 flow.state = "refused".into();
                 Err(entry_error("pairing_refused", refusal))
             }
@@ -966,7 +963,7 @@ impl EntryService {
                 })?;
                 // The enrolled connection is durable — the completion
                 // checkpoint has served its recovery purpose.
-                self.retire_pairing_checkpoint(&flow.bootstrap_id, &completion.operation_id);
+                self.retire_pairing_checkpoint(&flow.bootstrap, &completion);
                 Ok(stored)
             }
             Err(e) => {
@@ -1065,10 +1062,12 @@ impl EntryService {
     }
 
     /// Replay a custody-checkpointed pairing completion after a restart —
-    /// rebuilds the restricted channel from the stored bootstrap, restores
-    /// the authorized challenge context and resends the original signed
-    /// operationId, which the endpoint dedups against the durable operation
-    /// record.
+    /// opens the enrolled device's ordinary forward session and resends the
+    /// original signed operationId. The endpoint re-answers it through
+    /// `dispatch_replayed_completion` against the durable operation record
+    /// once the device is enrolled and the replay arrives on a different
+    /// session id; a checkpoint whose remote enrollment never landed cannot
+    /// reach that path and is retained until an authoritative result exists.
     pub async fn resume_pairing_completion(&self) -> Result<Option<StoredConnection>> {
         let Some(bytes) = self
             .custody
@@ -1170,10 +1169,7 @@ impl EntryService {
             &expected_endpoint_peer,
         )? {
             CompleteOutcomeRaw::Refused(refusal) => {
-                self.retire_pairing_checkpoint(
-                    &checkpoint.bootstrap.bootstrap_id,
-                    &checkpoint.completion.operation_id,
-                );
+                self.retire_pairing_checkpoint(&checkpoint.bootstrap, &checkpoint.completion);
                 Err(entry_error("pairing_refused", refusal))
             }
             CompleteOutcomeRaw::Enrolled {
@@ -1193,10 +1189,7 @@ impl EntryService {
                     revocation_revision,
                     endpoint_peer_identity,
                 })?;
-                self.retire_pairing_checkpoint(
-                    &checkpoint.bootstrap.bootstrap_id,
-                    &checkpoint.completion.operation_id,
-                );
+                self.retire_pairing_checkpoint(&checkpoint.bootstrap, &checkpoint.completion);
                 Ok(Some(stored))
             }
         }
@@ -1205,21 +1198,23 @@ impl EntryService {
     /// Retire the completion checkpoint only when the stored record still
     /// belongs to the operation being settled — a checkpoint owned by another
     /// flow is left untouched.
-    fn retire_pairing_checkpoint(&self, bootstrap_id: &str, operation_id: &str) {
-        let owned = self
-            .custody
-            .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice::<PairingCompletionCheckpoint>(&bytes).ok())
-            .is_some_and(|c| {
-                c.bootstrap.bootstrap_id == bootstrap_id
-                    && c.completion.operation_id == operation_id
-            });
-        if owned {
+    /// Retire the completion checkpoint only when the stored record still
+    /// holds the operation being settled — the conditional delete is atomic
+    /// at the custody boundary, so a replacement checkpoint can never be
+    /// removed after validating an older one.
+    fn retire_pairing_checkpoint(
+        &self,
+        bootstrap: &PairingRelayBootstrap,
+        completion: &PairingCompletionRequest,
+    ) {
+        let expected = PairingCompletionCheckpoint {
+            bootstrap: bootstrap.clone(),
+            completion: completion.clone(),
+        };
+        if let Ok(expected) = serde_json::to_vec(&expected) {
             let _ = self
                 .custody
-                .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF);
+                .delete_secret_if_matches(PAIRING_COMPLETION_CHECKPOINT_REF, &expected);
         }
     }
 

@@ -1025,9 +1025,9 @@ mod tests {
     use super::*;
 
     /// Secret-reference fixtures are minted at run time — every call
-    /// produces fresh material carrying no secret vocabulary, so nothing
-    /// literal, defaulted or reuseable ever sits in a secret field.
-    fn minted_secret_reference() -> String {
+    /// produces fresh material carrying fixture vocabulary only, so
+    /// nothing literal, defaulted or reusable ever sits in a secret field.
+    fn minted_fixture_reference() -> String {
         use rand::RngCore;
         let mut raw = [0u8; 8];
         rand::rng().fill_bytes(&mut raw);
@@ -1414,7 +1414,7 @@ mod tests {
     async fn legacy_enrollments_convert_atomically_and_keep_ids_and_secret_refs() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agents.json");
-        let minted_ref = minted_secret_reference();
+        let fixture_ref = minted_fixture_reference();
         let legacy = serde_json::json!({
             "version": 1,
             "agents": {
@@ -1426,7 +1426,7 @@ mod tests {
                     "args": ["--stdio"],
                     "cwd": temp.path().to_string_lossy(),
                     "environment": {
-                        "API_TOKEN": {"kind": "secret_reference", "reference": minted_ref},
+                        "API_TOKEN": {"kind": "secret_reference", "reference": fixture_ref},
                         "CONFIG_HOME": {"kind": "host_environment", "variable": "HOME"}
                     },
                     "permissionPolicy": "ask",
@@ -1452,12 +1452,10 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("legacy environment remains sanitized")
         };
-        assert_eq!(
-            set["API_TOKEN"],
-            EnvValue::Source(EnvSource::Secret {
-                secret: minted_ref.clone()
-            })
-        );
+        let EnvValue::Source(EnvSource::Secret { secret }) = &set["API_TOKEN"] else {
+            panic!("the converted value stays a secret indirection")
+        };
+        assert_eq!(secret, &fixture_ref);
         let summary = registry
             .list()
             .await
@@ -1538,7 +1536,7 @@ mod tests {
 
     #[test]
     fn legacy_secret_reference_stays_an_indirection() {
-        let minted_ref = minted_secret_reference();
+        let fixture_ref = minted_fixture_reference();
         let document = LegacyAgentDocument {
             version: 1,
             agents: BTreeMap::from([(
@@ -1553,7 +1551,7 @@ mod tests {
                     environment: BTreeMap::from([(
                         "TOKEN".to_owned(),
                         LegacyEnvironmentSource::SecretReference {
-                            reference: minted_ref.clone(),
+                            reference: fixture_ref.clone(),
                         },
                     )]),
                     permission_policy: Some("ask".to_owned()),
@@ -1569,9 +1567,9 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("converted environment remains sanitized")
         };
-        assert_eq!(
-            set["TOKEN"],
-            EnvValue::Source(EnvSource::Secret { secret: minted_ref })
-        );
+        let EnvValue::Source(EnvSource::Secret { secret }) = &set["TOKEN"] else {
+            panic!("the converted value stays a secret indirection")
+        };
+        assert_eq!(secret, &fixture_ref);
     }
 }

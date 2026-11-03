@@ -54,6 +54,38 @@ impl FileCustodyAdapter {
         let key = hkdf_label(&self.wrap_secret, ENTRY_CUSTODY_FILE_LABEL, 32);
         Aes256Gcm::new_from_slice(&key).expect("32-byte key is valid AES-256")
     }
+
+    /// Serialize the encrypted envelope for one ref — shared by the
+    /// replace and create-only store paths.
+    fn envelope_for(&self, ref_: &str, secret: &[u8]) -> Result<(String, Vec<u8>)> {
+        let mut salt = [0u8; SALT_BYTES];
+        let mut iv = [0u8; IV_BYTES];
+        rand::rng().fill(&mut salt);
+        rand::rng().fill(&mut iv);
+        let ciphertext = self
+            .cipher()
+            .encrypt(
+                Nonce::from_slice(&iv),
+                aes_gcm::aead::Payload {
+                    msg: secret,
+                    aad: &aad_for(ref_, &salt),
+                },
+            )
+            .map_err(|_| entry_error("custody_payload_invalid", "Custody encryption failed."))?;
+        let body = serde_json::json!({
+            "schemaVersion": ENTRY_CUSTODY_FILE_SCHEMA,
+            "kind": "entry-custody-file",
+            "ref": ref_,
+            "salt": b64u_encode(&salt),
+            "nonce": b64u_encode(&iv),
+            "ciphertext": b64u_encode(&ciphertext),
+        });
+        let nonce_tag = b64u_encode(&iv[..6]);
+        Ok((
+            nonce_tag,
+            format!("{}\n", serde_json::to_string(&body)?).into_bytes(),
+        ))
+    }
 }
 
 impl CustodyAdapter for FileCustodyAdapter {
@@ -84,35 +116,10 @@ impl CustodyAdapter for FileCustodyAdapter {
                 ),
             ));
         }
-        let mut salt = [0u8; SALT_BYTES];
-        let mut iv = [0u8; IV_BYTES];
-        rand::rng().fill(&mut salt);
-        rand::rng().fill(&mut iv);
-        let ciphertext = self
-            .cipher()
-            .encrypt(
-                Nonce::from_slice(&iv),
-                aes_gcm::aead::Payload {
-                    msg: secret,
-                    aad: &aad_for(ref_, &salt),
-                },
-            )
-            .map_err(|_| entry_error("custody_payload_invalid", "Custody encryption failed."))?;
-        let body = serde_json::json!({
-            "schemaVersion": ENTRY_CUSTODY_FILE_SCHEMA,
-            "kind": "entry-custody-file",
-            "ref": ref_,
-            "salt": b64u_encode(&salt),
-            "nonce": b64u_encode(&iv),
-            "ciphertext": b64u_encode(&ciphertext),
-        });
+        let (nonce_tag, bytes) = self.envelope_for(ref_, secret)?;
         let file = custody_path(&self.data_dir, ref_);
-        let tmp = file.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            b64u_encode(&salt[..6])
-        ));
-        fs::write(&tmp, format!("{}\n", serde_json::to_string(&body)?))?;
+        let tmp = file.with_extension(format!("{}.{}.tmp", std::process::id(), nonce_tag));
+        fs::write(&tmp, &bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -183,6 +190,41 @@ impl CustodyAdapter for FileCustodyAdapter {
         match fs::remove_file(custody_path(&self.data_dir, ref_)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// `O_EXCL` create — the slot file itself is the atomic claim, so two
+    /// processes racing on the same ref cannot both occupy it.
+    fn store_secret_if_absent(&self, ref_: &str, secret: &[u8]) -> Result<bool> {
+        let ref_ = assert_custody_ref(ref_)?;
+        if !self.available() {
+            return Err(entry_error(
+                "custody_unavailable",
+                format!(
+                    "File custody directory {} is not writable.",
+                    self.data_dir.display()
+                ),
+            ));
+        }
+        let (_tag, bytes) = self.envelope_for(ref_, secret)?;
+        let file = custody_path(&self.data_dir, ref_);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(&bytes)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e.into()),
         }
     }

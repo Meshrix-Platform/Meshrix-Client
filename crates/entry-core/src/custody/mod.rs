@@ -57,6 +57,26 @@ pub trait CustodyAdapter: Send + Sync {
     fn load_secret(&self, ref_: &str) -> Result<Option<Vec<u8>>>;
     /// Remove the entry; deleting an absent ref is a no-op.
     fn delete_secret(&self, ref_: &str) -> Result<()>;
+    /// Store only when the slot is empty — `Ok(false)` when occupied.
+    /// File custody overrides this with an atomic create; the default
+    /// load-then-store sequence is the contract for backends that serialize
+    /// writes natively.
+    fn store_secret_if_absent(&self, ref_: &str, secret: &[u8]) -> Result<bool> {
+        if self.load_secret(ref_)?.is_some() {
+            return Ok(false);
+        }
+        self.store_secret(ref_, secret)?;
+        Ok(true)
+    }
+    /// Delete only when the slot still holds `expected` — `Ok(false)` when
+    /// absent or owned by different content.
+    fn delete_secret_if_matches(&self, ref_: &str, expected: &[u8]) -> Result<bool> {
+        if self.load_secret(ref_)?.as_deref() != Some(expected) {
+            return Ok(false);
+        }
+        self.delete_secret(ref_)?;
+        Ok(true)
+    }
 }
 
 /// Custody selection — same contract as `selectCustodyAdapter`:

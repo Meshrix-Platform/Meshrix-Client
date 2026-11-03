@@ -232,7 +232,12 @@ async fn channel_task<S>(
                                 // dispatch boundary.
                                 if let Err(_e) = writer.flush().await {
                                     let _ = submit.reply.send(Err(entry_error("entry_inner_lost", "The request could not be fully written to the inner channel; the operation status is unknown.").with_effect("unknown")));
-                                    continue;
+                                    // A write-side failure leaves the stream
+                                    // damaged — end the channel so the
+                                    // terminal sweep settles every pending
+                                    // request and on_lost fires.
+                                    fail_cause = Some(entry_error("entry_inner_lost", "The inner channel write failed."));
+                                    break;
                                 }
                                 state.order.push_back(key.clone());
                                 state.map.insert(key, PendingRequest { dispatched: true, reply: submit.reply, deadline });
@@ -244,6 +249,8 @@ async fn channel_task<S>(
                                 } else {
                                     let _ = submit.reply.send(Err(entry_error("entry_inner_lost", "The request could not be fully written to the inner channel; the operation status is unknown.").with_effect("unknown")));
                                 }
+                                fail_cause = Some(entry_error("entry_inner_lost", "The inner channel write failed."));
+                                break;
                             }
                         }
                     }

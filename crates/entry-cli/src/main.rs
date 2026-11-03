@@ -320,10 +320,11 @@ enum EndpointCommand {
     },
 }
 
-fn data_dir(cli: &Cli) -> PathBuf {
+fn data_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
     cli.data_dir
         .clone()
-        .unwrap_or_else(meshrix_entry_core::service::default_data_dir)
+        .or_else(meshrix_entry_core::service::default_data_dir)
+        .context("no per-user data directory could be resolved; pass --data-dir explicitly")
 }
 
 fn open_service(cli: &Cli) -> anyhow::Result<EntryService> {
@@ -343,7 +344,7 @@ fn open_service(cli: &Cli) -> anyhow::Result<EntryService> {
             .try_into()
             .map_err(|_| anyhow::anyhow!("custody secret must be exactly 32 bytes (64 hex)"))?;
         Some(FileCustodyOpts {
-            data_dir: data_dir(cli).join("custody"),
+            data_dir: data_dir(cli)?.join("custody"),
             wrap_secret,
         })
     } else {
@@ -367,7 +368,7 @@ fn open_service(cli: &Cli) -> anyhow::Result<EntryService> {
         custody,
         file_custody,
     };
-    Ok(EntryService::open(data_dir(cli), config)?)
+    Ok(EntryService::open(data_dir(cli)?, config)?)
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {

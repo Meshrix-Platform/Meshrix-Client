@@ -30,7 +30,9 @@ pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Total bytes a message-bearing queue may hold back: the message-count cap
 /// is derived per channel as `QUEUE_BYTE_BUDGET / max_message_bytes` so the
-/// worst-case backlog is bounded by bytes, not by count alone.
+/// worst-case backlog is bounded by bytes, not by count alone. Fixed product
+/// limit — deliberately not operator-tunable; backpressure is the designed
+/// response to a full queue.
 pub(crate) const QUEUE_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 
 pub(crate) fn queue_capacity(max_message_bytes: usize) -> usize {
@@ -58,6 +60,9 @@ type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct WsSink {
     inner: Arc<Mutex<Inner>>,
     open: Arc<AtomicBool>,
+    /// Signalled when the installed outbound queue frees a slot and once on
+    /// install/close — `writable` waiters re-check against the live tx.
+    out_capacity: Arc<tokio::sync::Notify>,
 }
 
 struct Inner {
@@ -69,17 +74,44 @@ impl WsSink {
         Self {
             inner: Arc::new(Mutex::new(Inner { tx: None })),
             open: Arc::new(AtomicBool::new(false)),
+            out_capacity: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
     fn install(&self, tx: mpsc::Sender<String>) {
         self.inner.lock().unwrap().tx = Some(tx);
         self.open.store(true, Ordering::SeqCst);
+        self.out_capacity.notify_waiters();
     }
 
     fn mark_closed(&self) {
         self.open.store(false, Ordering::SeqCst);
         self.inner.lock().unwrap().tx = None;
+        self.out_capacity.notify_waiters();
+    }
+
+    /// Called by the write loop whenever a queued frame leaves — a freed
+    /// slot is the only event `writable` waiters need to re-check.
+    fn note_outbound_drained(&self) {
+        self.out_capacity.notify_one();
+    }
+
+    /// Resolves `true` once the live outbound queue can accept another
+    /// message, `false` when the sink is closed (no installed socket).
+    /// Recoverable backpressure: callers hold the record and retry here
+    /// instead of dropping it.
+    pub async fn writable(&self) -> bool {
+        loop {
+            {
+                let inner = self.inner.lock().unwrap();
+                match &inner.tx {
+                    Some(tx) if tx.capacity() > 0 => return true,
+                    None => return false,
+                    _ => {}
+                }
+            }
+            self.out_capacity.notified().await;
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -366,6 +398,9 @@ impl TransportActor {
             tokio::select! {
                 outgoing = out_rx.recv() => {
                     if let Some(text) = outgoing {
+                        // The recv freed a queue slot before the socket
+                        // write resolves — wake backpressure waiters.
+                        self.sink.note_outbound_drained();
                         if write.send(WsMessage::Text(text.into())).await.is_err() {
                             return SocketOutcome::ClosedByPeer;
                         }

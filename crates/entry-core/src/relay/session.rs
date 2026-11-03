@@ -54,6 +54,10 @@ pub enum OutboundRefusal {
     /// The transport could not accept the frame — the session is effectively
     /// dead (dispatch evidence: unknown).
     TransportLost,
+    /// The transport's bounded outbound queue is full — the frame was never
+    /// accepted and no sequence/accounting was committed. Recoverable: hold
+    /// the record and retry once the queue drains.
+    TransportBackpressure,
 }
 
 #[derive(Debug)]
@@ -296,18 +300,26 @@ impl<T: TransportPort> PrivateRelaySession<T> {
                 },
             );
         };
-        self.accounting = accounting;
-        self.sent_frames.push((
-            self.next_seq,
-            (payload_base64url.len() * 3).div_ceil(4) as u64,
-        ));
-        self.next_seq += 1;
-        self.transition("frame");
         let wire = create_frame(&frame);
-        if self.transport.send(&wire).is_err() {
-            return Err(OutboundRefusal::TransportLost);
+        // Sequence and accounting commit only after the transport accepted
+        // the frame — a refused send leaves `next_seq`/`sent_frames`
+        // untouched, so a retry emits the identical frame with no gap.
+        match self.transport.send(&wire) {
+            Ok(()) => {
+                self.accounting = accounting;
+                self.sent_frames.push((
+                    self.next_seq,
+                    (payload_base64url.len() * 3).div_ceil(4) as u64,
+                ));
+                self.next_seq += 1;
+                self.transition("frame");
+                Ok(true)
+            }
+            Err(e) if e.code == "entry_transport_backpressure" => {
+                Err(OutboundRefusal::TransportBackpressure)
+            }
+            Err(_) => Err(OutboundRefusal::TransportLost),
         }
-        Ok(true)
     }
 
     pub fn close(&mut self, reason: &str) -> bool {

@@ -3070,7 +3070,8 @@ fn main() -> eframe::Result<()> {
 
     let data_dir = std::env::var_os("MESHRIX_ENTRY_DATA_DIR")
         .map(Into::into)
-        .unwrap_or_else(meshrix_entry_core::service::default_data_dir);
+        .or_else(meshrix_entry_core::service::default_data_dir)
+        .expect("no per-user data directory could be resolved; set MESHRIX_ENTRY_DATA_DIR");
 
     let custody = std::env::var("MESHRIX_CUSTODY").unwrap_or_else(|_| "auto".into());
     let file_custody = if custody == "file" {

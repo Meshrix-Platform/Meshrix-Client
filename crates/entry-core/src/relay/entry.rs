@@ -25,7 +25,7 @@ use crate::wire::session::RelayAdmission;
 use super::frame_io::{frame_io_default, FrameIoHandle};
 use super::inner_channel::{spawn_inner_channel, InnerChannelHandle, INNER_LINE_MAX_BYTES};
 use super::inner_tls::{inner_server_name, pinned_connector};
-use super::session::{PrivateRelaySession, SessionEvent, TransportPort};
+use super::session::{OutboundRefusal, PrivateRelaySession, SessionEvent, TransportPort};
 use super::transport::{queue_capacity, WsEvent, WsSink, WssRelayTransport};
 
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
@@ -237,6 +237,7 @@ impl EntrySession {
             peer_detached: false,
             peer_tx,
             peer_pending: None,
+            pending_outbound: None,
             handshake_pending: false,
             ready_waiters: vec![ready_tx],
             status_queries: HashMap::new(),
@@ -460,6 +461,10 @@ impl EntrySession {
     }
 }
 
+/// Waiters sharing one in-flight operation query plus the query deadline —
+/// the earliest waiter's deadline governs the whole entry.
+type StatusQueryWaiters = (Vec<oneshot::Sender<Result<Value>>>, Instant);
+
 struct Actor {
     transport: WssRelayTransport,
     session: PrivateRelaySession<WsSink>,
@@ -476,9 +481,15 @@ struct Actor {
     /// arm is gated on this being `None`, so the backlog stops at the relay
     /// instead of piling into process memory.
     peer_pending: Option<Value>,
+    /// One TLS record refused by a full transport out-queue — held until
+    /// `writable` signals capacity, never dropped and never reordered (the
+    /// drain arm pauses while this is `Some`).
+    pending_outbound: Option<Vec<u8>>,
     handshake_pending: bool,
     ready_waiters: Vec<oneshot::Sender<Result<()>>>,
-    status_queries: HashMap<String, (oneshot::Sender<Result<Value>>, Instant)>,
+    /// One in-flight operation query per id, shared by every waiter — a
+    /// duplicate query joins the existing entry instead of replacing it.
+    status_queries: HashMap<String, StatusQueryWaiters>,
     note_tx: Option<mpsc::UnboundedSender<ActorNote>>,
     note_rx: mpsc::UnboundedReceiver<ActorNote>,
     events_tx: watch::Sender<EntrySessionEvent>,
@@ -515,8 +526,30 @@ impl Actor {
     }
 
     fn fail_status_queries(&mut self, error: &EntryError) {
-        for (_, (reply, _)) in self.status_queries.drain() {
-            let _ = reply.send(Err(error.clone()));
+        for (_, (waiters, _)) in self.status_queries.drain() {
+            for reply in waiters {
+                let _ = reply.send(Err(error.clone()));
+            }
+        }
+    }
+
+    /// Emit one drained TLS record as a relay frame. A full transport queue
+    /// parks the record in `pending_outbound` (sequence uncommitted, retry
+    /// reproduces the identical frame); session-level refusals and a lost
+    /// transport stay terminal — the TLS write side sees a failed socket.
+    fn send_outbound_record(&mut self, record: Vec<u8>) {
+        let payload = b64u_encode(&record);
+        match self.session.send_payload(&payload, None, false) {
+            Ok(true) => {
+                tracing::debug!(bytes = %record.len(), "entry outbound frame sent");
+            }
+            Err(OutboundRefusal::TransportBackpressure) => {
+                self.pending_outbound = Some(record);
+            }
+            Ok(false) | Err(_) => {
+                self.pump_drain = None;
+                self.teardown_channel("entry_transport_lost");
+            }
         }
     }
 
@@ -530,6 +563,7 @@ impl Actor {
             pump.close();
         }
         self.pump_drain = None;
+        self.pending_outbound = None;
     }
 
     /// Fires for both session-admitted and session-restored: a restored
@@ -804,16 +838,28 @@ impl Actor {
                                     )));
                                 }
                                 Some((principal_ref, generation)) => {
-                                    let deadline = Instant::now() + self.options.operation_query_timeout;
-                                    self.status_queries.insert(operation_id.clone(), (reply, deadline));
-                                    let query = create_operation_query(&operation_id, principal_ref, *generation);
-                                    if self.transport.sink().send(&query).is_err() {
-                                        let (reply, _) = self.status_queries.remove(&operation_id).unwrap();
-                                        let _ = reply.send(Err(entry_error(
-                                            "endpoint_unreachable",
-                                            "The operation query could not be sent to the relay.",
-                                        )
-                                        .with_effect("unknown")));
+                                    // Coalesce duplicate queries for one
+                                    // operation id: the in-flight query's
+                                    // result answers every registered waiter.
+                                    match self.status_queries.entry(operation_id.clone()) {
+                                        std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                                            occupied.get_mut().0.push(reply);
+                                        }
+                                        std::collections::hash_map::Entry::Vacant(vacant) => {
+                                            let deadline = Instant::now() + self.options.operation_query_timeout;
+                                            vacant.insert((vec![reply], deadline));
+                                            let query = create_operation_query(&operation_id, principal_ref, *generation);
+                                            if self.transport.sink().send(&query).is_err() {
+                                                let (waiters, _) = self.status_queries.remove(&operation_id).unwrap();
+                                                for reply in waiters {
+                                                    let _ = reply.send(Err(entry_error(
+                                                        "endpoint_unreachable",
+                                                        "The operation query could not be sent to the relay.",
+                                                    )
+                                                    .with_effect("unknown")));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -881,8 +927,10 @@ impl Actor {
                             if kind.as_deref() == Some("operation-status") {
                                 if let Some(status) = parse_operation_status(&message) {
                                     let _ = self.events_tx.send(EntrySessionEvent::OperationStatus(message.clone()));
-                                    if let Some((reply, _)) = self.status_queries.remove(&status.operation_id) {
-                                        let _ = reply.send(Ok(message.clone()));
+                                    if let Some((waiters, _)) = self.status_queries.remove(&status.operation_id) {
+                                        for reply in waiters {
+                                            let _ = reply.send(Ok(message.clone()));
+                                        }
                                     }
                                 }
                             }
@@ -917,31 +965,37 @@ impl Actor {
                         }
                     }
                 }
+                // A parked record owns the lane until `writable` retries it —
+                // draining newer records past it would reorder TLS output.
                 drain = async {
                     match self.pump_drain.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
-                } => {
+                }, if self.pending_outbound.is_none() => {
                     match drain {
-                        Some(record) => {
-                            let payload = b64u_encode(&record);
-                            match self.session.send_payload(&payload, None, false) {
-                                Ok(true) => {
-                                    tracing::debug!(bytes = %record.len(), "entry outbound frame sent");
-                                }
-                                Ok(false) | Err(_) => {
-                                    // Refused (backpressure/oversize/not
-                                    // streaming) or transport lost: the TLS
-                                    // write side must see a failed socket —
-                                    // drop the drain so FrameIo writes break
-                                    // and the channel reports honestly.
-                                    self.pump_drain = None;
-                                    self.teardown_channel("relay_backpressure");
-                                }
-                            }
-                        }
+                        Some(record) => self.send_outbound_record(record),
                         None => { self.pump_drain = None; }
+                    }
+                }
+                // Recoverable out-queue backpressure: `writable` resolves
+                // once the installed socket's bounded queue frees a slot.
+                // `false` means the sink closed for good — the parked record
+                // is undeliverable and the TLS side must see the loss.
+                writable = {
+                    let sink = self.transport.sink();
+                    async move { sink.writable().await }
+                }, if self.pending_outbound.is_some() => {
+                    match writable {
+                        true => {
+                            let record = self.pending_outbound.take().expect("pending outbound gate");
+                            self.send_outbound_record(record);
+                        }
+                        false => {
+                            self.pending_outbound = None;
+                            self.pump_drain = None;
+                            self.teardown_channel("entry_transport_lost");
+                        }
                     }
                 }
                 note = self.note_rx.recv() => {
@@ -999,12 +1053,14 @@ impl Actor {
                         .map(|(k, _)| k.clone())
                         .collect();
                     for op_id in expired {
-                        if let Some((reply, _)) = self.status_queries.remove(&op_id) {
-                            let _ = reply.send(Err(entry_error(
-                                "entry_operation_query_timeout",
-                                "The endpoint did not answer the operation query; the status stays unknown.",
-                            )
-                            .with_effect("unknown")));
+                        if let Some((waiters, _)) = self.status_queries.remove(&op_id) {
+                            for reply in waiters {
+                                let _ = reply.send(Err(entry_error(
+                                    "entry_operation_query_timeout",
+                                    "The endpoint did not answer the operation query; the status stays unknown.",
+                                )
+                                .with_effect("unknown")));
+                            }
                         }
                     }
                 }

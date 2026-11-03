@@ -1676,13 +1676,28 @@ impl PersonalEndpointRuntime {
         {
             // Channel threads produce outbound TLS records asynchronously;
             // the wake lets this task drain them into relay frames without
-            // waiting for an inbound relay message.
+            // waiting for an inbound relay message. When the transport's
+            // bounded out-queue holds records back, `writable` re-arms the
+            // drain once a send slot frees — held records are never dropped.
             let runtime = self.clone();
+            let sink_for_wake = sink.clone();
             tokio::task::spawn_local(async move {
                 while wake_rx.recv().await.is_some() {
                     tracing::debug!("channel wake: draining outbound");
-                    if let Some(endpoint) = runtime.inner.borrow_mut().endpoint.as_mut() {
-                        endpoint.pump_channel_outbound();
+                    loop {
+                        let has_hold = {
+                            let mut inner = runtime.inner.borrow_mut();
+                            match inner.endpoint.as_mut() {
+                                Some(endpoint) => {
+                                    endpoint.pump_channel_outbound();
+                                    endpoint.has_held_outbound()
+                                }
+                                None => false,
+                            }
+                        };
+                        if !has_hold || !sink_for_wake.writable().await {
+                            break;
+                        }
                     }
                 }
             });

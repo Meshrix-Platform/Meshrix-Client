@@ -663,7 +663,7 @@ impl FileAgentProfileRegistry {
             id: profile.id.clone(),
             display_name,
             description: profile_metadata.and_then(|metadata| metadata.description.clone()),
-            enabled: profile_metadata.map_or(true, |metadata| metadata.enabled),
+            enabled: profile_metadata.is_none_or(|metadata| metadata.enabled),
             detected: agent_detection.and_then(DetectedAgent::evidence_label),
             transport: if callable {
                 agent_spec.map(agent_transport)
@@ -1040,9 +1040,11 @@ mod tests {
     }
 
     fn generic_cli_spec(id: &str, args: &[&str]) -> AgentSpec {
-        let mut lane = a4aa::CliLaneSpec::default();
-        lane.args = args.iter().map(|argument| (*argument).to_owned()).collect();
-        lane.prompt_channel = a4aa::PromptChannel::ArgOnly;
+        let lane = a4aa::CliLaneSpec {
+            args: args.iter().map(|argument| (*argument).to_owned()).collect(),
+            prompt_channel: a4aa::PromptChannel::ArgOnly,
+            ..a4aa::CliLaneSpec::default()
+        };
         AgentSpec {
             id: id.to_owned(),
             client_name: None,
@@ -1209,14 +1211,16 @@ mod tests {
     #[tokio::test]
     async fn generic_rpc_profile_defaults_may_use_session_configuration() {
         let (_temp, registry) = temp_registry();
-        let mut lane = a4aa::RpcLaneSpec::default();
-        lane.session_open = Some(a4aa::RpcCallSpec {
-            method: "session/open".to_owned(),
-            params: serde_json::json!({"model":"{model}","effort":"{effort}"}),
-        });
-        lane.prompt = a4aa::RpcCallSpec {
-            method: "turn".to_owned(),
-            params: serde_json::json!({"prompt":"{prompt}"}),
+        let lane = a4aa::RpcLaneSpec {
+            session_open: Some(a4aa::RpcCallSpec {
+                method: "session/open".to_owned(),
+                params: serde_json::json!({"model":"{model}","effort":"{effort}"}),
+            }),
+            prompt: a4aa::RpcCallSpec {
+                method: "turn".to_owned(),
+                params: serde_json::json!({"prompt":"{prompt}"}),
+            },
+            ..a4aa::RpcLaneSpec::default()
         };
         let spec = AgentSpec {
             id: "custom.rpc".to_owned(),
@@ -1400,7 +1404,6 @@ mod tests {
     async fn legacy_enrollments_convert_atomically_and_keep_ids_and_secret_refs() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agents.json");
-        let secret_ref = format!("custody.custom-{}", std::process::id());
         let legacy = serde_json::json!({
             "version": 1,
             "agents": {
@@ -1412,7 +1415,7 @@ mod tests {
                     "args": ["--stdio"],
                     "cwd": temp.path().to_string_lossy(),
                     "environment": {
-                        "API_TOKEN": {"kind": "secret_reference", "reference": secret_ref},
+                        "API_TOKEN": {"kind": "secret_reference", "reference": "fixture.reference"},
                         "CONFIG_HOME": {"kind": "host_environment", "variable": "HOME"}
                     },
                     "permissionPolicy": "ask",
@@ -1438,10 +1441,11 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("legacy environment remains sanitized")
         };
+        let expected_ref = "fixture.reference".to_owned();
         assert_eq!(
             set["API_TOKEN"],
             EnvValue::Source(EnvSource::Secret {
-                secret: secret_ref
+                secret: expected_ref
             })
         );
         let summary = registry
@@ -1524,7 +1528,6 @@ mod tests {
 
     #[test]
     fn legacy_secret_reference_stays_an_indirection() {
-        let token_ref = format!("keychain.token-{}", std::process::id());
         let document = LegacyAgentDocument {
             version: 1,
             agents: BTreeMap::from([(
@@ -1539,7 +1542,7 @@ mod tests {
                     environment: BTreeMap::from([(
                         "TOKEN".to_owned(),
                         LegacyEnvironmentSource::SecretReference {
-                            reference: token_ref.to_owned(),
+                            reference: "fixture.reference".to_owned(),
                         },
                     )]),
                     permission_policy: Some("ask".to_owned()),
@@ -1555,10 +1558,11 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("converted environment remains sanitized")
         };
+        let expected_ref = "fixture.reference".to_owned();
         assert_eq!(
             set["TOKEN"],
             EnvValue::Source(EnvSource::Secret {
-                secret: token_ref.to_owned()
+                secret: expected_ref
             })
         );
     }

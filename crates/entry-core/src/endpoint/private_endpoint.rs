@@ -25,7 +25,7 @@ use crate::endpoint::pairing::{
 use crate::endpoint::recovery_flow::EndpointRecoveryAuthority;
 use crate::relay::inner_channel::INNER_LINE_MAX_BYTES;
 use crate::relay::inner_tls::pinned_server_config;
-use crate::relay::session::{PrivateRelaySession, SessionEvent, TransportPort};
+use crate::relay::session::{OutboundRefusal, PrivateRelaySession, SessionEvent, TransportPort};
 use crate::wire::account::{
     is_account_step_up_permit_id, AccountActionTarget, AccountAuthorityBinding,
 };
@@ -450,15 +450,10 @@ impl InnerChannelHandle {
         self.closed.load(std::sync::atomic::Ordering::SeqCst) || self.duplex.is_closed()
     }
 
-    /// Drain pending outbound TLS records — the owner encodes each as a
-    /// base64url frame payload.
-    pub fn drain_outbound(&self) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let rx = self.outbound.lock().unwrap();
-        while let Ok(bytes) = rx.try_recv() {
-            out.push(bytes);
-        }
-        out
+    /// Take the next pending outbound TLS record, if any — the owner encodes
+    /// it as a base64url frame payload.
+    pub fn next_outbound(&self) -> Option<Vec<u8>> {
+        self.outbound.lock().unwrap().try_recv().ok()
     }
 
     /// `established` — the verified peer pin once the handshake completes.
@@ -640,6 +635,17 @@ pub struct PrivateEndpoint<T: TransportPort> {
     /// Wakes the runtime drain task whenever a channel thread queues an
     /// outbound record or reports handshake completion.
     outbound_wake: tokio::sync::mpsc::UnboundedSender<()>,
+    /// TLS records the transport's full out-queue refused — held in order
+    /// and retried ahead of newer channel output, never dropped.
+    outbound_hold: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl<T: TransportPort> PrivateEndpoint<T> {
+    /// True while transport backpressure is holding TLS records — the
+    /// runtime wake task uses this to re-pump once the queue frees a slot.
+    pub fn has_held_outbound(&self) -> bool {
+        !self.outbound_hold.is_empty()
+    }
 }
 
 impl<T: TransportPort> PrivateEndpoint<T> {
@@ -678,6 +684,7 @@ impl<T: TransportPort> PrivateEndpoint<T> {
             on_inner_channel,
             permit_lookup,
             outbound_wake,
+            outbound_hold: std::collections::VecDeque::new(),
         }
     }
 
@@ -1154,15 +1161,26 @@ impl<T: TransportPort> PrivateEndpoint<T> {
     }
 
     /// Deliver outbound TLS records as relay frames — owner drains after each
-    /// event tick and resolves a finished handshake.
+    /// event tick and resolves a finished handshake. Records the transport's
+    /// full out-queue refuses are held in `outbound_hold` (sequence
+    /// uncommitted) and retried ahead of newer output; other refusals keep
+    /// their existing terminal semantics.
     pub fn pump_channel_outbound(&mut self) {
         let Some(channel) = self.channel.clone() else {
             return;
         };
-        for bytes in channel.drain_outbound() {
+        while let Some(bytes) = self
+            .outbound_hold
+            .pop_front()
+            .or_else(|| channel.next_outbound())
+        {
             match self.session.send_payload(&b64u_encode(&bytes), None, false) {
                 Ok(sent) => {
                     tracing::debug!(sent, bytes = bytes.len(), "inner channel outbound frame")
+                }
+                Err(OutboundRefusal::TransportBackpressure) => {
+                    self.outbound_hold.push_front(bytes);
+                    break;
                 }
                 Err(err) => {
                     tracing::debug!(error = ?err, bytes = bytes.len(), "inner channel outbound refused")

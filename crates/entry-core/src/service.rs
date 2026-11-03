@@ -90,13 +90,14 @@ impl Default for ServiceConfig {
 
 /// Resolve the per-user data directory the CLI and GUI share when the caller
 /// does not pass one explicitly. The chain never lands inside the process's
-/// working directory: platform config dir → home → temp, so a launch from a
-/// repository checkout cannot spill account/device metadata into the tree.
-pub fn default_data_dir() -> PathBuf {
+/// working directory or a shared temp path: platform config dir → home.
+/// `None` means no per-user persistent directory could be resolved — the
+/// caller must fail closed and require an explicit data directory rather
+/// than trusting a shared or attacker-predictable location.
+pub fn default_data_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("ai", "meshrix", "entry")
         .map(|d| d.config_dir().to_path_buf())
         .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".meshrix-entry")))
-        .unwrap_or_else(|| std::env::temp_dir().join("meshrix-entry"))
 }
 
 /// Redacted state snapshot for the front-ends — no secrets, ever.

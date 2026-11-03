@@ -84,6 +84,9 @@ enum Command {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Replay a custody-checkpointed pairing completion — resumes an
+    /// ambiguous `pair` completion under the original signed operationId.
+    PairResume,
     /// List enrolled connections.
     Connections,
     /// Connect and stream session events until Ctrl+C.
@@ -481,9 +484,7 @@ async fn main() -> anyhow::Result<()> {
                 "transactionId": tx.transaction_id,
             }));
             if *no_wait {
-                println!(
-                    "(pairing cannot be resumed from another process — rerun `pair` to start over)"
-                );
+                println!("(an interrupted completion can be replayed later with `pair-resume`)");
                 return Ok(());
             }
             let mut completed = None;
@@ -517,6 +518,13 @@ async fn main() -> anyhow::Result<()> {
                 "connectionId": connection.connection_id,
             }));
         }
+        Command::PairResume => match service.resume_pairing_completion().await? {
+            Some(connection) => print_json(&json!({
+                "enrolled": true,
+                "connectionId": connection.connection_id,
+            })),
+            None => println!("no checkpointed pairing completion to resume"),
+        },
         Command::Connections => {
             let state = service.state();
             print_json(&json!({ "connections": state.connections }));
@@ -1121,7 +1129,13 @@ async fn watch_operation(
                         }
                     }
                     Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Dropped events — reconcile against the durable
+                        // record immediately instead of waiting for a tick.
+                        if reconcile_terminal(service, operation_id).await? {
+                            return Ok(());
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         bail!("peer host stopped")
                     }
@@ -1130,18 +1144,32 @@ async fn watch_operation(
             // Safety net: re-read the durable record every 5s so a missed
             // broadcast never strands the wait.
             _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                if let Some(record) = service.application_operation(operation_id).await? {
-                    if status_terminal(&record.status) {
-                        if let Some(text) = &record.result_text {
-                            println!("{text}");
-                        }
-                        println!("status: {}", record.status);
-                        return Ok(());
-                    }
+                if reconcile_terminal(service, operation_id).await? {
+                    return Ok(());
                 }
             }
         }
     }
+}
+
+/// Re-read the durable operation record; prints and returns true on a true
+/// terminal status.
+async fn reconcile_terminal(service: &EntryService, operation_id: &str) -> anyhow::Result<bool> {
+    use meshrix_entry_core::peer::application::status_terminal;
+    let Some(record) = service.application_operation(operation_id).await? else {
+        return Ok(false);
+    };
+    if !status_terminal(&record.status) {
+        return Ok(false);
+    }
+    if let Some(text) = &record.result_text {
+        println!("{text}");
+    }
+    if let Some(err) = &record.last_error {
+        eprintln!("error: {err}");
+    }
+    println!("status: {}", record.status);
+    Ok(true)
 }
 
 fn session_view(session: &meshrix_entry_core::relay::EntrySession) -> Value {

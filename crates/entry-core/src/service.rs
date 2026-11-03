@@ -149,9 +149,36 @@ pub struct PairingFlow {
     pub bootstrap_account: AccountAuthorityBinding,
     /// Ticketed relay bearer activated for `forward` sessions on enrollment.
     pub relay_admission: String,
+    /// The full restricted bootstrap — retained so a checkpointed completion
+    /// can rebuild an identical replay channel after a process restart.
+    pub bootstrap: PairingRelayBootstrap,
     pub challenge: Option<crate::pairing::session::PairingChallenge>,
     pub channel: EntryPairingRelayChannel,
     pub state: String,
+}
+
+/// Custody ref for the single in-flight pairing completion checkpoint.
+const PAIRING_COMPLETION_CHECKPOINT_REF: &str = "pairing.completion.pending";
+
+/// The durable completion checkpoint — the exact signed request plus the
+/// restricted bootstrap needed to rebuild the replay channel after restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PairingCompletionCheckpoint {
+    bootstrap: PairingRelayBootstrap,
+    completion: PairingCompletionRequest,
+}
+
+/// Inputs shared by the interactive enroll path and checkpoint replay.
+struct EnrolledConnectionInput<'a> {
+    invite: &'a PairingInvite,
+    relay_admission: &'a str,
+    device: &'a DeviceIdentity,
+    account: &'a AccountAuthorityBinding,
+    target: &'a AccountActionTarget,
+    capability_grant_ref: String,
+    admission_generation: u64,
+    revocation_revision: u64,
+    endpoint_peer_identity: Option<Value>,
 }
 
 /// Account proof signer — the desktop device-key signature closure.
@@ -598,22 +625,23 @@ impl EntryService {
         };
         let key_der = custody_pkcs8(&*self.custody, &device.device_id)?;
         let relay_admission = bootstrap.relay_admission.clone();
+        let relay_bootstrap = PairingRelayBootstrap {
+            bootstrap_id: bootstrap.bootstrap_id,
+            relay_admission: bootstrap.relay_admission,
+            account: bootstrap.account,
+            tenant_id: bootstrap.tenant_id,
+            route_id: bootstrap.route_id,
+            endpoint_device_id: bootstrap.endpoint_device_id,
+            endpoint_pin_ref: bootstrap.endpoint_pin_ref,
+            entry_device_id: bootstrap.entry_device_id,
+            mode: bootstrap.mode,
+            admission_generation: bootstrap.admission_generation,
+            revocation_revision: bootstrap.revocation_revision,
+            expires_at: bootstrap.expires_at,
+        };
         let channel = EntryPairingRelayChannel::connect(EntryPairingRelayChannelOptions {
             relay_service: invite.relay_service.clone(),
-            bootstrap: PairingRelayBootstrap {
-                bootstrap_id: bootstrap.bootstrap_id,
-                relay_admission: bootstrap.relay_admission,
-                account: bootstrap.account,
-                tenant_id: bootstrap.tenant_id,
-                route_id: bootstrap.route_id,
-                endpoint_device_id: bootstrap.endpoint_device_id,
-                endpoint_pin_ref: bootstrap.endpoint_pin_ref,
-                entry_device_id: bootstrap.entry_device_id,
-                mode: bootstrap.mode,
-                admission_generation: bootstrap.admission_generation,
-                revocation_revision: bootstrap.revocation_revision,
-                expires_at: bootstrap.expires_at,
-            },
+            bootstrap: relay_bootstrap.clone(),
             invite: invite.clone(),
             inner_tls: InnerTlsOptions {
                 cert_der: cert.cert_der,
@@ -631,6 +659,7 @@ impl EntryService {
             bootstrap_id,
             bootstrap_account,
             relay_admission,
+            bootstrap: relay_bootstrap,
             challenge: None,
             channel,
             state: "challenge_required".into(),
@@ -777,23 +806,42 @@ impl EntryService {
         permit_id: &str,
         target: &AccountActionTarget,
     ) -> Result<StoredConnection> {
-        // The exact completion is checkpointed in custody before dispatch:
-        // an ambiguous outcome or a restart replays the same operationId and
-        // signed payload instead of minting a divergent operation the
-        // endpoint cannot dedup. It clears only on an authoritative
-        // terminal result (refusal) or after the enrolled connection is
-        // durably saved.
-        let completion_ref = format!(
-            "pairing.completion.{}.{}",
-            flow.invite.invite_id, flow.device.device_id
-        );
-        let completion = match self
+        // The exact completion plus the restricted bootstrap is checkpointed
+        // in custody under a stable ref: an ambiguous outcome or a restart
+        // replays the same operationId and signed payload — the endpoint
+        // dedups the replay — instead of minting a divergent operation the
+        // endpoint cannot dedup. It clears only on an authoritative terminal
+        // result or after the enrolled connection is durably saved.
+        let stored_checkpoint = match self
             .custody
-            .load_secret(&completion_ref)?
-            .and_then(|bytes| serde_json::from_slice::<PairingCompletionRequest>(&bytes).ok())
+            .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)?
         {
-            Some(stored) => stored,
-            None => {
+            Some(bytes) => match serde_json::from_slice::<PairingCompletionCheckpoint>(&bytes) {
+                Ok(c) => Some(c),
+                Err(_) => {
+                    // A malformed checkpoint is preserved — minting a
+                    // replacement on top of it would abandon the original
+                    // operation identity.
+                    return Err(entry_error(
+                        "pairing_checkpoint_invalid",
+                        "The stored pairing completion checkpoint is malformed; the original bytes are preserved.",
+                    ));
+                }
+            },
+            None => None,
+        };
+        let completion = match stored_checkpoint {
+            Some(stored)
+                if stored.bootstrap.bootstrap_id == flow.bootstrap_id
+                    && stored.completion.device_id == flow.device.device_id =>
+            {
+                // Same restricted bootstrap — replay the checkpointed
+                // operation verbatim and restore its authorized challenge
+                // context so the channel's local validation holds.
+                flow.channel.restore_challenge(&stored.completion);
+                stored.completion
+            }
+            _ => {
                 let challenge = flow.challenge.clone().ok_or_else(|| {
                     entry_error(
                         "pairing_state_invalid",
@@ -845,13 +893,18 @@ impl EntryService {
                     target: target.clone(),
                     operation_id: new_operation_id("pair.operation"),
                 };
-                let checkpoint = serde_json::to_vec(&completion).map_err(|_| {
+                let checkpoint = PairingCompletionCheckpoint {
+                    bootstrap: flow.bootstrap.clone(),
+                    completion: completion.clone(),
+                };
+                let checkpoint = serde_json::to_vec(&checkpoint).map_err(|_| {
                     entry_error(
                         "pairing_state_invalid",
                         "The pairing completion cannot be checkpointed.",
                     )
                 })?;
-                self.custody.store_secret(&completion_ref, &checkpoint)?;
+                self.custody
+                    .store_secret(PAIRING_COMPLETION_CHECKPOINT_REF, &checkpoint)?;
                 completion
             }
         };
@@ -860,7 +913,9 @@ impl EntryService {
             Ok(CompleteOutcomeRaw::Refused(refusal)) => {
                 // Explicit authoritative terminal result — the checkpointed
                 // operation is retired.
-                let _ = self.custody.delete_secret(&completion_ref);
+                let _ = self
+                    .custody
+                    .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF);
                 flow.state = "refused".into();
                 Err(entry_error("pairing_refused", refusal))
             }
@@ -871,90 +926,208 @@ impl EntryService {
                 endpoint_peer_identity,
             }) => {
                 flow.state = "enrolled".into();
-                // Re-pairing a known endpoint refreshes the existing record:
-                // keep its connection id and custody slot so per-connection
-                // peer state stays anchored instead of accumulating twins.
-                let existing = {
-                    self.store
-                        .lock()
-                        .unwrap()
-                        .config()
-                        .connections
-                        .iter()
-                        .find(|c| c.endpoint_principal_ref == flow.invite.endpoint_principal_ref)
-                        .map(|c| (c.connection_id.clone(), c.relay_credential_ref.clone()))
-                };
-                let (connection_id, credential_ref) = existing.unwrap_or_else(|| {
-                    (
-                        format!("conn.{}", generate_suffix()),
-                        format!("entry.relay.credential.{}", generate_suffix()),
-                    )
-                });
-                self.custody
-                    .store_secret(&credential_ref, flow.relay_admission.as_bytes())?;
-                let connection = StoredConnection {
-                    connection_id: connection_id.clone(),
-                    display_label: flow
-                        .invite
-                        .endpoint_label
-                        .clone()
-                        .unwrap_or_else(|| flow.invite.endpoint_principal_ref.clone()),
-                    tenant_id: flow.invite.tenant_id.clone(),
-                    route_id: flow.invite.endpoint_route_id.clone(),
-                    mode: flow.invite.mode.clone(),
-                    endpoint_principal_ref: flow.invite.endpoint_principal_ref.clone(),
-                    endpoint_device_id: Some(flow.invite.endpoint_device_id.clone()),
-                    endpoint_peer_identity,
-                    endpoint_spki_pin: flow.invite.endpoint_spki_pin.clone(),
-                    relay_service: flow.invite.relay_service.clone(),
-                    vault_id: Some(flow.invite.vault_id.clone()),
-                    device_id: flow.device.device_id.clone(),
-                    device_fingerprint: flow.device.fingerprint.clone(),
+                let stored = self.persist_enrolled_connection(EnrolledConnectionInput {
+                    invite: &flow.invite,
+                    relay_admission: &flow.relay_admission,
+                    device: &flow.device,
+                    account,
+                    target,
                     capability_grant_ref,
-                    account_action_target: Some(target.clone()),
-                    relay_credential_ref: credential_ref,
-                    bound_recovery_key_id: flow
-                        .invite
-                        .recovery_authority
-                        .as_ref()
-                        .map(|a| a.key_id.clone()),
-                    pairing_service: None,
                     admission_generation,
                     revocation_revision,
-                    enrolled_at: chrono::Utc::now()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    remote_revocation: "none".into(),
-                    route_revocation: None,
-                    account_binding: Some(crate::store::StoredAccountBinding {
-                        account_id: account.account_id.clone(),
-                        auth_epoch: account.auth_epoch,
-                    }),
-                    re_pair_required: false,
-                };
-                let stored = connection.clone();
-                self.store.lock().unwrap().update(|config| {
-                    config
-                        .connections
-                        .retain(|c| c.endpoint_principal_ref != connection.endpoint_principal_ref);
-                    config.connections.push(connection);
-                    if config.pending_pairing_device_id.as_deref()
-                        == Some(flow.device.device_id.as_str())
-                    {
-                        config.pending_pairing_device_id = None;
-                    }
+                    endpoint_peer_identity,
                 })?;
                 // The enrolled connection is durable — the completion
                 // checkpoint has served its recovery purpose.
-                let _ = self.custody.delete_secret(&completion_ref);
+                let _ = self
+                    .custody
+                    .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF);
                 Ok(stored)
             }
             Err(e) => {
                 // Unknown effect — the checkpointed completion is replayed
                 // verbatim on retry (and across process restarts), so the
                 // endpoint dedups on the original operationId.
-                flow.state = "retry_required".into();
+                flow.state = if e.code == "pairing_promotion_pending" {
+                    // The endpoint recorded enrollment durably; promotion is
+                    // still settling and the checkpoint must survive until
+                    // the replay lands an authoritative outcome.
+                    "promotion_pending".into()
+                } else {
+                    "retry_required".into()
+                };
                 Err(e)
             }
+        }
+    }
+
+    /// Persist the enrolled connection produced by a confirmed pairing
+    /// completion — shared by the interactive flow and checkpoint replay.
+    fn persist_enrolled_connection(
+        &self,
+        p: EnrolledConnectionInput<'_>,
+    ) -> Result<StoredConnection> {
+        // Re-pairing a known endpoint refreshes the existing record: keep its
+        // connection id and custody slot so per-connection peer state stays
+        // anchored instead of accumulating twins.
+        let existing = {
+            self.store
+                .lock()
+                .unwrap()
+                .config()
+                .connections
+                .iter()
+                .find(|c| c.endpoint_principal_ref == p.invite.endpoint_principal_ref)
+                .map(|c| (c.connection_id.clone(), c.relay_credential_ref.clone()))
+        };
+        let (connection_id, credential_ref) = existing.unwrap_or_else(|| {
+            (
+                format!("conn.{}", generate_suffix()),
+                format!("entry.relay.credential.{}", generate_suffix()),
+            )
+        });
+        self.custody
+            .store_secret(&credential_ref, p.relay_admission.as_bytes())?;
+        let connection = StoredConnection {
+            connection_id: connection_id.clone(),
+            display_label: p
+                .invite
+                .endpoint_label
+                .clone()
+                .unwrap_or_else(|| p.invite.endpoint_principal_ref.clone()),
+            tenant_id: p.invite.tenant_id.clone(),
+            route_id: p.invite.endpoint_route_id.clone(),
+            mode: p.invite.mode.clone(),
+            endpoint_principal_ref: p.invite.endpoint_principal_ref.clone(),
+            endpoint_device_id: Some(p.invite.endpoint_device_id.clone()),
+            endpoint_peer_identity: p.endpoint_peer_identity,
+            endpoint_spki_pin: p.invite.endpoint_spki_pin.clone(),
+            relay_service: p.invite.relay_service.clone(),
+            vault_id: Some(p.invite.vault_id.clone()),
+            device_id: p.device.device_id.clone(),
+            device_fingerprint: p.device.fingerprint.clone(),
+            capability_grant_ref: p.capability_grant_ref,
+            account_action_target: Some(p.target.clone()),
+            relay_credential_ref: credential_ref,
+            bound_recovery_key_id: p
+                .invite
+                .recovery_authority
+                .as_ref()
+                .map(|a| a.key_id.clone()),
+            pairing_service: None,
+            admission_generation: p.admission_generation,
+            revocation_revision: p.revocation_revision,
+            enrolled_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            remote_revocation: "none".into(),
+            route_revocation: None,
+            account_binding: Some(crate::store::StoredAccountBinding {
+                account_id: p.account.account_id.clone(),
+                auth_epoch: p.account.auth_epoch,
+            }),
+            re_pair_required: false,
+        };
+        let stored = connection.clone();
+        self.store.lock().unwrap().update(|config| {
+            config
+                .connections
+                .retain(|c| c.endpoint_principal_ref != connection.endpoint_principal_ref);
+            config.connections.push(connection);
+            if config.pending_pairing_device_id.as_deref() == Some(p.device.device_id.as_str()) {
+                config.pending_pairing_device_id = None;
+            }
+        })?;
+        Ok(stored)
+    }
+
+    /// Replay a custody-checkpointed pairing completion after a restart —
+    /// rebuilds the restricted channel from the stored bootstrap, restores
+    /// the authorized challenge context and resends the original signed
+    /// operationId, which the endpoint dedups against the durable operation
+    /// record.
+    pub async fn resume_pairing_completion(&self) -> Result<Option<StoredConnection>> {
+        let Some(bytes) = self
+            .custody
+            .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)?
+        else {
+            return Ok(None);
+        };
+        let checkpoint: PairingCompletionCheckpoint = serde_json::from_slice(&bytes).map_err(|_| {
+            entry_error(
+                "pairing_checkpoint_invalid",
+                "The stored pairing completion checkpoint is malformed; the original bytes are preserved.",
+            )
+        })?;
+        let invite =
+            crate::pairing::invite::parse_pairing_invite_json(&checkpoint.completion.invite)
+                .ok_or_else(|| {
+                    entry_error(
+                "pairing_checkpoint_invalid",
+                "The checkpointed pairing invite no longer parses; the checkpoint is preserved.",
+            )
+                })?;
+        let device =
+            device_identity_from_custody(&*self.custody, None, &checkpoint.completion.device_id)?
+                .ok_or_else(|| {
+                entry_error(
+                    "custody_unavailable",
+                    "The checkpointed pairing device key is not in custody.",
+                )
+            })?;
+        let cert = {
+            let keypair = load_device_keypair(&*self.custody, None, &device.device_id)?
+                .ok_or_else(|| {
+                    entry_error(
+                        "custody_unavailable",
+                        "The checkpointed pairing device key is not in custody.",
+                    )
+                })?;
+            crate::cert::device_certificate_for_keypair(&keypair)?
+        };
+        let key_der = custody_pkcs8(&*self.custody, &device.device_id)?;
+        let channel = EntryPairingRelayChannel::connect(EntryPairingRelayChannelOptions {
+            relay_service: invite.relay_service.clone(),
+            bootstrap: checkpoint.bootstrap.clone(),
+            invite: invite.clone(),
+            inner_tls: InnerTlsOptions {
+                cert_der: cert.cert_der,
+                key_der,
+                pinned_peer_spki: vec![invite.endpoint_spki_pin.clone()],
+                handshake_timeout: std::time::Duration::from_millis(15_000),
+            },
+            connect_timeout: Some(std::time::Duration::from_secs(30)),
+            allow_insecure_loopback: self.config.allow_insecure_loopback,
+        })
+        .await?;
+        channel.restore_challenge(&checkpoint.completion);
+        match channel.complete_pairing(&checkpoint.completion).await {
+            Ok(CompleteOutcomeRaw::Refused(refusal)) => {
+                let _ = self
+                    .custody
+                    .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF);
+                Err(entry_error("pairing_refused", refusal))
+            }
+            Ok(CompleteOutcomeRaw::Enrolled {
+                capability_grant_ref,
+                admission_generation,
+                revocation_revision,
+                endpoint_peer_identity,
+            }) => {
+                let stored = self.persist_enrolled_connection(EnrolledConnectionInput {
+                    invite: &invite,
+                    relay_admission: &checkpoint.bootstrap.relay_admission,
+                    device: &device,
+                    account: &checkpoint.completion.account,
+                    target: &checkpoint.completion.target,
+                    capability_grant_ref,
+                    admission_generation,
+                    revocation_revision,
+                    endpoint_peer_identity,
+                })?;
+                self.custody
+                    .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF)?;
+                Ok(Some(stored))
+            }
+            Err(e) => Err(e),
         }
     }
 

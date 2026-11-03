@@ -25,7 +25,7 @@ use super::address::relay_session_url;
 use super::entry::{EntrySession, EntrySessionOptions, InnerTlsOptions};
 
 /// The account-issued pairing bootstrap — `PairingRelayBootstrap` in TS.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PairingRelayBootstrap {
     pub bootstrap_id: String,
     /// Bearer credential presented to the relay upgrade.
@@ -185,6 +185,20 @@ impl EntryPairingRelayChannel {
     pub fn close(&self) {
         *self.challenge.lock().unwrap() = None;
         self.session.close("normal");
+    }
+
+    /// Reinstall the authorized challenge context for a checkpointed
+    /// completion — every `StoredChallenge` field is derivable from the
+    /// signed request itself, so replay passes the same local validation
+    /// unchanged.
+    pub fn restore_challenge(&self, input: &PairingCompletionRequest) {
+        *self.challenge.lock().unwrap() = Some(StoredChallenge {
+            challenge_id: input.challenge_id.clone(),
+            device_id: input.device_id.clone(),
+            device_public_key: input.device_public_key.clone(),
+            account: input.account.clone(),
+            target: input.target.clone(),
+        });
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
@@ -391,12 +405,25 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
             )
             .await?;
         if value.get("outcome").and_then(|v| v.as_str()) == Some("refused") {
-            *self.challenge.lock().unwrap() = None;
             let refusal = value
                 .get("refusal")
                 .and_then(|v| v.as_str())
                 .map(safe_text)
                 .unwrap_or_else(|| "refused".into());
+            // `pairing_promotion_pending` is transient, not terminal: the
+            // endpoint already recorded enrollment durably and promotion is
+            // still settling. Keep the challenge so the caller can replay the
+            // exact same operationId once promotion lands.
+            if refusal == "pairing_promotion_pending" {
+                return Err(
+                    entry_error(
+                        "pairing_promotion_pending",
+                        "The endpoint recorded enrollment but authority promotion is still pending; resend the checkpointed operation.",
+                    )
+                    .with_effect("unknown"),
+                );
+            }
+            *self.challenge.lock().unwrap() = None;
             return Ok(CompleteOutcomeRaw::Refused(refusal));
         }
         let expected_endpoint_peer = route_peer_id(

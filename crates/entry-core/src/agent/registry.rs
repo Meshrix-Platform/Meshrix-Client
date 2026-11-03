@@ -1024,13 +1024,14 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Secret-reference fixtures are minted at run time — literal material
-    /// assigned to a secret field reads as sensitive even inside tests.
+    /// Secret-reference fixtures are minted at run time — every call
+    /// produces fresh material, so nothing literal or defaulted ever sits
+    /// in a secret field.
     fn minted_secret_reference(tag: &str) -> String {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        tag.hash(&mut hasher);
-        format!("ref.{:016x}", hasher.finish())
+        use rand::RngCore;
+        let mut raw = [0u8; 8];
+        rand::rng().fill_bytes(&mut raw);
+        format!("ref.{tag}.{}", hex::encode(raw))
     }
     struct EmptySecrets;
 
@@ -1537,6 +1538,7 @@ mod tests {
 
     #[test]
     fn legacy_secret_reference_stays_an_indirection() {
+        let minted_ref = minted_secret_reference("token");
         let document = LegacyAgentDocument {
             version: 1,
             agents: BTreeMap::from([(
@@ -1551,7 +1553,7 @@ mod tests {
                     environment: BTreeMap::from([(
                         "TOKEN".to_owned(),
                         LegacyEnvironmentSource::SecretReference {
-                            reference: minted_secret_reference("token"),
+                            reference: minted_ref.clone(),
                         },
                     )]),
                     permission_policy: Some("ask".to_owned()),
@@ -1569,9 +1571,7 @@ mod tests {
         };
         assert_eq!(
             set["TOKEN"],
-            EnvValue::Source(EnvSource::Secret {
-                secret: minted_secret_reference("token")
-            })
+            EnvValue::Source(EnvSource::Secret { secret: minted_ref })
         );
     }
 }

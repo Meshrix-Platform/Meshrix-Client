@@ -868,9 +868,20 @@ async fn pairing_flow(
             anyhow::bail!("timed out waiting for step-up approval");
         };
         let _ = tx.send(Event::Busy("completing enrollment…".into()));
-        let connection = service
+        let connection = match service
             .complete_pairing(&mut flow, &account, &permit_id, &target)
-            .await?;
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                // An ambiguous outcome keeps a custody checkpoint — replay the
+                // original signed operation once before reporting failure.
+                match service.resume_pairing_completion().await {
+                    Ok(Some(c)) => c,
+                    _ => anyhow::bail!("{e}"),
+                }
+            }
+        };
         Ok::<String, anyhow::Error>(connection.connection_id)
     }
     .await;

@@ -321,11 +321,9 @@ enum EndpointCommand {
 }
 
 fn data_dir(cli: &Cli) -> PathBuf {
-    cli.data_dir.clone().unwrap_or_else(|| {
-        directories::ProjectDirs::from("ai", "meshrix", "entry")
-            .map(|d| d.config_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(".meshrix-entry"))
-    })
+    cli.data_dir
+        .clone()
+        .unwrap_or_else(meshrix_entry_core::service::default_data_dir)
 }
 
 fn open_service(cli: &Cli) -> anyhow::Result<EntryService> {

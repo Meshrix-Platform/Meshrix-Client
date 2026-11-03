@@ -28,6 +28,15 @@ use super::session::TransportPort;
 
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Total bytes a message-bearing queue may hold back: the message-count cap
+/// is derived per channel as `QUEUE_BYTE_BUDGET / max_message_bytes` so the
+/// worst-case backlog is bounded by bytes, not by count alone.
+pub(crate) const QUEUE_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+
+pub(crate) fn queue_capacity(max_message_bytes: usize) -> usize {
+    (QUEUE_BYTE_BUDGET / max_message_bytes.max(1024)).clamp(4, 1024)
+}
+
 #[derive(Debug)]
 pub enum WsEvent {
     /// The socket finished its handshake.
@@ -52,7 +61,7 @@ pub struct WsSink {
 }
 
 struct Inner {
-    tx: Option<mpsc::UnboundedSender<String>>,
+    tx: Option<mpsc::Sender<String>>,
 }
 
 impl WsSink {
@@ -63,7 +72,7 @@ impl WsSink {
         }
     }
 
-    fn install(&self, tx: mpsc::UnboundedSender<String>) {
+    fn install(&self, tx: mpsc::Sender<String>) {
         self.inner.lock().unwrap().tx = Some(tx);
         self.open.store(true, Ordering::SeqCst);
     }
@@ -89,11 +98,16 @@ impl TransportPort for WsSink {
         let text = serde_json::to_string(message)?;
         let tx = self.inner.lock().unwrap().tx.clone();
         match tx {
-            Some(tx) => tx.send(text).map_err(|_| {
-                entry_error(
+            Some(tx) => tx.try_send(text).map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => entry_error(
+                    "entry_transport_backpressure",
+                    "The relay outbound queue is full; the message was not sent.",
+                )
+                .with_effect("not_started"),
+                mpsc::error::TrySendError::Closed(_) => entry_error(
                     "entry_transport_closed",
                     "The relay socket is not open; the message was not sent.",
-                )
+                ),
             }),
             None => Err(entry_error(
                 "entry_transport_closed",
@@ -130,9 +144,10 @@ impl WssRelayTransport {
         headers: Vec<(String, String)>,
         allow_insecure_loopback: bool,
         max_message_bytes: usize,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<WsEvent>)> {
+    ) -> Result<(Self, mpsc::Receiver<WsEvent>)> {
         validate_url(url, allow_insecure_loopback)?;
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let max_message_bytes = max_message_bytes.max(1024);
+        let (events_tx, events_rx) = mpsc::channel(queue_capacity(max_message_bytes));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let sink = WsSink::new();
         let terminated = Arc::new(AtomicBool::new(false));
@@ -142,7 +157,7 @@ impl WssRelayTransport {
             sink: sink.clone(),
             events_tx,
             cmd_rx,
-            max_message_bytes: max_message_bytes.max(1024),
+            max_message_bytes,
             reopen_reply: None,
         }
         .spawn();
@@ -233,7 +248,7 @@ struct TransportActor {
     url: String,
     headers: Vec<(String, String)>,
     sink: WsSink,
-    events_tx: mpsc::UnboundedSender<WsEvent>,
+    events_tx: mpsc::Sender<WsEvent>,
     cmd_rx: mpsc::UnboundedReceiver<TransportCmd>,
     max_message_bytes: usize,
     /// `reopen()` resolves only once the replacement socket is installed —
@@ -270,13 +285,19 @@ impl TransportActor {
                 },
                 Err(e) => {
                     tracing::warn!(code = %e.code, reason = %e.message, "relay transport connect failed");
-                    let _ = self.events_tx.send(WsEvent::Closed {
-                        code: 1006,
-                        reason: e.message.clone(),
-                    });
+                    // Answer a pending reopen before the lifecycle event:
+                    // the reply unblocks the session driver, which resumes
+                    // draining the bounded event queue this send waits on.
                     if let Some(reply) = self.reopen_reply.take() {
-                        let _ = reply.send(Err(e));
+                        let _ = reply.send(Err(e.clone()));
                     }
+                    let _ = self
+                        .events_tx
+                        .send(WsEvent::Closed {
+                            code: 1006,
+                            reason: e.message.clone(),
+                        })
+                        .await;
                     match self.wait_cmd().await {
                         Some(TransportCmd::Reopen(reply)) => {
                             self.reopen_reply = Some(reply);
@@ -335,12 +356,12 @@ impl TransportActor {
 
     async fn drive_socket(&mut self, ws: WsStream) -> SocketOutcome {
         let (mut write, mut read) = ws.split();
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(queue_capacity(self.max_message_bytes));
         self.sink.install(out_tx);
         if let Some(reply) = self.reopen_reply.take() {
             let _ = reply.send(Ok(()));
         }
-        let _ = self.events_tx.send(WsEvent::Open);
+        let _ = self.events_tx.send(WsEvent::Open).await;
         loop {
             tokio::select! {
                 outgoing = out_rx.recv() => {
@@ -350,33 +371,37 @@ impl TransportActor {
                         }
                     }
                 }
-                incoming = read.next() => {
+                // Bounded event queue → when it is full this arm is disabled
+                // and the socket is simply not read: backpressure reaches the
+                // relay through the TCP window while Reopen/Terminate stay
+                // responsive. try_send then always has a slot.
+                incoming = read.next(), if self.events_tx.capacity() > 0 => {
                     match incoming {
                         Some(Ok(WsMessage::Text(text))) => {
                             match decode_relay_message(text.as_str(), self.max_message_bytes) {
-                                Ok(value) => { let _ = self.events_tx.send(WsEvent::Message(value)); }
-                                Err(e) => { let _ = self.events_tx.send(WsEvent::ProtocolError(e)); }
+                                Ok(value) => { let _ = self.events_tx.try_send(WsEvent::Message(value)); }
+                                Err(e) => { let _ = self.events_tx.try_send(WsEvent::ProtocolError(e)); }
                             }
                         }
                         Some(Ok(WsMessage::Close(frame))) => {
                             let (code, reason) = frame
                                 .map(|f| (u16::from(f.code), f.reason.to_string()))
                                 .unwrap_or((1005, String::new()));
-                            let _ = self.events_tx.send(WsEvent::Closed { code, reason });
+                            let _ = self.events_tx.try_send(WsEvent::Closed { code, reason });
                             return SocketOutcome::ClosedByPeer;
                         }
                         Some(Ok(_)) => {
-                            let _ = self.events_tx.send(WsEvent::ProtocolError(entry_error(
+                            let _ = self.events_tx.try_send(WsEvent::ProtocolError(entry_error(
                                 "entry_transport_protocol",
                                 "The relay sent a non-text message; the wire is JSON text only.",
                             )));
                         }
                         Some(Err(_)) => {
-                            let _ = self.events_tx.send(WsEvent::Closed { code: 1006, reason: "socket error".into() });
+                            let _ = self.events_tx.try_send(WsEvent::Closed { code: 1006, reason: "socket error".into() });
                             return SocketOutcome::ClosedByPeer;
                         }
                         None => {
-                            let _ = self.events_tx.send(WsEvent::Closed { code: 1006, reason: "socket closed".into() });
+                            let _ = self.events_tx.try_send(WsEvent::Closed { code: 1006, reason: "socket closed".into() });
                             return SocketOutcome::ClosedByPeer;
                         }
                     }

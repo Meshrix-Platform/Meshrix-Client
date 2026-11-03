@@ -88,6 +88,17 @@ impl Default for ServiceConfig {
     }
 }
 
+/// Resolve the per-user data directory the CLI and GUI share when the caller
+/// does not pass one explicitly. The chain never lands inside the process's
+/// working directory: platform config dir → home → temp, so a launch from a
+/// repository checkout cannot spill account/device metadata into the tree.
+pub fn default_data_dir() -> PathBuf {
+    directories::ProjectDirs::from("ai", "meshrix", "entry")
+        .map(|d| d.config_dir().to_path_buf())
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".meshrix-entry")))
+        .unwrap_or_else(|| std::env::temp_dir().join("meshrix-entry"))
+}
+
 /// Redacted state snapshot for the front-ends — no secrets, ever.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

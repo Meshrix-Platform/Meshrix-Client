@@ -26,7 +26,7 @@ use super::frame_io::{frame_io_default, FrameIoHandle};
 use super::inner_channel::{spawn_inner_channel, InnerChannelHandle, INNER_LINE_MAX_BYTES};
 use super::inner_tls::{inner_server_name, pinned_connector};
 use super::session::{PrivateRelaySession, SessionEvent, TransportPort};
-use super::transport::{WsEvent, WsSink, WssRelayTransport};
+use super::transport::{queue_capacity, WsEvent, WsSink, WssRelayTransport};
 
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_OPERATION_QUERY_TIMEOUT_MS: u64 = 15_000;
@@ -131,7 +131,7 @@ pub struct SessionStateView {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct PeerLaneStub {
-    peer_tx: mpsc::UnboundedSender<Value>,
+    peer_tx: mpsc::Sender<Value>,
     events_tx: watch::Sender<EntrySessionEvent>,
     state: Arc<Mutex<SessionStateView>>,
 }
@@ -139,7 +139,7 @@ pub struct PeerLaneStub {
 impl PeerLaneStub {
     /// Inject one peer-schema wire object as if the relay delivered it.
     pub fn inject(&self, message: Value) {
-        let _ = self.peer_tx.send(message);
+        let _ = self.peer_tx.try_send(message);
     }
 
     /// Emit `Admitted` — opens the send gate exactly like relay admission.
@@ -195,7 +195,7 @@ pub struct EntrySession {
     state: Arc<Mutex<SessionStateView>>,
     /// Peer-schema inbound lane; `take_peer_inbox` detaches the receiver for
     /// the peer runtime that owns demux'd messages.
-    peer_inbox: Arc<Mutex<Option<mpsc::UnboundedReceiver<Value>>>>,
+    peer_inbox: Arc<Mutex<Option<mpsc::Receiver<Value>>>>,
 }
 
 impl EntrySession {
@@ -222,7 +222,7 @@ impl EntrySession {
             accepts_new_work: false,
         }));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+        let (peer_tx, peer_rx) = mpsc::channel(queue_capacity(options.max_ws_message_bytes));
         let peer_inbox = Arc::new(Mutex::new(Some(peer_rx)));
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let connect_timeout = options.connect_timeout;
@@ -236,6 +236,7 @@ impl EntrySession {
             bound_peer_session_id: None,
             peer_detached: false,
             peer_tx,
+            peer_pending: None,
             handshake_pending: false,
             ready_waiters: vec![ready_tx],
             status_queries: HashMap::new(),
@@ -369,7 +370,7 @@ impl EntrySession {
 
     /// Detach the peer-schema inbound lane for the peer runtime that owns
     /// demux'd relay objects. `None` after the first take.
-    pub fn take_peer_inbox(&self) -> Option<mpsc::UnboundedReceiver<Value>> {
+    pub fn take_peer_inbox(&self) -> Option<mpsc::Receiver<Value>> {
         self.peer_inbox.lock().unwrap().take()
     }
 
@@ -389,7 +390,7 @@ impl EntrySession {
             accepts_new_work: false,
         }));
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+        let (peer_tx, peer_rx) = mpsc::channel(256);
         let (wire_tx, wire_rx) = mpsc::unbounded_channel();
         let state2 = state.clone();
         let events_tx2 = events_tx.clone();
@@ -462,7 +463,7 @@ impl EntrySession {
 struct Actor {
     transport: WssRelayTransport,
     session: PrivateRelaySession<WsSink>,
-    ws_events: mpsc::UnboundedReceiver<WsEvent>,
+    ws_events: mpsc::Receiver<WsEvent>,
     pump: Option<FrameIoHandle>,
     pump_drain: Option<mpsc::Receiver<Vec<u8>>>,
     channel: Option<InnerChannelHandle>,
@@ -470,7 +471,11 @@ struct Actor {
     peer_detached: bool,
     /// Peer-schema wire objects demux'd out of the session driver — the peer
     /// runtime drains this lane; relay bytes are ciphertext envelopes only.
-    peer_tx: mpsc::UnboundedSender<Value>,
+    peer_tx: mpsc::Sender<Value>,
+    /// One peer object held back while the bounded inbox is full — the ws
+    /// arm is gated on this being `None`, so the backlog stops at the relay
+    /// instead of piling into process memory.
+    peer_pending: Option<Value>,
     handshake_pending: bool,
     ready_waiters: Vec<oneshot::Sender<Result<()>>>,
     status_queries: HashMap<String, (oneshot::Sender<Result<Value>>, Instant)>,
@@ -595,7 +600,16 @@ impl Actor {
             let kind = crate::peer::wire::peer_message_kind(message)
                 .unwrap_or("peer")
                 .to_string();
-            let _ = self.peer_tx.send(message.clone());
+            // Bounded peer inbox: on a full queue the object is held in
+            // `peer_pending` and the ws arm pauses until the inbox drains —
+            // the backlog stays at the relay rather than in memory, and
+            // ordering is preserved because no newer ws message is read.
+            match self.peer_tx.try_send(message.clone()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.peer_pending = Some(message.clone());
+                }
+            }
             return Some(kind);
         }
         let rebuild_needed = std::cell::Cell::new(false);
@@ -838,7 +852,7 @@ impl Actor {
                         }
                     }
                 }
-                ws = self.ws_events.recv() => {
+                ws = self.ws_events.recv(), if self.peer_pending.is_none() => {
                     match ws {
                         Some(WsEvent::Open) => {
                             self.opening = false;
@@ -886,6 +900,20 @@ impl Actor {
                             self.handle_transport_close(self.opening, "transport task ended");
                             self.publish_state();
                             break;
+                        }
+                    }
+                }
+                // Held-back peer object: wait for inbox capacity without
+                // stopping the command arm. A dropped receiver means the
+                // peer runtime is gone — the object is undeliverable.
+                permit = self.peer_tx.clone().reserve_owned(), if self.peer_pending.is_some() => {
+                    match permit {
+                        Ok(permit) => {
+                            let pending = self.peer_pending.take().expect("peer pending gate");
+                            permit.send(pending);
+                        }
+                        Err(_) => {
+                            self.peer_pending = None;
                         }
                     }
                 }

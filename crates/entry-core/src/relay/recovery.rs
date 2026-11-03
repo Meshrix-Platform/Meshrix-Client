@@ -152,7 +152,7 @@ impl EntryRecoveryChannel {
 struct RecoveryActor {
     transport: WssRelayTransport,
     session: PrivateRelaySession<super::transport::WsSink>,
-    ws_events: mpsc::UnboundedReceiver<WsEvent>,
+    ws_events: mpsc::Receiver<WsEvent>,
     pending: Vec<(Accepts, oneshot::Sender<Result<Value>>)>,
     open_waiters: Vec<oneshot::Sender<Result<()>>>,
     cmd_rx: mpsc::UnboundedReceiver<Command>,

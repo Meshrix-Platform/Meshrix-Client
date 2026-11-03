@@ -23,6 +23,7 @@ use crate::endpoint::pairing::{
     PairingCompleteInput,
 };
 use crate::endpoint::recovery_flow::EndpointRecoveryAuthority;
+use crate::relay::inner_channel::INNER_LINE_MAX_BYTES;
 use crate::relay::inner_tls::pinned_server_config;
 use crate::relay::session::{PrivateRelaySession, SessionEvent, TransportPort};
 use crate::wire::account::{
@@ -601,7 +602,19 @@ fn channel_thread(params: ChannelThreadParams) {
         }
         match stream.read(&mut buf) {
             Ok(0) | Err(_) => break,
-            Ok(n) => pending.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                // The inner-channel byte budget binds the accumulated line:
+                // after the drain above `pending` is the unfinished tail, so
+                // only bytes up to this chunk's first newline extend it.
+                let head = match buf[..n].iter().position(|&b| b == b'\n') {
+                    Some(pos) => pos + 1,
+                    None => n,
+                };
+                if pending.len() + head > INNER_LINE_MAX_BYTES {
+                    break; // oversized line — close this channel only
+                }
+                pending.extend_from_slice(&buf[..n]);
+            }
         }
     }
     closed.store(true, std::sync::atomic::Ordering::SeqCst);

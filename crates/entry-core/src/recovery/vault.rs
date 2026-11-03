@@ -71,7 +71,6 @@ impl HttpsVaultTransport {
             ));
         }
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
             .http_status_as_error(false)
             .build()
             .into();

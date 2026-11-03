@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{entry_error, EntryError, Result};
@@ -186,6 +186,7 @@ async fn channel_task<S>(
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
+    let mut chunk = [0u8; 16 * 1024];
     let mut state = PendingState {
         map: HashMap::new(),
         order: VecDeque::new(),
@@ -248,22 +249,43 @@ async fn channel_task<S>(
                     }
                 }
             }
-            read = reader.read_until(b'\n', &mut line) => {
+            read = reader.read(&mut chunk) => {
                 match read {
                     Ok(0) => { fail_cause = Some(entry_error("entry_inner_closed", "The inner channel closed.")); break; }
                     Ok(n) => {
-                        if n > max_line_bytes {
-                            fail_cause = Some(entry_error("entry_inner_protocol", "The endpoint exceeded the inner-channel line budget."));
-                            break;
-                        }
-                        let raw = std::mem::take(&mut line);
-                        let payload = &raw[..raw.len().saturating_sub(1)];
-                        if !payload.is_empty() {
-                            if let Err(e) = accept_line(payload, &mut state) {
-                                fail_cause = Some(e);
+                        // Incremental line feed: `line` only ever holds the
+                        // unfinished tail, so the budget is enforced on the
+                        // accumulated line before new bytes are retained.
+                        let bytes = &chunk[..n];
+                        let mut seg_start = 0;
+                        let mut line_fail: Option<EntryError> = None;
+                        while let Some(pos) = bytes[seg_start..].iter().position(|&b| b == b'\n') {
+                            let nl = seg_start + pos;
+                            if line.len() + (nl - seg_start) + 1 > max_line_bytes {
+                                line_fail = Some(entry_error("entry_inner_protocol", "The endpoint exceeded the inner-channel line budget."));
                                 break;
                             }
-                            *pending_count.lock().unwrap() = state.map.len();
+                            line.extend_from_slice(&bytes[seg_start..nl]);
+                            seg_start = nl + 1;
+                            let raw = std::mem::take(&mut line);
+                            if !raw.is_empty() {
+                                if let Err(e) = accept_line(&raw, &mut state) {
+                                    line_fail = Some(e);
+                                    break;
+                                }
+                                *pending_count.lock().unwrap() = state.map.len();
+                            }
+                        }
+                        if line_fail.is_none() {
+                            if line.len() + (n - seg_start) > max_line_bytes {
+                                line_fail = Some(entry_error("entry_inner_protocol", "The endpoint exceeded the inner-channel line budget."));
+                            } else {
+                                line.extend_from_slice(&bytes[seg_start..n]);
+                            }
+                        }
+                        if let Some(e) = line_fail {
+                            fail_cause = Some(e);
+                            break;
                         }
                     }
                     Err(e) => { fail_cause = Some(entry_error("entry_inner_socket", format!("The inner channel socket failed: {e}"))); break; }

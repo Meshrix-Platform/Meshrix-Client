@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
-async fn next_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsEvent>) -> WsEvent {
+async fn next_event(rx: &mut tokio::sync::mpsc::Receiver<WsEvent>) -> WsEvent {
     tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
         .await
         .expect("transport event within timeout")

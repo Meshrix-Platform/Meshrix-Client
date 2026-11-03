@@ -1704,11 +1704,7 @@ impl PersonalEndpointRuntime {
 
     /// The WS event pump for one transport generation — mirrors the four
     /// `transport.handlers` closures of the TS runtime.
-    async fn transport_event_loop(
-        &self,
-        generation: u64,
-        mut events: mpsc::UnboundedReceiver<WsEvent>,
-    ) {
+    async fn transport_event_loop(&self, generation: u64, mut events: mpsc::Receiver<WsEvent>) {
         tracing::debug!("transport event loop started");
         while let Some(event) = events.recv().await {
             let current = self.is_current_transport(generation);

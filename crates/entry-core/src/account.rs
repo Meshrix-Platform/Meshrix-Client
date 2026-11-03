@@ -8,7 +8,6 @@
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
 use url::Url;
 
 use crate::b64::b64u_encode;
@@ -268,7 +267,6 @@ impl DesktopAccountClient {
     pub fn new(origin: &str, access_token: Option<AccessServiceToken>) -> Result<Self> {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
             .build();
         Ok(Self {
             origin: normalize_account_origin(origin)?,

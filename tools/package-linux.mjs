@@ -1085,9 +1085,11 @@ async function main() {
       const archive = archiveName(packageArtifact, version);
       const stagedArchive = path.join(tempRoot, archive);
       await createArchive(staged.stagingDir, stagedArchive);
+      const archiveSha256 = createHash("sha256").update(await readFile(stagedArchive)).digest("hex");
       stagedArchives.push({ stagedArchive, finalArchive: path.join(outputRoot, archive) });
       packageEntries.push(Object.freeze({
         archive,
+        sha256: archiveSha256,
         component: packageArtifact.component,
         arch: packageArtifact.arch,
         rustTarget: packageArtifact.rustTarget,

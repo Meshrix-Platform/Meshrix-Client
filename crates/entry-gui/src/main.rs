@@ -3070,11 +3070,7 @@ fn main() -> eframe::Result<()> {
 
     let data_dir = std::env::var_os("MESHRIX_ENTRY_DATA_DIR")
         .map(Into::into)
-        .or_else(|| {
-            directories::ProjectDirs::from("ai", "meshrix", "entry")
-                .map(|d| d.config_dir().to_path_buf())
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from(".meshrix-entry"));
+        .unwrap_or_else(meshrix_entry_core::service::default_data_dir);
 
     let custody = std::env::var("MESHRIX_CUSTODY").unwrap_or_else(|_| "auto".into());
     let file_custody = if custody == "file" {

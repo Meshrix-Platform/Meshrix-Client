@@ -31,6 +31,12 @@ impl CustodyAdapter for FileCustody {
     fn delete_secret(&self, _r: &str) -> meshrix_entry_core::Result<()> {
         Ok(())
     }
+    fn store_secret_if_absent(&self, _r: &str, _s: &[u8]) -> meshrix_entry_core::Result<bool> {
+        Ok(true)
+    }
+    fn delete_secret_if_matches(&self, _r: &str, _e: &[u8]) -> meshrix_entry_core::Result<bool> {
+        Ok(true)
+    }
 }
 
 impl CustodyAdapter for DeadCustody {
@@ -48,6 +54,12 @@ impl CustodyAdapter for DeadCustody {
     }
     fn delete_secret(&self, _r: &str) -> meshrix_entry_core::Result<()> {
         Ok(())
+    }
+    fn store_secret_if_absent(&self, _r: &str, _s: &[u8]) -> meshrix_entry_core::Result<bool> {
+        Ok(true)
+    }
+    fn delete_secret_if_matches(&self, _r: &str, _e: &[u8]) -> meshrix_entry_core::Result<bool> {
+        Ok(true)
     }
 }
 

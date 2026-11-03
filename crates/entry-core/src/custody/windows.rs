@@ -117,4 +117,44 @@ impl CustodyAdapter for WindowsDpapiCustodyAdapter {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// Same publication contract as the file backend: the complete DPAPI
+    /// blob goes to a temporary name first, then `hard_link` publishes it
+    /// without replacing an occupied slot — the mutation lock serializes
+    /// the claim against compare-and-delete holders.
+    fn store_secret_if_absent(&self, ref_: &str, secret: &[u8]) -> Result<bool> {
+        let ref_ = assert_custody_ref(ref_)?;
+        if !self.available() {
+            return Err(entry_error(
+                "custody_unavailable",
+                format!(
+                    "DPAPI custody directory {} is not writable.",
+                    self.data_dir.display()
+                ),
+            ));
+        }
+        let _lock = super::lock::CustodyMutationLock::acquire(&self.data_dir)?;
+        let blob = Self::protect(secret)?;
+        let file = self.path(ref_);
+        let tmp = file.with_extension(format!("{}.claim.tmp", std::process::id()));
+        fs::write(&tmp, b64u_encode(&blob))?;
+        let claimed = match fs::hard_link(&tmp, &file) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.into()),
+        };
+        let _ = fs::remove_file(&tmp);
+        claimed
+    }
+
+    /// Compare-and-delete under the same lock the claim path holds.
+    fn delete_secret_if_matches(&self, ref_: &str, expected: &[u8]) -> Result<bool> {
+        let ref_ = assert_custody_ref(ref_)?;
+        let _lock = super::lock::CustodyMutationLock::acquire(&self.data_dir)?;
+        if self.load_secret(ref_)?.as_deref() != Some(expected) {
+            return Ok(false);
+        }
+        self.delete_secret(ref_)?;
+        Ok(true)
+    }
 }

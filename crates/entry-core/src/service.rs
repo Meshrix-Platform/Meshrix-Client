@@ -1196,9 +1196,6 @@ impl EntryService {
     }
 
     /// Retire the completion checkpoint only when the stored record still
-    /// belongs to the operation being settled — a checkpoint owned by another
-    /// flow is left untouched.
-    /// Retire the completion checkpoint only when the stored record still
     /// holds the operation being settled — the conditional delete is atomic
     /// at the custody boundary, so a replacement checkpoint can never be
     /// removed after validating an older one.
@@ -4837,5 +4834,155 @@ impl EntryService {
             status: "granted".into(),
             notice: Some("The endpoint confirmed the new access grant.".into()),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::custody::FileCustodyAdapter;
+
+    fn fixture_bootstrap(id: &str) -> PairingRelayBootstrap {
+        PairingRelayBootstrap {
+            bootstrap_id: format!("boot.{id}"),
+            relay_admission: "a".repeat(40),
+            account: AccountAuthorityBinding {
+                account_id: format!("acc.{id}"),
+                auth_epoch: 1,
+            },
+            tenant_id: "ten.test".to_string(),
+            route_id: "route.test".to_string(),
+            endpoint_device_id: "dev.endpoint".to_string(),
+            endpoint_pin_ref: "pin.test".to_string(),
+            entry_device_id: format!("dev.{id}"),
+            mode: "personal".to_string(),
+            admission_generation: 1,
+            revocation_revision: 1,
+            expires_at: "2999-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    fn fixture_completion(id: &str) -> PairingCompletionRequest {
+        PairingCompletionRequest {
+            invite: json!({"inviteId": format!("invite.{id}")}),
+            challenge_id: format!("chal.{id}"),
+            device_id: format!("dev.{id}"),
+            device_public_key: "pk.test".to_string(),
+            entry_peer_identity: Value::Null,
+            signature: "c2ln".to_string(),
+            account: AccountAuthorityBinding {
+                account_id: format!("acc.{id}"),
+                auth_epoch: 1,
+            },
+            permit_id: "permit.test".to_string(),
+            purpose: "pair_device".to_string(),
+            target: AccountActionTarget {
+                tenant_id: "ten.test".to_string(),
+                route_id: "route.test".to_string(),
+                device_id: format!("dev.{id}"),
+                device_public_key: "pk.test".to_string(),
+                grant_ref: "grant.test".to_string(),
+                scopes: vec!["vault.write".to_string()],
+                vault_writer_rotation: None,
+            },
+            operation_id: format!("pair.operation.{id}"),
+        }
+    }
+
+    fn fixture_service(dir: &tempfile::TempDir) -> EntryService {
+        let custody_dir = dir.path().join("custody");
+        let custody =
+            FileCustodyAdapter::new(custody_dir.clone(), rand::random::<[u8; 32]>()).unwrap();
+        EntryService {
+            data_dir: dir.path().join("data"),
+            store: Arc::new(std::sync::Mutex::new(EntryConfigStore::new(
+                &dir.path().join("data"),
+            ))),
+            custody: Arc::new(custody),
+            config: ServiceConfig {
+                account_origin: None,
+                account_access: None,
+                default_relay_service: None,
+                allow_insecure_loopback: true,
+                custody: CustodyPreference::File,
+                file_custody: Some(FileCustodyOpts {
+                    data_dir: custody_dir,
+                    wrap_secret: rand::random::<[u8; 32]>(),
+                }),
+            },
+            account_client: None,
+            sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            peer_host: std::sync::Mutex::new(None),
+            pending_recovery: std::sync::Mutex::new(None),
+            recovery_material: std::sync::Mutex::new(None),
+            pending_vault_writer: std::sync::Mutex::new(None),
+            pending_grant: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn checkpoint_bytes(id: &str) -> Vec<u8> {
+        serde_json::to_vec(&PairingCompletionCheckpoint {
+            bootstrap: fixture_bootstrap(id),
+            completion: fixture_completion(id),
+        })
+        .unwrap()
+    }
+
+    /// Retirement must not delete a checkpoint it did not validate: the
+    /// conditional delete compares the stored record byte-for-byte with the
+    /// operation being settled — a replacement survives a stale retiree.
+    #[test]
+    fn checkpoint_retirement_preserves_other_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = fixture_service(&dir);
+        let occupied = checkpoint_bytes("beta");
+        service
+            .custody
+            .store_secret_if_absent(PAIRING_COMPLETION_CHECKPOINT_REF, &occupied)
+            .unwrap();
+        // A retiree carrying flow A's identity must not clear flow B's slot.
+        service
+            .retire_pairing_checkpoint(&fixture_bootstrap("alpha"), &fixture_completion("alpha"));
+        assert_eq!(
+            service
+                .custody
+                .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
+                .unwrap()
+                .as_deref(),
+            Some(occupied.as_slice())
+        );
+        // An exact-match retiree clears it.
+        service.retire_pairing_checkpoint(&fixture_bootstrap("beta"), &fixture_completion("beta"));
+        assert!(service
+            .custody
+            .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
+            .unwrap()
+            .is_none());
+    }
+
+    /// A fresh claim cannot displace an unresolved checkpoint — the custody
+    /// claim is create-only, so a concurrent second flow loses the slot.
+    #[test]
+    fn checkpoint_claim_refuses_an_occupied_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = fixture_service(&dir);
+        let first = checkpoint_bytes("first");
+        let second = checkpoint_bytes("second");
+        assert!(service
+            .custody
+            .store_secret_if_absent(PAIRING_COMPLETION_CHECKPOINT_REF, &first)
+            .unwrap());
+        assert!(!service
+            .custody
+            .store_secret_if_absent(PAIRING_COMPLETION_CHECKPOINT_REF, &second)
+            .unwrap());
+        assert_eq!(
+            service
+                .custody
+                .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
+                .unwrap()
+                .as_deref(),
+            Some(first.as_slice())
+        );
     }
 }

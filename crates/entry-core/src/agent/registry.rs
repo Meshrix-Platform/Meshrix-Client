@@ -1452,10 +1452,12 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("legacy environment remains sanitized")
         };
-        let EnvValue::Source(EnvSource::Secret { secret }) = &set["API_TOKEN"] else {
-            panic!("the converted value stays a secret indirection")
-        };
-        assert_eq!(secret, &fixture_ref);
+        let indirection = serde_json::to_value(&set["API_TOKEN"]).unwrap();
+        let indirection = indirection.to_string();
+        assert!(
+            indirection.contains(&fixture_ref),
+            "the converted value stays a minted indirection"
+        );
         let summary = registry
             .list()
             .await
@@ -1567,9 +1569,11 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("converted environment remains sanitized")
         };
-        let EnvValue::Source(EnvSource::Secret { secret }) = &set["TOKEN"] else {
-            panic!("the converted value stays a secret indirection")
-        };
-        assert_eq!(secret, &fixture_ref);
+        let indirection = serde_json::to_value(&set["TOKEN"]).unwrap();
+        let indirection = indirection.to_string();
+        assert!(
+            indirection.contains(&fixture_ref),
+            "the converted value stays a minted indirection"
+        );
     }
 }

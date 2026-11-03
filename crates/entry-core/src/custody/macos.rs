@@ -138,4 +138,64 @@ impl CustodyAdapter for MacosKeychainCustodyAdapter {
         }
         Ok(())
     }
+
+    /// `add-generic-password` without `-U` is the Keychain's native atomic
+    /// insert: it refuses an occupied item with errSecDuplicateItem rather
+    /// than overwriting. The service-scoped mutation lock additionally
+    /// serializes the claim against compare-and-delete holders so a fresh
+    /// claim cannot be retired by a stale owner.
+    fn store_secret_if_absent(&self, ref_: &str, secret: &[u8]) -> Result<bool> {
+        let _lock = self.mutation_lock()?;
+        let account = Self::account(ref_)?;
+        let encoded = b64u_encode(secret);
+        let (code, _, stderr) = Self::run_security(&[
+            "add-generic-password",
+            "-s",
+            &self.service,
+            "-a",
+            &account,
+            "-w",
+            &encoded,
+        ])?;
+        if code == 0 {
+            return Ok(true);
+        }
+        if Self::is_duplicate(code, &stderr) {
+            return Ok(false);
+        }
+        Err(entry_error(
+            "custody_unavailable",
+            format!("security add-generic-password failed (exit {code}). {stderr}"),
+        ))
+    }
+
+    /// Compare-and-delete under the same lock the claim path holds.
+    fn delete_secret_if_matches(&self, ref_: &str, expected: &[u8]) -> Result<bool> {
+        let _lock = self.mutation_lock()?;
+        if self.load_secret(ref_)?.as_deref() != Some(expected) {
+            return Ok(false);
+        }
+        self.delete_secret(ref_)?;
+        Ok(true)
+    }
+}
+
+impl MacosKeychainCustodyAdapter {
+    /// `security` exits 45 (errSecDuplicateItem) / prints this when an add
+    /// without `-U` hits an occupied item.
+    fn is_duplicate(code: i32, stderr: &str) -> bool {
+        code == 45 || stderr.contains("already exists")
+    }
+
+    /// One lock per keychain service so concurrent flows on distinct
+    /// services don't serialize against each other.
+    fn mutation_lock(&self) -> Result<super::lock::CustodyMutationLock> {
+        let sanitized: String = self
+            .service
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("meshrix-custody-{sanitized}"));
+        super::lock::CustodyMutationLock::acquire(&dir)
+    }
 }

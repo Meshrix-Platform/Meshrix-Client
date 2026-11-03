@@ -18,7 +18,7 @@ fn test_service(dir: &tempfile::TempDir) -> EntryService {
             custody: CustodyPreference::File,
             file_custody: Some(FileCustodyOpts {
                 data_dir: custody_dir.clone(),
-                wrap_secret: std::array::from_fn(|i| i as u8 ^ (std::process::id() as u8)),
+                wrap_secret: rand::random::<[u8; 32]>(),
             }),
         },
     )
@@ -155,8 +155,11 @@ async fn unreachable_replay_retains_the_checkpoint() {
         .unwrap();
     // The checkpoint is well-formed and the device key exists — the only
     // failure left is the unreachable relay, which must not retire it.
+    // Asserted stage: the checkpoint parsed, the enrolled device identity
+    // and certificate came out of custody, and replay reached the transport
+    // — the forward-session connect is what actually fails here.
     let err = service.resume_pairing_completion().await.unwrap_err();
-    assert_ne!(err.code, "pairing_checkpoint_invalid");
+    assert_eq!(err.code, "entry_transport_open_failed");
     assert_eq!(
         service
             .custody()

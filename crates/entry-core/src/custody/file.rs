@@ -194,8 +194,12 @@ impl CustodyAdapter for FileCustodyAdapter {
         }
     }
 
-    /// `O_EXCL` create — the slot file itself is the atomic claim, so two
-    /// processes racing on the same ref cannot both occupy it.
+    /// Atomic claim — the complete encrypted envelope is written to a
+    /// restricted temporary file first, then published with `hard_link`,
+    /// which fails instead of replacing an occupied slot. A crash can
+    /// strand only the temporary name: the final path always points at a
+    /// fully written envelope, and the mutation lock serializes the claim
+    /// against compare-and-delete holders.
     fn store_secret_if_absent(&self, ref_: &str, secret: &[u8]) -> Result<bool> {
         let ref_ = assert_custody_ref(ref_)?;
         if !self.available() {
@@ -207,26 +211,36 @@ impl CustodyAdapter for FileCustodyAdapter {
                 ),
             ));
         }
+        let _lock = super::lock::CustodyMutationLock::acquire(&self.data_dir)?;
         let (_tag, bytes) = self.envelope_for(ref_, secret)?;
         let file = custody_path(&self.data_dir, ref_);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file)
+        let tmp = file.with_extension(format!("{}.claim.tmp", std::process::id()));
+        fs::write(&tmp, &bytes)?;
+        #[cfg(unix)]
         {
-            Ok(mut f) => {
-                use std::io::Write;
-                f.write_all(&bytes)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
-                }
-                Ok(true)
-            }
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        let claimed = match fs::hard_link(&tmp, &file) {
+            Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e.into()),
+        };
+        let _ = fs::remove_file(&tmp);
+        claimed
+    }
+
+    /// Compare-and-delete under the same mutation lock the claim path
+    /// holds: no retiree can delete a checkpoint a newer flow has already
+    /// claimed, because the claim itself is serialized here.
+    fn delete_secret_if_matches(&self, ref_: &str, expected: &[u8]) -> Result<bool> {
+        let ref_ = assert_custody_ref(ref_)?;
+        let _lock = super::lock::CustodyMutationLock::acquire(&self.data_dir)?;
+        if self.load_secret(ref_)?.as_deref() != Some(expected) {
+            return Ok(false);
         }
+        self.delete_secret(ref_)?;
+        Ok(true)
     }
 }
 

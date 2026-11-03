@@ -5,6 +5,7 @@
 //! never return plaintext to serialized state — `store`/`load`/`delete` only.
 
 mod file;
+mod lock;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -58,25 +59,14 @@ pub trait CustodyAdapter: Send + Sync {
     /// Remove the entry; deleting an absent ref is a no-op.
     fn delete_secret(&self, ref_: &str) -> Result<()>;
     /// Store only when the slot is empty — `Ok(false)` when occupied.
-    /// File custody overrides this with an atomic create; the default
-    /// load-then-store sequence is the contract for backends that serialize
-    /// writes natively.
-    fn store_secret_if_absent(&self, ref_: &str, secret: &[u8]) -> Result<bool> {
-        if self.load_secret(ref_)?.is_some() {
-            return Ok(false);
-        }
-        self.store_secret(ref_, secret)?;
-        Ok(true)
-    }
+    /// Each backend implements this with a real atomic primitive or under
+    /// its serialization boundary; a load-then-store sequence is not a
+    /// substitute.
+    fn store_secret_if_absent(&self, ref_: &str, secret: &[u8]) -> Result<bool>;
     /// Delete only when the slot still holds `expected` — `Ok(false)` when
-    /// absent or owned by different content.
-    fn delete_secret_if_matches(&self, ref_: &str, expected: &[u8]) -> Result<bool> {
-        if self.load_secret(ref_)?.as_deref() != Some(expected) {
-            return Ok(false);
-        }
-        self.delete_secret(ref_)?;
-        Ok(true)
-    }
+    /// absent or owned by different content. The compare and the delete are
+    /// one serialized operation per backend.
+    fn delete_secret_if_matches(&self, ref_: &str, expected: &[u8]) -> Result<bool>;
 }
 
 /// Custody selection — same contract as `selectCustodyAdapter`:

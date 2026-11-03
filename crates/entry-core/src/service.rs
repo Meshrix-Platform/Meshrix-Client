@@ -767,8 +767,9 @@ impl EntryService {
     }
 
     /// Complete pairing with an account step-up permit. An ambiguous
-    /// completion outcome leaves the flow in `retry_required`; retry by
-    /// rerunning the flow (pairing cannot be resumed across processes).
+    /// completion outcome leaves the flow in `retry_required`; retry
+    /// replays the custody-checkpointed completion — the same operationId
+    /// and signed payload — including after a process restart.
     pub async fn complete_pairing(
         &self,
         flow: &mut PairingFlow,
@@ -776,59 +777,90 @@ impl EntryService {
         permit_id: &str,
         target: &AccountActionTarget,
     ) -> Result<StoredConnection> {
-        let challenge = flow.challenge.clone().ok_or_else(|| {
-            entry_error(
-                "pairing_state_invalid",
-                "No issued challenge is bound to this flow.",
-            )
-        })?;
-        let keypair = load_device_keypair(&*self.custody, None, &flow.device.device_id)?
-            .ok_or_else(|| {
-                entry_error(
-                    "custody_unavailable",
-                    "The paired device key is not in custody.",
-                )
-            })?;
-        // Provision the route-bound Signal peer identity before signing — the
-        // public descriptor is part of the signed completion transcript, so a
-        // later store corruption changes the signature, not just the payload.
-        let entry_peer_identity = self.prepare_pairing_peer_identity(flow)?;
-        let entry_peer_identity_json =
-            serde_json::to_value(&entry_peer_identity).map_err(|_| {
-                entry_error(
-                    "peer_state_invalid",
-                    "The peer identity descriptor cannot be encoded.",
-                )
-            })?;
-        let signature = crate::b64::b64u_encode(
-            &keypair.sign(
-                crate::transcripts::pairing_proof_transcript(
-                    &challenge.challenge_id,
-                    &flow.invite.invite_id,
-                    &flow.invite.endpoint_route_id,
-                    &flow.device.device_id,
-                    &flow.device.public_key,
-                    Some(&entry_peer_identity_json),
-                )
-                .as_bytes(),
-            ),
+        // The exact completion is checkpointed in custody before dispatch:
+        // an ambiguous outcome or a restart replays the same operationId and
+        // signed payload instead of minting a divergent operation the
+        // endpoint cannot dedup. It clears only on an authoritative
+        // terminal result (refusal) or after the enrolled connection is
+        // durably saved.
+        let completion_ref = format!(
+            "pairing.completion.{}.{}",
+            flow.invite.invite_id, flow.device.device_id
         );
-        let completion = PairingCompletionRequest {
-            invite: flow.invite.to_json(),
-            challenge_id: challenge.challenge_id.clone(),
-            device_id: flow.device.device_id.clone(),
-            device_public_key: flow.device.public_key.clone(),
-            entry_peer_identity: entry_peer_identity_json,
-            signature,
-            account: account.clone(),
-            permit_id: permit_id.to_string(),
-            purpose: "pair_device",
-            target: target.clone(),
-            operation_id: new_operation_id("pair.operation"),
+        let completion = match self
+            .custody
+            .load_secret(&completion_ref)?
+            .and_then(|bytes| serde_json::from_slice::<PairingCompletionRequest>(&bytes).ok())
+        {
+            Some(stored) => stored,
+            None => {
+                let challenge = flow.challenge.clone().ok_or_else(|| {
+                    entry_error(
+                        "pairing_state_invalid",
+                        "No issued challenge is bound to this flow.",
+                    )
+                })?;
+                let keypair = load_device_keypair(&*self.custody, None, &flow.device.device_id)?
+                    .ok_or_else(|| {
+                        entry_error(
+                            "custody_unavailable",
+                            "The paired device key is not in custody.",
+                        )
+                    })?;
+                // Provision the route-bound Signal peer identity before
+                // signing — the public descriptor is part of the signed
+                // completion transcript, so a later store corruption
+                // changes the signature, not just the payload.
+                let entry_peer_identity = self.prepare_pairing_peer_identity(flow)?;
+                let entry_peer_identity_json =
+                    serde_json::to_value(&entry_peer_identity).map_err(|_| {
+                        entry_error(
+                            "peer_state_invalid",
+                            "The peer identity descriptor cannot be encoded.",
+                        )
+                    })?;
+                let signature = crate::b64::b64u_encode(
+                    &keypair.sign(
+                        crate::transcripts::pairing_proof_transcript(
+                            &challenge.challenge_id,
+                            &flow.invite.invite_id,
+                            &flow.invite.endpoint_route_id,
+                            &flow.device.device_id,
+                            &flow.device.public_key,
+                            Some(&entry_peer_identity_json),
+                        )
+                        .as_bytes(),
+                    ),
+                );
+                let completion = PairingCompletionRequest {
+                    invite: flow.invite.to_json(),
+                    challenge_id: challenge.challenge_id.clone(),
+                    device_id: flow.device.device_id.clone(),
+                    device_public_key: flow.device.public_key.clone(),
+                    entry_peer_identity: entry_peer_identity_json,
+                    signature,
+                    account: account.clone(),
+                    permit_id: permit_id.to_string(),
+                    purpose: "pair_device".to_string(),
+                    target: target.clone(),
+                    operation_id: new_operation_id("pair.operation"),
+                };
+                let checkpoint = serde_json::to_vec(&completion).map_err(|_| {
+                    entry_error(
+                        "pairing_state_invalid",
+                        "The pairing completion cannot be checkpointed.",
+                    )
+                })?;
+                self.custody.store_secret(&completion_ref, &checkpoint)?;
+                completion
+            }
         };
         let result = flow.channel.complete_pairing(&completion).await;
         match result {
             Ok(CompleteOutcomeRaw::Refused(refusal)) => {
+                // Explicit authoritative terminal result — the checkpointed
+                // operation is retired.
+                let _ = self.custody.delete_secret(&completion_ref);
                 flow.state = "refused".into();
                 Err(entry_error("pairing_refused", refusal))
             }
@@ -911,10 +943,15 @@ impl EntryService {
                         config.pending_pairing_device_id = None;
                     }
                 })?;
+                // The enrolled connection is durable — the completion
+                // checkpoint has served its recovery purpose.
+                let _ = self.custody.delete_secret(&completion_ref);
                 Ok(stored)
             }
             Err(e) => {
-                // Unknown effect — the caller may rerun the whole flow.
+                // Unknown effect — the checkpointed completion is replayed
+                // verbatim on retry (and across process restarts), so the
+                // endpoint dedups on the original operationId.
                 flow.state = "retry_required".into();
                 Err(e)
             }
@@ -1710,7 +1747,7 @@ impl EntryService {
     /// `mcpSnippet` — the stdio `mcpServers` block for local MCP clients.
     pub fn mcp_snippet(&self) -> Value {
         let snippet =
-            crate::mcp::build_mcp_stdio_snippet("meshrix-entry", "meshrix-entry", &["--mcp-stdio"]);
+            crate::mcp::build_mcp_stdio_snippet("meshrix-entry", "meshrix-entry", &["mcp"]);
         let managed_path = crate::mcp::managed_mcp_config_path(&self.data_dir);
         json!({
             "snippet": snippet,
@@ -3505,20 +3542,22 @@ impl EntryService {
         let Some(material) = material else {
             return Ok(self.recovery_view());
         };
-        {
+        // The pending check runs in a short lock scope — updating the journal
+        // and building the recovery view each take their own guard; a nested
+        // lock on this non-reentrant mutex would deadlock.
+        let writer_pending = {
             let store = self.store.lock().unwrap();
-            if store.config().account_vault_writer_operation.is_some()
-                || recovery.account_writer_state == "pending"
-            {
-                self.store.lock().unwrap().update(|c| {
-                    if let Some(j) = c.journal.as_mut() {
-                        j.last_error = Some(
-                            "Account-managed writer registration is pending; the existing encrypted snapshot is preserved and publishing is fenced.".into(),
-                        );
-                    }
-                })?;
-                return Ok(self.recovery_view());
-            }
+            store.config().account_vault_writer_operation.is_some()
+        } || recovery.account_writer_state == "pending";
+        if writer_pending {
+            self.store.lock().unwrap().update(|c| {
+                if let Some(j) = c.journal.as_mut() {
+                    j.last_error = Some(
+                        "Account-managed writer registration is pending; the existing encrypted snapshot is preserved and publishing is fenced.".into(),
+                    );
+                }
+            })?;
+            return Ok(self.recovery_view());
         }
         if self.is_account_managed_vault(&recovery.vault_id) {
             let active = self.account_managed_connection(&recovery.vault_id);

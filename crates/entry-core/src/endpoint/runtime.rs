@@ -1065,20 +1065,12 @@ impl PersonalEndpointRuntime {
             let completed = match settled {
                 Some(completed) => completed,
                 None => {
-                    // A ready-phase claim that never settles is dead at the
-                    // authority (expired pending, consumed permit). Drop the
-                    // checkpoint so a retry prepares a fresh claim instead of
-                    // looping on a tombstone. A claim that completed but
-                    // settled slowly is re-claimed idempotently on retry.
-                    if checkpoint.phase == "ready" {
-                        let claim_ref = claim_secret_ref(&checkpoint.route_id);
-                        let _ = self
-                            .inner
-                            .borrow()
-                            .options
-                            .custody
-                            .delete_secret(&claim_ref);
-                    }
+                    // Retain the ready checkpoint: pending responses never
+                    // proved the claim dead — the authority may still settle
+                    // this exact operationId. A retry resumes the same claim
+                    // instead of preparing a divergent one; only an explicit
+                    // authoritative terminal result or user cancellation may
+                    // retire the checkpoint.
                     return Err(personal_error(
                         "account_endpoint_claim_unsettled",
                         "The account claim was accepted but the route did not become current in time.",

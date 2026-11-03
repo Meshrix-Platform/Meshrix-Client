@@ -1138,10 +1138,11 @@ impl PeerApplicationEngine {
                 }
                 drop(rr);
                 self.schedule_recovery_retry(false, false);
-            } else if self.recovery_retry.borrow().sweep_failed {
+            } else if rr.sweep_failed {
                 // Continue past failed rows for fairness, then wrap the cursors
                 // to retry them without another inbound message or reconnect.
-                let mut rr = self.recovery_retry.borrow_mut();
+                // The decision runs under the already-held guard — a nested
+                // borrow here would panic on the last page.
                 rr.operation_cursor = None;
                 rr.discovery_cursor = None;
                 rr.handoff_cursor = None;

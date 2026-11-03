@@ -102,6 +102,12 @@ impl WsSink {
     /// instead of dropping it.
     pub async fn writable(&self) -> bool {
         loop {
+            // Register the waiter *before* checking state — `notify_waiters`
+            // stores no permit, so an install/close racing between the check
+            // and the wait would park this waiter permanently.
+            let notified = self.out_capacity.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let inner = self.inner.lock().unwrap();
                 match &inner.tx {
@@ -110,7 +116,7 @@ impl WsSink {
                     _ => {}
                 }
             }
-            self.out_capacity.notified().await;
+            notified.await;
         }
     }
 
@@ -394,6 +400,11 @@ impl TransportActor {
             let _ = reply.send(Ok(()));
         }
         let _ = self.events_tx.send(WsEvent::Open).await;
+        // Inbound events flow through a reserved permit: the socket is read
+        // only while a queue slot is held, so backpressure still reaches the
+        // relay through the TCP window — and a drained queue re-arms the
+        // permit wait instead of leaving an idle socket unread.
+        let mut event_permit: Option<mpsc::OwnedPermit<WsEvent>> = None;
         loop {
             tokio::select! {
                 outgoing = out_rx.recv() => {
@@ -406,37 +417,41 @@ impl TransportActor {
                         }
                     }
                 }
-                // Bounded event queue → when it is full this arm is disabled
-                // and the socket is simply not read: backpressure reaches the
-                // relay through the TCP window while Reopen/Terminate stay
-                // responsive. try_send then always has a slot.
-                incoming = read.next(), if self.events_tx.capacity() > 0 => {
+                permit = self.events_tx.clone().reserve_owned(), if event_permit.is_none() => {
+                    event_permit = permit.ok();
+                }
+                incoming = read.next(), if event_permit.is_some() => {
+                    let mut emit = |event: WsEvent| {
+                        if let Some(permit) = event_permit.take() {
+                            permit.send(event);
+                        }
+                    };
                     match incoming {
                         Some(Ok(WsMessage::Text(text))) => {
                             match decode_relay_message(text.as_str(), self.max_message_bytes) {
-                                Ok(value) => { let _ = self.events_tx.try_send(WsEvent::Message(value)); }
-                                Err(e) => { let _ = self.events_tx.try_send(WsEvent::ProtocolError(e)); }
+                                Ok(value) => emit(WsEvent::Message(value)),
+                                Err(e) => emit(WsEvent::ProtocolError(e)),
                             }
                         }
                         Some(Ok(WsMessage::Close(frame))) => {
                             let (code, reason) = frame
                                 .map(|f| (u16::from(f.code), f.reason.to_string()))
                                 .unwrap_or((1005, String::new()));
-                            let _ = self.events_tx.try_send(WsEvent::Closed { code, reason });
+                            emit(WsEvent::Closed { code, reason });
                             return SocketOutcome::ClosedByPeer;
                         }
                         Some(Ok(_)) => {
-                            let _ = self.events_tx.try_send(WsEvent::ProtocolError(entry_error(
+                            emit(WsEvent::ProtocolError(entry_error(
                                 "entry_transport_protocol",
                                 "The relay sent a non-text message; the wire is JSON text only.",
                             )));
                         }
                         Some(Err(_)) => {
-                            let _ = self.events_tx.try_send(WsEvent::Closed { code: 1006, reason: "socket error".into() });
+                            emit(WsEvent::Closed { code: 1006, reason: "socket error".into() });
                             return SocketOutcome::ClosedByPeer;
                         }
                         None => {
-                            let _ = self.events_tx.try_send(WsEvent::Closed { code: 1006, reason: "socket closed".into() });
+                            emit(WsEvent::Closed { code: 1006, reason: "socket closed".into() });
                             return SocketOutcome::ClosedByPeer;
                         }
                     }

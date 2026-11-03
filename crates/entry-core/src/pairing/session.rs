@@ -58,8 +58,10 @@ pub enum CompleteOutcomeRaw {
     Refused(String),
 }
 
-/// The exact signed operation checkpointed in custody before dispatch.
-#[derive(Debug, Clone, serde::Serialize)]
+/// The exact signed operation checkpointed in custody before dispatch —
+/// replayed verbatim after an ambiguous outcome or a restart so the
+/// endpoint's operationId dedup returns the original enrollment.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingCompletionRequest {
     pub invite: Value,
@@ -70,7 +72,7 @@ pub struct PairingCompletionRequest {
     pub signature: String,
     pub account: AccountAuthorityBinding,
     pub permit_id: String,
-    pub purpose: &'static str,
+    pub purpose: String,
     pub target: AccountActionTarget,
     pub operation_id: String,
 }

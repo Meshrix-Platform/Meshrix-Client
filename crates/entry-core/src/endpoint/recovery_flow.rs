@@ -442,7 +442,7 @@ mod tests {
             .begin_recovery(&store, &request, "tenant.pr.1")
             .expect("challenge issued");
         enroll_entry(&mut store, "dev.gone.1", "cGFpcmVkS2V5");
-        store.revoke("dev.gone.1");
+        store.revoke("dev.gone.1").unwrap();
         let proof = create_recovery_proof(
             challenge["challengeId"].as_str().unwrap(),
             "route.pr.1",

@@ -935,7 +935,7 @@ impl EndpointIdentityStore {
             }
         }
         if existing.account_binding.as_ref().map(|b| b.auth_epoch) != Some(account.auth_epoch) {
-            self.revoke_account_epoch(&account.account_id, account.auth_epoch);
+            self.revoke_account_epoch(&account.account_id, account.auth_epoch)?;
         }
         let mut bound = existing.clone();
         bound.account_binding = Some(account.clone());
@@ -975,7 +975,7 @@ impl EndpointIdentityStore {
         let changed_epoch =
             existing.account_binding.as_ref().map(|b| b.auth_epoch) != Some(account.auth_epoch);
         if changed_epoch {
-            self.revoke_account_epoch(&account.account_id, account.auth_epoch);
+            self.revoke_account_epoch(&account.account_id, account.auth_epoch)?;
         }
         let mut activated = self.devices.get(device_id).cloned().unwrap();
         activated.account_binding = Some(account.clone());
@@ -1193,7 +1193,7 @@ impl EndpointIdentityStore {
         &mut self,
         account_id: &str,
         current_epoch: u64,
-    ) -> Vec<EndpointDeviceRecord> {
+    ) -> Result<Vec<EndpointDeviceRecord>> {
         let mut revoked = Vec::new();
         let ids: Vec<String> = self.devices.keys().cloned().collect();
         for device_id in ids {
@@ -1232,7 +1232,6 @@ impl EndpointIdentityStore {
             }
             revoked.push(updated);
         }
-        let mut changed = !revoked.is_empty();
         for authority in self.recovery_authorities.values_mut() {
             if authority
                 .account_binding
@@ -1241,7 +1240,6 @@ impl EndpointIdentityStore {
                 && authority.state != "revoked"
             {
                 authority.state = "revoked".to_string();
-                changed = true;
             }
         }
         for operation in self.pairing_operations.values_mut() {
@@ -1250,7 +1248,6 @@ impl EndpointIdentityStore {
                 && operation.state != "revoked"
             {
                 operation.state = "revoked".to_string();
-                changed = true;
             }
         }
         for operation in self.grant_operations.values_mut() {
@@ -1259,29 +1256,47 @@ impl EndpointIdentityStore {
                 && operation.state != "revoked"
             {
                 operation.state = "revoked".to_string();
-                changed = true;
             }
         }
-        if changed {
-            let _ = self.persist();
-        }
-        revoked
+        // The sweep always ends with a durable flush — a failed write is
+        // propagated so the caller never acknowledges an undurable sweep,
+        // and a retried call flushes the same snapshot again.
+        self.persist()?;
+        Ok(revoked)
     }
 
-    /// Local revocation takes effect immediately.
-    pub fn revoke(&mut self, device_id: &str) -> Option<EndpointDeviceRecord> {
-        let current = self.devices.get(device_id)?.clone();
+    /// Local revocation takes effect immediately; a failed durable write
+    /// rolls the in-memory change back and reports the error instead of
+    /// acknowledging an undurable revocation.
+    pub fn revoke(&mut self, device_id: &str) -> Result<Option<EndpointDeviceRecord>> {
+        let Some(current) = self.devices.get(device_id).cloned() else {
+            return Ok(None);
+        };
         if current.revoked {
-            return Some(current);
+            return Ok(Some(current));
         }
         let mut updated = current.clone();
         updated.revoked = true;
         let tenant = updated.tenant_id.clone();
+        let prior_revision = self.revocation_revisions.get(&tenant).copied();
         self.devices.insert(device_id.to_string(), updated.clone());
         let next = self.revocation_revision(&tenant) + 1;
-        self.revocation_revisions.insert(tenant, next);
-        let _ = self.persist();
-        Some(updated)
+        self.revocation_revisions.insert(tenant.clone(), next);
+        match self.persist() {
+            Ok(()) => Ok(Some(updated)),
+            Err(e) => {
+                self.devices.insert(device_id.to_string(), current);
+                match prior_revision {
+                    Some(v) => {
+                        self.revocation_revisions.insert(tenant, v);
+                    }
+                    None => {
+                        self.revocation_revisions.remove(&tenant);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     /// `admit` — exhaustive relay-admission evaluation; every refusal names
@@ -1417,16 +1432,31 @@ impl EndpointIdentityStore {
         Ok(updated)
     }
 
+    /// Authority-state mutations are all-or-nothing: a failed durable write
+    /// restores the prior in-memory state and propagates the error, so no
+    /// caller can observe an acknowledged-but-undurable transition.
     pub fn set_recovery_authority_state(
         &mut self,
         recovery_key_id: &str,
         state: &str,
-    ) -> Option<RecoveryAuthorityRecord> {
-        let current = self.recovery_authorities.get_mut(recovery_key_id)?;
-        current.state = state.to_string();
-        let record = current.clone();
-        let _ = self.persist();
-        Some(record)
+    ) -> Result<Option<RecoveryAuthorityRecord>> {
+        let Some(current) = self.recovery_authorities.get(recovery_key_id).cloned() else {
+            return Ok(None);
+        };
+        let prior_state = current.state.clone();
+        let mut record = current.clone();
+        record.state = state.to_string();
+        self.recovery_authorities
+            .insert(recovery_key_id.to_string(), record.clone());
+        match self.persist() {
+            Ok(()) => Ok(Some(record)),
+            Err(e) => {
+                if let Some(rec) = self.recovery_authorities.get_mut(recovery_key_id) {
+                    rec.state = prior_state;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Stage a recovery root rotation — candidate must advance the generation.
@@ -1438,27 +1468,32 @@ impl EndpointIdentityStore {
         principal_ref: &str,
         current_generation: u64,
         candidate_generation: u64,
-    ) -> EndpointRotationDecision {
+    ) -> Result<EndpointRotationDecision> {
         let Some(incumbent) = self.recovery_authorities.get(recovery_key_id).cloned() else {
-            return EndpointRotationDecision {
+            return Ok(EndpointRotationDecision {
                 accepted: false,
                 refusal: Some("authority_revoked"),
-            };
+            });
         };
         if incumbent.state == "revoked" {
-            return EndpointRotationDecision {
+            return Ok(EndpointRotationDecision {
                 accepted: false,
                 refusal: Some("authority_revoked"),
-            };
+            });
         }
         if candidate_generation <= incumbent.generation || current_generation < incumbent.generation
         {
-            return EndpointRotationDecision {
+            return Ok(EndpointRotationDecision {
                 accepted: false,
                 refusal: Some("stale_generation"),
-            };
+            });
         }
-        self.set_recovery_authority_state(recovery_key_id, "rotating");
+        // Mutate both records, then one persist — a failure leaves neither
+        // the "rotating" incumbent nor the candidate acknowledged in memory.
+        let prior_state = incumbent.state.clone();
+        if let Some(rec) = self.recovery_authorities.get_mut(recovery_key_id) {
+            rec.state = "rotating".to_string();
+        }
         self.recovery_authorities.insert(
             candidate_key_id.to_string(),
             RecoveryAuthorityRecord {
@@ -1470,26 +1505,67 @@ impl EndpointIdentityStore {
                 account_binding: incumbent.account_binding,
             },
         );
-        let _ = self.persist();
-        EndpointRotationDecision {
-            accepted: true,
-            refusal: None,
+        match self.persist() {
+            Ok(()) => Ok(EndpointRotationDecision {
+                accepted: true,
+                refusal: None,
+            }),
+            Err(e) => {
+                if let Some(rec) = self.recovery_authorities.get_mut(recovery_key_id) {
+                    rec.state = prior_state;
+                }
+                self.recovery_authorities.remove(candidate_key_id);
+                Err(e)
+            }
         }
     }
 
-    pub fn complete_recovery_rotation(&mut self, recovery_key_id: &str) {
-        if let Some(incumbent) = self.recovery_authorities.get_mut(recovery_key_id) {
-            incumbent.state = "superseded".to_string();
-            let _ = self.persist();
+    pub fn complete_recovery_rotation(&mut self, recovery_key_id: &str) -> Result<()> {
+        let Some(incumbent) = self.recovery_authorities.get_mut(recovery_key_id) else {
+            return Ok(());
+        };
+        let prior_state = incumbent.state.clone();
+        incumbent.state = "superseded".to_string();
+        match self.persist() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Some(rec) = self.recovery_authorities.get_mut(recovery_key_id) {
+                    rec.state = prior_state;
+                }
+                Err(e)
+            }
         }
     }
 
-    pub fn abort_recovery_rotation(&mut self, recovery_key_id: &str, candidate_key_id: &str) {
-        if self.recovery_authorities.contains_key(recovery_key_id) {
-            self.set_recovery_authority_state(recovery_key_id, "active");
+    pub fn abort_recovery_rotation(
+        &mut self,
+        recovery_key_id: &str,
+        candidate_key_id: &str,
+    ) -> Result<()> {
+        let incumbent_prior = self
+            .recovery_authorities
+            .get(recovery_key_id)
+            .map(|r| r.state.clone());
+        if let Some(rec) = self.recovery_authorities.get_mut(recovery_key_id) {
+            rec.state = "active".to_string();
         }
-        self.recovery_authorities.remove(candidate_key_id);
-        let _ = self.persist();
+        let removed_candidate = self.recovery_authorities.remove(candidate_key_id);
+        match self.persist() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let (Some(rec), Some(state)) = (
+                    self.recovery_authorities.get_mut(recovery_key_id),
+                    incumbent_prior,
+                ) {
+                    rec.state = state;
+                }
+                if let Some(candidate) = removed_candidate {
+                    self.recovery_authorities
+                        .insert(candidate_key_id.to_string(), candidate);
+                }
+                Err(e)
+            }
+        }
     }
 }
 

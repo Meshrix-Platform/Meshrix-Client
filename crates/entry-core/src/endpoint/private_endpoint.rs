@@ -641,10 +641,11 @@ pub struct PrivateEndpoint<T: TransportPort> {
 }
 
 impl<T: TransportPort> PrivateEndpoint<T> {
-    /// True while transport backpressure is holding TLS records — the
-    /// runtime wake task uses this to re-pump once the queue frees a slot.
+    /// True while transport backpressure is holding TLS records for a live
+    /// channel — the runtime wake task re-pumps once the queue frees a slot
+    /// and stops when no owning channel remains.
     pub fn has_held_outbound(&self) -> bool {
-        !self.outbound_hold.is_empty()
+        self.channel.is_some() && !self.outbound_hold.is_empty()
     }
 }
 
@@ -714,7 +715,12 @@ impl<T: TransportPort> PrivateEndpoint<T> {
         *self.shared.active_pairing.lock().unwrap() = None;
     }
 
+    /// Central channel invalidation: every teardown, handshake rejection
+    /// and replacement path funnels here so parked outbound records die
+    /// with their owning channel — they must never reach a successor's TLS
+    /// state, and the wake driver sees no live owner.
     fn tear_channel(&mut self) {
+        self.outbound_hold.clear();
         if let Some(channel) = self.channel.take() {
             channel.close();
         }
@@ -1053,8 +1059,7 @@ impl<T: TransportPort> PrivateEndpoint<T> {
         };
         let Some(peer_spki) = pin else {
             channel.resolve_peer(None);
-            channel.close();
-            self.channel = None;
+            self.tear_channel();
             return;
         };
         let peer_pin = peer_spki.clone();
@@ -1086,8 +1091,7 @@ impl<T: TransportPort> PrivateEndpoint<T> {
         let Some(peer) = peer else {
             tracing::debug!(pin = ?peer_pin, "inner channel peer unresolvable");
             channel.resolve_peer(None);
-            channel.close();
-            self.channel = None;
+            self.tear_channel();
             return;
         };
         tracing::debug!(pin = %peer.peer_spki, pairing_only = peer.pairing_only, "inner channel peer resolved");
@@ -1180,6 +1184,14 @@ impl<T: TransportPort> PrivateEndpoint<T> {
                 }
                 Err(OutboundRefusal::TransportBackpressure) => {
                     self.outbound_hold.push_front(bytes);
+                    break;
+                }
+                Err(OutboundRefusal::TransportLost | OutboundRefusal::NotStreaming) => {
+                    // The transport is gone — the record cannot be delivered
+                    // on this channel's TLS state. A clean teardown lets both
+                    // sides rebuild instead of silently diverging.
+                    tracing::debug!(bytes = bytes.len(), "inner channel outbound transport lost");
+                    self.tear_channel();
                     break;
                 }
                 Err(err) => {

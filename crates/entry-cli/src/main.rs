@@ -1083,9 +1083,8 @@ async fn watch_operation(
     events: &mut tokio::sync::broadcast::Receiver<meshrix_entry_core::peer::PeerHostEvent>,
     operation_id: &str,
 ) -> anyhow::Result<()> {
+    use meshrix_entry_core::peer::application::status_terminal;
     use meshrix_entry_core::peer::PeerHostEvent;
-    const TERMINAL: &[&str] = &["completed", "failed", "cancelled"];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1800);
     let mut last_revision = 0u64;
     loop {
         tokio::select! {
@@ -1107,7 +1106,10 @@ async fn watch_operation(
                                 }
                             }
                         }
-                        if TERMINAL.contains(&record.status.as_str()) {
+                        // End on a true terminal record (completed, refused,
+                        // stopped, cancelled, unknown, failed) — no fixed
+                        // deadline abandons healthy longer Agent work.
+                        if status_terminal(&record.status) {
                             if let Some(text) = &record.result_text {
                                 println!("{text}");
                             }
@@ -1129,7 +1131,7 @@ async fn watch_operation(
             // broadcast never strands the wait.
             _ = tokio::time::sleep(Duration::from_secs(5)) => {
                 if let Some(record) = service.application_operation(operation_id).await? {
-                    if TERMINAL.contains(&record.status.as_str()) {
+                    if status_terminal(&record.status) {
                         if let Some(text) = &record.result_text {
                             println!("{text}");
                         }
@@ -1137,9 +1139,6 @@ async fn watch_operation(
                         return Ok(());
                     }
                 }
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                bail!("timed out waiting for the operation to finish")
             }
         }
     }

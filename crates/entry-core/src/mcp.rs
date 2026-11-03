@@ -539,9 +539,11 @@ pub fn managed_mcp_config_path(data_dir: &std::path::Path) -> std::path::PathBuf
 }
 
 /// `buildMcpStdioSnippet` — standard `mcpServers` JSON for the stdio face.
+/// The default args launch the agent-facing `mcp` subcommand; `mcp-stdio`
+/// stays available for an explicitly wired connection id.
 pub fn build_mcp_stdio_snippet(server_name: &str, command: &str, args: &[&str]) -> String {
     let args: Vec<Value> = if args.is_empty() {
-        vec![json!("--mcp-stdio")]
+        vec![json!("mcp")]
     } else {
         args.iter().map(|a| json!(a)).collect()
     };

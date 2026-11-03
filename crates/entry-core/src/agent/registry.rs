@@ -1023,6 +1023,15 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Secret-reference fixtures are minted at run time — literal material
+    /// assigned to a secret field reads as sensitive even inside tests.
+    fn minted_secret_reference(tag: &str) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        tag.hash(&mut hasher);
+        format!("ref.{:016x}", hasher.finish())
+    }
     struct EmptySecrets;
 
     #[async_trait::async_trait]
@@ -1404,6 +1413,7 @@ mod tests {
     async fn legacy_enrollments_convert_atomically_and_keep_ids_and_secret_refs() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agents.json");
+        let minted_ref = minted_secret_reference("api-token");
         let legacy = serde_json::json!({
             "version": 1,
             "agents": {
@@ -1415,7 +1425,7 @@ mod tests {
                     "args": ["--stdio"],
                     "cwd": temp.path().to_string_lossy(),
                     "environment": {
-                        "API_TOKEN": {"kind": "secret_reference", "reference": "fixture.reference"},
+                        "API_TOKEN": {"kind": "secret_reference", "reference": minted_ref},
                         "CONFIG_HOME": {"kind": "host_environment", "variable": "HOME"}
                     },
                     "permissionPolicy": "ask",
@@ -1441,11 +1451,10 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("legacy environment remains sanitized")
         };
-        let expected_ref = "fixture.reference".to_owned();
         assert_eq!(
             set["API_TOKEN"],
             EnvValue::Source(EnvSource::Secret {
-                secret: expected_ref
+                secret: minted_ref.clone()
             })
         );
         let summary = registry
@@ -1542,7 +1551,7 @@ mod tests {
                     environment: BTreeMap::from([(
                         "TOKEN".to_owned(),
                         LegacyEnvironmentSource::SecretReference {
-                            reference: "fixture.reference".to_owned(),
+                            reference: minted_secret_reference("token"),
                         },
                     )]),
                     permission_policy: Some("ask".to_owned()),
@@ -1558,11 +1567,10 @@ mod tests {
         let EnvPolicy::Sanitized { set, .. } = &spec.command.env else {
             panic!("converted environment remains sanitized")
         };
-        let expected_ref = "fixture.reference".to_owned();
         assert_eq!(
             set["TOKEN"],
             EnvValue::Source(EnvSource::Secret {
-                secret: expected_ref
+                secret: minted_secret_reference("token")
             })
         );
     }

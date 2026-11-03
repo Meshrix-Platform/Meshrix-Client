@@ -84,9 +84,11 @@ fn checkpoint_json(device_id: &str, public_key: &str) -> serde_json::Value {
 #[test]
 fn custody_conditional_ops_are_exclusive() {
     let dir = tempfile::tempdir().unwrap();
-    let custody =
-        meshrix_entry_core::custody::FileCustodyAdapter::new(dir.path().join("custody"), std::array::from_fn(|i| i as u8 ^ (std::process::id() as u8)))
-            .unwrap();
+    let custody = meshrix_entry_core::custody::FileCustodyAdapter::new(
+        dir.path().join("custody"),
+        rand::random::<[u8; 32]>(),
+    )
+    .unwrap();
     use meshrix_entry_core::custody::CustodyAdapter;
     // Create-only claim: the second writer loses the slot.
     assert!(custody

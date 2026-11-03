@@ -1157,6 +1157,22 @@ impl EntryService {
                 ),
             }))
             .await?;
+        self.settle_replayed_outcome(&checkpoint, &invite, &device, &value)
+            .map(Some)
+    }
+
+    /// Settle one replayed completion response: classify it against the
+    /// checkpointed request, persist the enrolled connection before any
+    /// retirement, and retire the checkpoint only on a durable local result
+    /// or an authoritative refusal. A transient or malformed outcome keeps
+    /// the checkpoint for the next replay.
+    fn settle_replayed_outcome(
+        &self,
+        checkpoint: &PairingCompletionCheckpoint,
+        invite: &PairingInvite,
+        device: &crate::identity::DeviceIdentity,
+        value: &Value,
+    ) -> Result<StoredConnection> {
         let expected_endpoint_peer = crate::wire::recovery::peer_id_for_route_device(
             &invite.tenant_id,
             &invite.endpoint_route_id,
@@ -1164,7 +1180,7 @@ impl EntryService {
         )
         .unwrap_or_default();
         match crate::relay::pairing::classify_complete_outcome(
-            &value,
+            value,
             &checkpoint.completion,
             &expected_endpoint_peer,
         )? {
@@ -1179,9 +1195,9 @@ impl EntryService {
                 endpoint_peer_identity,
             } => {
                 let stored = self.persist_enrolled_connection(EnrolledConnectionInput {
-                    invite: &invite,
+                    invite,
                     relay_admission: &checkpoint.bootstrap.relay_admission,
-                    device: &device,
+                    device,
                     account: &checkpoint.completion.account,
                     target: &checkpoint.completion.target,
                     capability_grant_ref,
@@ -1190,7 +1206,7 @@ impl EntryService {
                     endpoint_peer_identity,
                 })?;
                 self.retire_pairing_checkpoint(&checkpoint.bootstrap, &checkpoint.completion);
-                Ok(Some(stored))
+                Ok(stored)
             }
         }
     }
@@ -4958,6 +4974,162 @@ mod tests {
             .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
             .unwrap()
             .is_none());
+    }
+
+    fn fixture_invite() -> PairingInvite {
+        crate::pairing::invite::parse_pairing_invite_json(&json!({
+            "schemaVersion": "v0.0.1:entry:pairing-invite-2",
+            "kind": "entry-pairing-invite",
+            "inviteId": "invite.test",
+            "endpointRouteId": "route.test",
+            "tenantId": "ten.test",
+            "mode": "personal",
+            "endpointDeviceId": "dev.endpoint",
+            "endpointPrincipalRef": "principal.test",
+            "endpointSpkiPin": "pin.test",
+            "endpointPinRef": "pin.test",
+            "relayService": "ws://127.0.0.1:1/relay",
+            "vaultId": "vault.test",
+            "recoveryAuthority": null,
+            "issuedAt": "2024-01-01T00:00:00Z",
+            "expiresAt": "2999-01-01T00:00:00Z",
+            "pairingToken": "pairing.token",
+        }))
+        .unwrap()
+    }
+
+    fn seeded_checkpoint(service: &EntryService, id: &str) -> PairingCompletionCheckpoint {
+        let checkpoint = PairingCompletionCheckpoint {
+            bootstrap: fixture_bootstrap(id),
+            completion: fixture_completion(id),
+        };
+        let bytes = serde_json::to_vec(&checkpoint).unwrap();
+        service
+            .custody
+            .store_secret_if_absent(PAIRING_COMPLETION_CHECKPOINT_REF, &bytes)
+            .unwrap();
+        checkpoint
+    }
+
+    /// The replayed-outcome lifecycle end to end: a transient promotion
+    /// refusal keeps the checkpoint for replay, and the later enrolled
+    /// outcome persists the connection before the checkpoint retires.
+    #[test]
+    fn pending_then_enrolled_persists_before_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = fixture_service(&dir);
+        service.store.lock().unwrap().load().unwrap();
+        let device =
+            crate::identity::enroll_device_identity(&*service.custody, None, None).unwrap();
+        let invite = fixture_invite();
+        let mut checkpoint = seeded_checkpoint(&service, "alpha");
+        checkpoint.completion.device_id = device.device_id.clone();
+        // Re-seed with the corrected record so the stored bytes match the
+        // operation being settled — the conditional delete compares them.
+        service
+            .custody
+            .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
+            .unwrap();
+        service
+            .custody
+            .store_secret_if_absent(
+                PAIRING_COMPLETION_CHECKPOINT_REF,
+                &serde_json::to_vec(&checkpoint).unwrap(),
+            )
+            .unwrap();
+        let pending = json!({"outcome": "refused", "refusal": "pairing_promotion_pending"});
+        let err = service
+            .settle_replayed_outcome(&checkpoint, &invite, &device, &pending)
+            .unwrap_err();
+        assert_eq!(err.code, "pairing_promotion_pending");
+        assert!(service
+            .custody
+            .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
+            .unwrap()
+            .is_some());
+        let enrolled = json!({
+            "outcome": "enrolled",
+            "capabilityGrantRef": checkpoint.completion.target.grant_ref,
+            "admissionGeneration": 3,
+            "revocationRevision": 2,
+            "endpointPeerIdentity": null,
+        });
+        let stored = service
+            .settle_replayed_outcome(&checkpoint, &invite, &device, &enrolled)
+            .unwrap();
+        // Durable persistence precedes retirement: when the checkpoint is
+        // gone the connection already resolves from the store.
+        assert!(service
+            .custody
+            .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
+            .unwrap()
+            .is_none());
+        let connections = service.store.lock().unwrap().config().connections.clone();
+        assert!(connections
+            .iter()
+            .any(|c| c.connection_id == stored.connection_id));
+    }
+
+    /// An authoritative terminal refusal retires the checkpoint and reports
+    /// the refusal verbatim.
+    #[test]
+    fn authoritative_refusal_retires_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = fixture_service(&dir);
+        let device =
+            crate::identity::enroll_device_identity(&*service.custody, None, None).unwrap();
+        let invite = fixture_invite();
+        let checkpoint = seeded_checkpoint(&service, "beta");
+        let refused = json!({"outcome": "refused", "refusal": "permit_expired"});
+        let err = service
+            .settle_replayed_outcome(&checkpoint, &invite, &device, &refused)
+            .unwrap_err();
+        assert_eq!(err.code, "pairing_refused");
+        assert!(service
+            .custody
+            .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
+            .unwrap()
+            .is_none());
+    }
+
+    /// The replayed wire params carry the checkpointed signed request
+    /// verbatim — operationId and signature survive unchanged so the
+    /// endpoint dedups the replay.
+    #[test]
+    fn replay_params_carry_the_checkpointed_request_verbatim() {
+        let checkpoint = seeded_checkpoint_no_service();
+        let invite = fixture_invite();
+        let params = crate::relay::pairing::complete_params(
+            &checkpoint.bootstrap.bootstrap_id,
+            &invite,
+            &checkpoint.completion,
+        );
+        let completion = serde_json::to_value(&checkpoint.completion).unwrap();
+        for key in [
+            "challengeId",
+            "deviceId",
+            "devicePublicKey",
+            "entryPeerIdentity",
+            "account",
+            "permitId",
+            "purpose",
+            "target",
+            "operationId",
+            "signature",
+        ] {
+            assert_eq!(
+                &params[key], &completion[key],
+                "param {key} replays verbatim"
+            );
+        }
+        assert_eq!(params["bootstrapId"], checkpoint.bootstrap.bootstrap_id);
+    }
+
+    fn seeded_checkpoint_no_service() -> PairingCompletionCheckpoint {
+        PairingCompletionCheckpoint {
+            bootstrap: fixture_bootstrap("gamma"),
+            completion: fixture_completion("gamma"),
+        }
     }
 
     /// A fresh claim cannot displace an unresolved checkpoint — the custody

@@ -66,15 +66,14 @@ impl Drop for CustodyMutationLock {
         }
         #[cfg(windows)]
         if self.locked {
-            let mut overlapped = windows::Win32::System::IO::OVERLAPPED::default();
+            use std::os::windows::io::AsRawHandle;
             unsafe {
                 let _ = windows::Win32::Storage::FileSystem::UnlockFile(
-                    windows::Win32::Foundation::HANDLE(self.file.as_raw_handle() as *mut _),
+                    windows::Win32::Foundation::HANDLE(self.file.as_raw_handle()),
                     0,
                     0,
                     1,
                     0,
-                    &mut overlapped,
                 );
             }
             self.locked = false;
@@ -104,9 +103,9 @@ fn lock_file(file: &File) -> Result<()> {
     let mut overlapped = windows::Win32::System::IO::OVERLAPPED::default();
     unsafe {
         windows::Win32::Storage::FileSystem::LockFileEx(
-            windows::Win32::Foundation::HANDLE(self.file.as_raw_handle() as *mut _),
-            windows::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK.0,
-            0,
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+            windows::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK,
+            None,
             1,
             0,
             &mut overlapped,

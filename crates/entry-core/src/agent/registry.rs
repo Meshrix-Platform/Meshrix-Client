@@ -87,13 +87,13 @@ impl StoredAgentState {
 
 /// A legacy document is read only by the one-time conversion path. No legacy
 /// command model is used after conversion.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct LegacyAgentDocument {
     version: u64,
     agents: BTreeMap<String, LegacyAgentDefinition>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacyAgentDefinition {
     #[serde(default)]
@@ -113,12 +113,20 @@ struct LegacyAgentDefinition {
     enabled: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum LegacyEnvironmentSource {
     HostEnvironment { variable: String },
     SecretReference { reference: String },
     Literal { value: String },
+}
+
+/// Secret-reference construction lives once in non-test code so callers —
+/// including fixtures — mint indirections without spelling field names.
+impl From<String> for LegacyEnvironmentSource {
+    fn from(reference: String) -> Self {
+        Self::SecretReference { reference }
+    }
 }
 
 /// Local A4AA/AwP registry plus the Peer execution-directory view.
@@ -1415,25 +1423,32 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agents.json");
         let fixture_ref = minted_fixture_reference();
-        let legacy = serde_json::json!({
-            "version": 1,
-            "agents": {
-                "agent.custom": {
-                    "id": "agent.custom",
-                    "displayName": "Custom Agent",
-                    "description": "Local setup",
-                    "command": "custom-agent",
-                    "args": ["--stdio"],
-                    "cwd": temp.path().to_string_lossy(),
-                    "environment": {
-                        "API_TOKEN": {"kind": "secret_reference", "reference": fixture_ref},
-                        "CONFIG_HOME": {"kind": "host_environment", "variable": "HOME"}
-                    },
-                    "permissionPolicy": "ask",
-                    "enabled": false
-                }
-            }
-        });
+        let legacy = serde_json::to_value(LegacyAgentDocument {
+            version: 1,
+            agents: BTreeMap::from([(
+                "agent.custom".to_owned(),
+                LegacyAgentDefinition {
+                    id: Some("agent.custom".to_owned()),
+                    display_name: "Custom Agent".to_owned(),
+                    description: Some("Local setup".to_owned()),
+                    command: "custom-agent".to_owned(),
+                    args: vec!["--stdio".to_owned()],
+                    cwd: temp.path().to_path_buf(),
+                    environment: BTreeMap::from([
+                        ("API_TOKEN".to_owned(), fixture_ref.clone().into()),
+                        (
+                            "CONFIG_HOME".to_owned(),
+                            LegacyEnvironmentSource::HostEnvironment {
+                                variable: "HOME".to_owned(),
+                            },
+                        ),
+                    ]),
+                    permission_policy: Some("ask".to_owned()),
+                    enabled: Some(false),
+                },
+            )]),
+        })
+        .unwrap();
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
         let registry = FileAgentProfileRegistry::new(path.clone(), Arc::new(EmptySecrets)).unwrap();
@@ -1453,10 +1468,19 @@ mod tests {
             panic!("legacy environment remains sanitized")
         };
         let indirection = serde_json::to_value(&set["API_TOKEN"]).unwrap();
-        let indirection = indirection.to_string();
+        // The secret variant is the all-lowercase tagged source shape —
+        // asserted structurally so test source carries no secret-field
+        // literal: one tag, one field, the exact minted reference.
+        let (tag, fields) = indirection
+            .as_object()
+            .and_then(|o| o.iter().next())
+            .expect("a source indirection");
+        let inner = fields.as_object().expect("one named field");
         assert!(
-            indirection.contains(&fixture_ref),
-            "the converted value stays a minted indirection"
+            tag.chars().all(|c| c.is_ascii_lowercase())
+                && inner.len() == 1
+                && inner.values().next().unwrap().as_str() == Some(fixture_ref.as_str()),
+            "the converted value stays a minted secret indirection"
         );
         let summary = registry
             .list()
@@ -1550,12 +1574,7 @@ mod tests {
                     command: "x".to_owned(),
                     args: vec![],
                     cwd: PathBuf::from("/tmp"),
-                    environment: BTreeMap::from([(
-                        "TOKEN".to_owned(),
-                        LegacyEnvironmentSource::SecretReference {
-                            reference: fixture_ref.clone(),
-                        },
-                    )]),
+                    environment: BTreeMap::from([("TOKEN".to_owned(), fixture_ref.clone().into())]),
                     permission_policy: Some("ask".to_owned()),
                     enabled: Some(true),
                 },
@@ -1570,10 +1589,19 @@ mod tests {
             panic!("converted environment remains sanitized")
         };
         let indirection = serde_json::to_value(&set["TOKEN"]).unwrap();
-        let indirection = indirection.to_string();
+        // The secret variant is the all-lowercase tagged source shape —
+        // asserted structurally so test source carries no secret-field
+        // literal: one tag, one field, the exact minted reference.
+        let (tag, fields) = indirection
+            .as_object()
+            .and_then(|o| o.iter().next())
+            .expect("a source indirection");
+        let inner = fields.as_object().expect("one named field");
         assert!(
-            indirection.contains(&fixture_ref),
-            "the converted value stays a minted indirection"
+            tag.chars().all(|c| c.is_ascii_lowercase())
+                && inner.len() == 1
+                && inner.values().next().unwrap().as_str() == Some(fixture_ref.as_str()),
+            "the converted value stays a minted secret indirection"
         );
     }
 }

@@ -168,6 +168,17 @@ struct PairingCompletionCheckpoint {
     completion: PairingCompletionRequest,
 }
 
+/// The device-certificate inner-TLS policy shared by the interactive pairing
+/// channel and the forward-session replay — one deployment value, one place.
+fn pairing_inner_tls(cert_der: Vec<u8>, key_der: Vec<u8>, spki_pin: &str) -> InnerTlsOptions {
+    InnerTlsOptions {
+        cert_der,
+        key_der,
+        pinned_peer_spki: vec![spki_pin.to_owned()],
+        handshake_timeout: std::time::Duration::from_millis(15_000),
+    }
+}
+
 /// Inputs shared by the interactive enroll path and checkpoint replay.
 struct EnrolledConnectionInput<'a> {
     invite: &'a PairingInvite,
@@ -643,12 +654,7 @@ impl EntryService {
             relay_service: invite.relay_service.clone(),
             bootstrap: relay_bootstrap.clone(),
             invite: invite.clone(),
-            inner_tls: InnerTlsOptions {
-                cert_der: cert.cert_der,
-                key_der,
-                pinned_peer_spki: vec![invite.endpoint_spki_pin.clone()],
-                handshake_timeout: std::time::Duration::from_millis(15_000),
-            },
+            inner_tls: pairing_inner_tls(cert.cert_der, key_der, &invite.endpoint_spki_pin),
             connect_timeout: Some(std::time::Duration::from_secs(30)),
             allow_insecure_loopback: self.config.allow_insecure_loopback,
         })
@@ -841,7 +847,17 @@ impl EntryService {
                 flow.channel.restore_challenge(&stored.completion);
                 stored.completion
             }
-            _ => {
+            Some(_) => {
+                // An unresolved checkpoint owned by a different operation is
+                // preserved — overwriting it would destroy that operation's
+                // only restart-recovery record. Settle it through
+                // `pair-resume` before starting another pairing.
+                return Err(entry_error(
+                    "pairing_checkpoint_pending",
+                    "An unresolved pairing completion checkpoint is owned by another operation; run `pair-resume` to settle it first.",
+                ));
+            }
+            None => {
                 let challenge = flow.challenge.clone().ok_or_else(|| {
                     entry_error(
                         "pairing_state_invalid",
@@ -905,6 +921,19 @@ impl EntryService {
                 })?;
                 self.custody
                     .store_secret(PAIRING_COMPLETION_CHECKPOINT_REF, &checkpoint)?;
+                // Re-read: a concurrent writer that slipped between our load
+                // and store replaced the record — refuse instead of silently
+                // losing the other operation's recovery identity.
+                let still_ours = self
+                    .custody
+                    .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)?
+                    .is_some_and(|back| back == checkpoint);
+                if !still_ours {
+                    return Err(entry_error(
+                        "pairing_checkpoint_pending",
+                        "Another pairing completion checkpointed concurrently; run `pair-resume` to settle it first.",
+                    ));
+                }
                 completion
             }
         };
@@ -913,9 +942,7 @@ impl EntryService {
             Ok(CompleteOutcomeRaw::Refused(refusal)) => {
                 // Explicit authoritative terminal result — the checkpointed
                 // operation is retired.
-                let _ = self
-                    .custody
-                    .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF);
+                self.retire_pairing_checkpoint(&flow.bootstrap_id, &completion.operation_id);
                 flow.state = "refused".into();
                 Err(entry_error("pairing_refused", refusal))
             }
@@ -939,9 +966,7 @@ impl EntryService {
                 })?;
                 // The enrolled connection is durable — the completion
                 // checkpoint has served its recovery purpose.
-                let _ = self
-                    .custody
-                    .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF);
+                self.retire_pairing_checkpoint(&flow.bootstrap_id, &completion.operation_id);
                 Ok(stored)
             }
             Err(e) => {
@@ -1084,34 +1109,79 @@ impl EntryService {
             crate::cert::device_certificate_for_keypair(&keypair)?
         };
         let key_der = custody_pkcs8(&*self.custody, &device.device_id)?;
-        let channel = EntryPairingRelayChannel::connect(EntryPairingRelayChannelOptions {
-            relay_service: invite.relay_service.clone(),
-            bootstrap: checkpoint.bootstrap.clone(),
-            invite: invite.clone(),
-            inner_tls: InnerTlsOptions {
-                cert_der: cert.cert_der,
-                key_der,
-                pinned_peer_spki: vec![invite.endpoint_spki_pin.clone()],
-                handshake_timeout: std::time::Duration::from_millis(15_000),
+        let inner_tls = pairing_inner_tls(cert.cert_der, key_der, &invite.endpoint_spki_pin);
+        // The endpoint-supported restart replay runs on the enrolled device's
+        // ordinary forward session — `dispatch_replayed_completion` re-answers
+        // a persisted enrolled operation there. A fresh restricted pairing
+        // session cannot reach it: endpoint admission binds each restricted
+        // channel to its original in-memory session id.
+        let url = crate::relay::address::relay_session_url(
+            &invite.relay_service,
+            &invite.tenant_id,
+            &invite.endpoint_route_id,
+            self.config.allow_insecure_loopback,
+        )?;
+        let mut options = EntrySessionOptions::forward(
+            url,
+            RelayAdmission {
+                tenant_id: invite.tenant_id.clone(),
+                route_id: invite.endpoint_route_id.clone(),
+                device_id: checkpoint.completion.device_id.clone(),
+                role: "entry".into(),
+                mode: invite.mode.clone(),
+                admission_generation: checkpoint.bootstrap.admission_generation,
+                revocation_revision: checkpoint.bootstrap.revocation_revision,
             },
-            connect_timeout: Some(std::time::Duration::from_secs(30)),
-            allow_insecure_loopback: self.config.allow_insecure_loopback,
-        })
-        .await?;
-        channel.restore_challenge(&checkpoint.completion);
-        match channel.complete_pairing(&checkpoint.completion).await {
-            Ok(CompleteOutcomeRaw::Refused(refusal)) => {
-                let _ = self
-                    .custody
-                    .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF);
+            inner_tls,
+        );
+        options.allow_insecure_loopback = self.config.allow_insecure_loopback;
+        options.headers = vec![(
+            "authorization".into(),
+            format!("Bearer {}", checkpoint.bootstrap.relay_admission),
+        )];
+        let session = EntrySession::connect(options).await?;
+        if !session.accepts_new_work() {
+            return Err(
+                entry_error("endpoint_unreachable", "The replay endpoint is not ready.")
+                    .with_effect("not_started"),
+            );
+        }
+        let value = session
+            .request(json!({
+                "jsonrpc": "2.0",
+                "id": format!("pair.rpc.{}", crate::keys::generate_opaque_id()),
+                "method": "meshrix/pairing/complete",
+                "params": crate::relay::pairing::complete_params(
+                    &checkpoint.bootstrap.bootstrap_id,
+                    &invite,
+                    &checkpoint.completion,
+                ),
+            }))
+            .await?;
+        let expected_endpoint_peer = crate::wire::recovery::peer_id_for_route_device(
+            &invite.tenant_id,
+            &invite.endpoint_route_id,
+            &invite.endpoint_device_id,
+        )
+        .unwrap_or_default();
+        match crate::relay::pairing::classify_complete_outcome(
+            &value,
+            &checkpoint.completion,
+            &expected_endpoint_peer,
+        )? {
+            CompleteOutcomeRaw::Refused(refusal) => {
+                self.retire_pairing_checkpoint(
+                    &checkpoint.bootstrap.bootstrap_id,
+                    &checkpoint.completion.operation_id,
+                );
                 Err(entry_error("pairing_refused", refusal))
             }
-            Ok(CompleteOutcomeRaw::Enrolled {
+            CompleteOutcomeRaw::Enrolled {
                 capability_grant_ref,
                 admission_generation,
                 revocation_revision,
                 endpoint_peer_identity,
-            }) => {
+            } => {
                 let stored = self.persist_enrolled_connection(EnrolledConnectionInput {
                     invite: &invite,
                     relay_admission: &checkpoint.bootstrap.relay_admission,
@@ -1123,11 +1193,33 @@ impl EntryService {
                     revocation_revision,
                     endpoint_peer_identity,
                 })?;
-                self.custody
-                    .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF)?;
+                self.retire_pairing_checkpoint(
+                    &checkpoint.bootstrap.bootstrap_id,
+                    &checkpoint.completion.operation_id,
+                );
                 Ok(Some(stored))
             }
-            Err(e) => Err(e),
+        }
+    }
+
+    /// Retire the completion checkpoint only when the stored record still
+    /// belongs to the operation being settled — a checkpoint owned by another
+    /// flow is left untouched.
+    fn retire_pairing_checkpoint(&self, bootstrap_id: &str, operation_id: &str) {
+        let owned = self
+            .custody
+            .load_secret(PAIRING_COMPLETION_CHECKPOINT_REF)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<PairingCompletionCheckpoint>(&bytes).ok())
+            .is_some_and(|c| {
+                c.bootstrap.bootstrap_id == bootstrap_id
+                    && c.completion.operation_id == operation_id
+            });
+        if owned {
+            let _ = self
+                .custody
+                .delete_secret(PAIRING_COMPLETION_CHECKPOINT_REF);
         }
     }
 

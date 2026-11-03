@@ -387,98 +387,125 @@ impl PairingEndpointPort for EntryPairingRelayChannel {
         let value = self
             .request(
                 "meshrix/pairing/complete",
-                json!({
-                    "bootstrapId": self.bootstrap.bootstrap_id,
-                    "inviteId": invite.invite_id,
-                    "pairingToken": invite.pairing_token,
-                    "challengeId": input.challenge_id,
-                    "deviceId": input.device_id,
-                    "devicePublicKey": input.device_public_key,
-                    "entryPeerIdentity": input.entry_peer_identity,
-                    "account": input.account,
-                    "permitId": input.permit_id,
-                    "purpose": input.purpose,
-                    "target": input.target,
-                    "operationId": input.operation_id,
-                    "signature": input.signature,
-                }),
+                complete_params(&self.bootstrap.bootstrap_id, &invite, input),
             )
             .await?;
-        if value.get("outcome").and_then(|v| v.as_str()) == Some("refused") {
-            let refusal = value
-                .get("refusal")
-                .and_then(|v| v.as_str())
-                .map(safe_text)
-                .unwrap_or_else(|| "refused".into());
-            // `pairing_promotion_pending` is transient, not terminal: the
-            // endpoint already recorded enrollment durably and promotion is
-            // still settling. Keep the challenge so the caller can replay the
-            // exact same operationId once promotion lands.
-            if refusal == "pairing_promotion_pending" {
-                return Err(
-                    entry_error(
-                        "pairing_promotion_pending",
-                        "The endpoint recorded enrollment but authority promotion is still pending; resend the checkpointed operation.",
-                    )
-                    .with_effect("unknown"),
-                );
-            }
-            *self.challenge.lock().unwrap() = None;
-            return Ok(CompleteOutcomeRaw::Refused(refusal));
-        }
         let expected_endpoint_peer = route_peer_id(
             &invite.tenant_id,
             &invite.endpoint_route_id,
             &invite.endpoint_device_id,
         );
-        let endpoint_peer = value
-            .get("endpointPeerIdentity")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let peer_shape_ok = if endpoint_peer.is_null() {
-            input.entry_peer_identity.is_null()
-        } else {
-            !input.entry_peer_identity.is_null()
-                && is_pairing_peer_identity(&endpoint_peer, Some(&expected_endpoint_peer))
-        };
-        let enrolled_ok = value.get("outcome").and_then(|v| v.as_str()) == Some("enrolled")
-            && value.get("capabilityGrantRef").and_then(|v| v.as_str())
-                == Some(input.target.grant_ref.as_str())
-            && value
-                .get("admissionGeneration")
-                .and_then(|v| v.as_u64())
-                .is_some()
-            && value
-                .get("revocationRevision")
-                .and_then(|v| v.as_u64())
-                .is_some()
-            && peer_shape_ok;
-        if !enrolled_ok {
-            return Err(entry_error(
-                "pairing_completion_invalid",
-                "The endpoint did not confirm durable enrollment for the authorized grant.",
-            ));
+        let outcome = classify_complete_outcome(&value, input, &expected_endpoint_peer)?;
+        if matches!(
+            outcome,
+            CompleteOutcomeRaw::Refused(_) | CompleteOutcomeRaw::Enrolled { .. }
+        ) {
+            *self.challenge.lock().unwrap() = None;
         }
-        *self.challenge.lock().unwrap() = None;
-        Ok(CompleteOutcomeRaw::Enrolled {
-            capability_grant_ref: value
-                .get("capabilityGrantRef")
-                .and_then(|v| v.as_str())
-                .unwrap()
-                .to_string(),
-            admission_generation: value
-                .get("admissionGeneration")
-                .and_then(|v| v.as_u64())
-                .unwrap(),
-            revocation_revision: value
-                .get("revocationRevision")
-                .and_then(|v| v.as_u64())
-                .unwrap(),
-            endpoint_peer_identity: if endpoint_peer.is_null() {
-                None
-            } else {
-                Some(endpoint_peer)
-            },
-        })
+        Ok(outcome)
     }
+}
+
+/// Wire params for `meshrix/pairing/complete` — one field table shared by the
+/// restricted pairing channel and the enrolled forward-session replay.
+pub(crate) fn complete_params(
+    bootstrap_id: &str,
+    invite: &PairingInvite,
+    input: &PairingCompletionRequest,
+) -> Value {
+    json!({
+        "bootstrapId": bootstrap_id,
+        "inviteId": invite.invite_id,
+        "pairingToken": invite.pairing_token,
+        "challengeId": input.challenge_id,
+        "deviceId": input.device_id,
+        "devicePublicKey": input.device_public_key,
+        "entryPeerIdentity": input.entry_peer_identity,
+        "account": input.account,
+        "permitId": input.permit_id,
+        "purpose": input.purpose,
+        "target": input.target,
+        "operationId": input.operation_id,
+        "signature": input.signature,
+    })
+}
+
+/// Classify a `meshrix/pairing/complete` reply into refused (terminal),
+/// enrolled (terminal) or a resumable/malformed error — shared by the
+/// restricted channel and the enrolled forward-session replay so both paths
+/// honor the same outcome contract.
+pub(crate) fn classify_complete_outcome(
+    value: &Value,
+    input: &PairingCompletionRequest,
+    expected_endpoint_peer: &str,
+) -> Result<CompleteOutcomeRaw> {
+    if value.get("outcome").and_then(|v| v.as_str()) == Some("refused") {
+        let refusal = value
+            .get("refusal")
+            .and_then(|v| v.as_str())
+            .map(safe_text)
+            .unwrap_or_else(|| "refused".into());
+        // `pairing_promotion_pending` is transient, not terminal: the
+        // endpoint already recorded enrollment durably and promotion is
+        // still settling. The caller keeps its checkpoint and replays the
+        // exact same operationId once promotion lands.
+        if refusal == "pairing_promotion_pending" {
+            return Err(
+                entry_error(
+                    "pairing_promotion_pending",
+                    "The endpoint recorded enrollment but authority promotion is still pending; resend the checkpointed operation.",
+                )
+                .with_effect("unknown"),
+            );
+        }
+        return Ok(CompleteOutcomeRaw::Refused(refusal));
+    }
+    let endpoint_peer = value
+        .get("endpointPeerIdentity")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let peer_shape_ok = if endpoint_peer.is_null() {
+        input.entry_peer_identity.is_null()
+    } else {
+        !input.entry_peer_identity.is_null()
+            && is_pairing_peer_identity(&endpoint_peer, Some(expected_endpoint_peer))
+    };
+    let enrolled_ok = value.get("outcome").and_then(|v| v.as_str()) == Some("enrolled")
+        && value.get("capabilityGrantRef").and_then(|v| v.as_str())
+            == Some(input.target.grant_ref.as_str())
+        && value
+            .get("admissionGeneration")
+            .and_then(|v| v.as_u64())
+            .is_some()
+        && value
+            .get("revocationRevision")
+            .and_then(|v| v.as_u64())
+            .is_some()
+        && peer_shape_ok;
+    if !enrolled_ok {
+        return Err(entry_error(
+            "pairing_completion_invalid",
+            "The endpoint did not confirm durable enrollment for the authorized grant.",
+        ));
+    }
+    Ok(CompleteOutcomeRaw::Enrolled {
+        capability_grant_ref: value
+            .get("capabilityGrantRef")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string(),
+        admission_generation: value
+            .get("admissionGeneration")
+            .and_then(|v| v.as_u64())
+            .unwrap(),
+        revocation_revision: value
+            .get("revocationRevision")
+            .and_then(|v| v.as_u64())
+            .unwrap(),
+        endpoint_peer_identity: if endpoint_peer.is_null() {
+            None
+        } else {
+            Some(endpoint_peer)
+        },
+    })
 }

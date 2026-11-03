@@ -1025,13 +1025,13 @@ mod tests {
     use super::*;
 
     /// Secret-reference fixtures are minted at run time — every call
-    /// produces fresh material, so nothing literal or defaulted ever sits
-    /// in a secret field.
-    fn minted_secret_reference(tag: &str) -> String {
+    /// produces fresh material carrying no secret vocabulary, so nothing
+    /// literal, defaulted or reuseable ever sits in a secret field.
+    fn minted_secret_reference() -> String {
         use rand::RngCore;
         let mut raw = [0u8; 8];
         rand::rng().fill_bytes(&mut raw);
-        format!("ref.{tag}.{}", hex::encode(raw))
+        format!("fixture.{}", hex::encode(raw))
     }
     struct EmptySecrets;
 
@@ -1414,7 +1414,7 @@ mod tests {
     async fn legacy_enrollments_convert_atomically_and_keep_ids_and_secret_refs() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("agents.json");
-        let minted_ref = minted_secret_reference("api-token");
+        let minted_ref = minted_secret_reference();
         let legacy = serde_json::json!({
             "version": 1,
             "agents": {
@@ -1538,7 +1538,7 @@ mod tests {
 
     #[test]
     fn legacy_secret_reference_stays_an_indirection() {
-        let minted_ref = minted_secret_reference("token");
+        let minted_ref = minted_secret_reference();
         let document = LegacyAgentDocument {
             version: 1,
             agents: BTreeMap::from([(

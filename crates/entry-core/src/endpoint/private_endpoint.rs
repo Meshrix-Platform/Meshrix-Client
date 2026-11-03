@@ -1202,3 +1202,178 @@ impl<T: TransportPort> PrivateEndpoint<T> {
         self.resolve_channel_if_ready();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::b64::b64u_encode;
+    use crate::endpoint::authority::EndpointAuthorityClient;
+    use crate::endpoint::identity_store::{
+        EndpointIdentityStore, EndpointInvitationRecord, EndpointPairingOperationRecord,
+    };
+    use crate::endpoint::pairing::{EndpointPairingApplication, EndpointPairingInviteContext};
+    use crate::wire::account::{AccountActionTarget, AccountAuthorityBinding};
+    use sha2::Digest;
+    use std::sync::Mutex;
+
+    /// An enrolled device + persisted enrolled pairing operation — the state
+    /// the endpoint is in after a completion whose reply was lost or whose
+    /// promotion is still settling.
+    fn replay_fixture() -> (EndpointShared, EndpointDeviceRecord, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut identity = EndpointIdentityStore::open(dir.path().join("identity.json")).unwrap();
+        let account = AccountAuthorityBinding {
+            account_id: "acc.test".into(),
+            auth_epoch: 2,
+        };
+        let device_keypair = crate::keys::generate_ed25519_keypair();
+        let device_public_key = b64u_encode(&device_keypair.signing_key.verifying_key().to_bytes());
+        let target: AccountActionTarget = serde_json::from_value(json!({
+            "tenantId": "ten.test",
+            "routeId": "route.test",
+            "deviceId": "dev.entry",
+            "devicePublicKey": device_public_key,
+            "grantRef": "grant.test",
+            "scopes": ["vault.write"],
+        }))
+        .unwrap();
+        let entry = identity
+            .enroll_account_device(&account, &target, "personal", None)
+            .unwrap();
+        identity
+            .save_invitation(EndpointInvitationRecord {
+                invite_id: "invite.test".into(),
+                token_digest: b64u_encode(&sha2::Sha256::digest(b"pairing.token")),
+                tenant_id: "ten.test".into(),
+                route_id: "route.test".into(),
+                endpoint_device_id: "dev.endpoint".into(),
+                endpoint_pin_ref: "pin.test".into(),
+                mode: "personal".into(),
+                issued_at: "2024-01-01T00:00:00Z".into(),
+                expires_at: "2999-01-01T00:00:00Z".into(),
+                consumed_by_operation_id: Some("op.test".into()),
+            })
+            .unwrap();
+        identity
+            .save_pairing_operation(EndpointPairingOperationRecord {
+                bootstrap_id: "boot.test".into(),
+                entry_session_id: "sess.old".into(),
+                invite_id: "invite.test".into(),
+                challenge_id: "chal.test".into(),
+                nonce: "nonce.test".into(),
+                account: account.clone(),
+                target: target.clone(),
+                expires_at: "2999-01-01T00:00:00Z".into(),
+                state: "enrolled".into(),
+                operation_id: Some("op.test".into()),
+                permit_id: Some("a".repeat(42) + "A"),
+                capability_grant_ref: Some("grant.test".into()),
+                entry_peer_identity: None,
+                endpoint_peer_identity: None,
+            })
+            .unwrap();
+        let authority = Arc::new(
+            EndpointAuthorityClient::new(
+                "https://authority.invalid",
+                "ten.test",
+                "route.test",
+                "dev.endpoint",
+                Arc::new(|_| Ok(rand::random::<[u8; 64]>().to_vec())),
+                None,
+            )
+            .unwrap(),
+        );
+        let app = EndpointPairingApplication::new(
+            &identity,
+            authority,
+            EndpointPairingInviteContext {
+                tenant_id: "ten.test".into(),
+                route_id: "route.test".into(),
+                endpoint_device_id: "dev.endpoint".into(),
+                endpoint_pin_ref: "pin.test".into(),
+                endpoint_spki_pin: "spki.test".into(),
+                endpoint_principal_ref: "principal.test".into(),
+                relay_service: "wss://relay.invalid".into(),
+                vault_id: "vault.test".into(),
+                mode: "personal".into(),
+            },
+            vec!["vault.write".into()],
+            None,
+        )
+        .unwrap();
+        let shared = EndpointShared {
+            identity: Arc::new(Mutex::new(identity)),
+            pairing: Some(Arc::new(Mutex::new(app))),
+            active_pairing: Mutex::new(None),
+        };
+        let message = json!({
+            "method": "meshrix/pairing/complete",
+            "params": {
+                "bootstrapId": "boot.test",
+                "inviteId": "invite.test",
+                "pairingToken": "pairing.token",
+                "challengeId": "chal.test",
+                "deviceId": "dev.entry",
+                "devicePublicKey": device_public_key,
+                "entryPeerIdentity": Value::Null,
+                "account": {"accountId": "acc.test", "authEpoch": 2},
+                "permitId": format!("{}A", "a".repeat(42)),
+                "purpose": "pair_device",
+                "target": serde_json::to_value(&target).unwrap(),
+                "operationId": "op.test",
+                "signature": b64u_encode(&crate::keys::sign_ed25519(
+                    &device_keypair.signing_key,
+                    crate::transcripts::pairing_proof_transcript(
+                        "chal.test",
+                        "invite.test",
+                        "route.test",
+                        "dev.entry",
+                        &device_public_key,
+                        None,
+                    )
+                    .as_bytes(),
+                )),
+            },
+        });
+        (shared, entry, message)
+    }
+
+    #[test]
+    fn replayed_completion_on_fresh_session_passes_identity_checks() {
+        let (shared, entry, message) = replay_fixture();
+        // Every replayable gate is satisfied, so the dispatch reaches the
+        // pairing application — which then re-checks promotion with the
+        // authority. The fixture authority is unreachable, and the failure
+        // surfaces as a method refusal rather than a replay rejection.
+        let out = shared.dispatch_account_message("sess.new", false, Some(&entry), &message);
+        assert_eq!(
+            out.get("refusal").and_then(Value::as_str),
+            Some("pairing_method_refused")
+        );
+    }
+
+    #[test]
+    fn replayed_completion_rejects_wrong_operation_and_session() {
+        let (shared, entry, message) = replay_fixture();
+        // A divergent operationId is not the persisted operation.
+        let mut wrong = message.clone();
+        wrong["params"]["operationId"] = json!("op.other");
+        let out = shared.dispatch_account_message("sess.new", false, Some(&entry), &wrong);
+        assert_eq!(
+            out.get("refusal").and_then(Value::as_str),
+            Some("pairing_operation_not_replayable")
+        );
+        // Replaying on the original session id is not a restart replay.
+        let out = shared.dispatch_account_message("sess.old", false, Some(&entry), &message);
+        assert_eq!(
+            out.get("refusal").and_then(Value::as_str),
+            Some("pairing_operation_not_replayable")
+        );
+        // A restricted pairing channel cannot reach the enrolled replay path.
+        let out = shared.dispatch_account_message("sess.new", true, Some(&entry), &message);
+        assert_eq!(
+            out.get("refusal").and_then(Value::as_str),
+            Some("pairing_bootstrap_stale")
+        );
+    }
+}

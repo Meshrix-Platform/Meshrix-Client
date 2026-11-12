@@ -30,15 +30,10 @@ const targetRoot = path.join(nativeDir, "target");
 const buildRoot = path.join(targetRoot, "macos-build");
 const cargoTargetDir = path.join(buildRoot, "cargo-target");
 const cargoHome = path.join(buildRoot, "cargo-home");
-// protoc is a toolchain, not build state: it lives beside the writable
-// build root so dependency code never holds a writable grant over the
-// compiler it runs.
-const protocRoot = path.join(targetRoot, "protoc-toolchain");
 const outputRoot = path.join(nativeDir, "dist", "macos");
 
 // Toolchain pins and the build matrix are shared configuration: every
 // builder, packager and verifier validates and consumes the same file.
-const PROTOC = loadNativeReleaseConfig().macosProtoc;
 
 const HOST_ARCH_ALIASES = {
   arm64: "aarch64",
@@ -50,7 +45,7 @@ const targetMatrix = nativeTargets("macos");
 function printHelp() {
   process.stdout.write(
     [
-      "Build the Meshrix Entry macOS CLI/TUI and GUI binaries for aarch64 and x86_64.",
+      "Build the Meshrix Entry macOS CLI and GUI binaries for aarch64 and x86_64.",
       "",
       "Usage: node tools/build-macos.mjs",
       "",
@@ -130,33 +125,6 @@ async function download(url, destination) {
   await pipeline(response.body, createWriteStream(destination));
 }
 
-// A cached protoc is never trusted: it could have been replaced between
-// runs. Every run re-verifies the pinned archive's digest and rebuilds the
-// executable from it; a symlink or non-regular extracted file refuses.
-async function ensureProtoc() {
-  const extracted = path.join(protocRoot, `protoc-${PROTOC.version}`);
-  const protocBinary = path.join(extracted, "bin", "protoc");
-  const archive = path.join(protocRoot, `protoc-${PROTOC.version}-osx-universal_binary.zip`);
-  try {
-    await access(archive);
-  } catch {
-    await download(PROTOC.url, archive);
-  }
-  const digest = createHash("sha256").update(await readFile(archive)).digest("hex");
-  if (digest !== PROTOC.sha256) throw new Error("protoc_archive_checksum_mismatch");
-  await rm(extracted, { recursive: true, force: true });
-  await mkdir(extracted, { recursive: true });
-  await run("ditto", ["-x", "-k", archive, extracted]);
-  const stat = await lstat(protocBinary).catch(() => null);
-  if (!stat?.isFile() || stat.isSymbolicLink()) {
-    throw new Error("protoc_extracted_binary_invalid");
-  }
-  await chmod(protocBinary, 0o755);
-  return protocBinary;
-}
-
-// The protoc version is captured separately, inside the seatbelt profile:
-// the rebuilt binary is never executed outside the sandbox.
 function hostArchitecture() {
   if (process.platform !== "darwin") throw new Error("The macOS build requires a macOS host.");
   const hostArch = HOST_ARCH_ALIASES[process.arch];
@@ -208,7 +176,7 @@ const buildHome = path.join(buildRoot, "build-home");
 const buildTmp = path.join(buildRoot, "build-tmp");
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 
-function cargoEnvironment(protocBinary) {
+function cargoEnvironment() {
   const env = { TMPDIR: buildTmp };
   for (const key of CARGO_ENV_PASSTHROUGH) {
     if (process.env[key]) env[key] = process.env[key];
@@ -216,7 +184,6 @@ function cargoEnvironment(protocBinary) {
   env.CARGO_HOME = cargoHome;
   env.CARGO_TARGET_DIR = cargoTargetDir;
   env.HOME = buildHome;
-  env.PROTOC = protocBinary;
   // rustup proxies need the toolchain directory; a default install records it
   // under the real home, so derive RUSTUP_HOME from there without exporting
   // the home directory itself.
@@ -272,7 +239,6 @@ async function cargoSandboxProfile(env, stagedSourceDir) {
     `(subpath "/private/etc")`,
     `(subpath ${q(await realpath(stagedSourceDir))})`,
     `(subpath ${q(realBuildRoot)})`,
-    `(subpath ${q(await realpath(protocRoot))})`,
     `(literal "/")`,
     `(literal "/dev/null")`,
     `(literal "/dev/zero")`,
@@ -344,8 +310,8 @@ async function sandboxedCapture(profile, command, args, options = {}) {
 
 async function buildAllTargets(env, profile, stagedNativeDir, cargoBinary) {
   const buildOrder = [
-    targetMatrix.find((target) => target.component === "cli-tui" && target.arch === "aarch64"),
-    targetMatrix.find((target) => target.component === "cli-tui" && target.arch === "x86_64"),
+    targetMatrix.find((target) => target.component === "cli" && target.arch === "aarch64"),
+    targetMatrix.find((target) => target.component === "cli" && target.arch === "x86_64"),
     targetMatrix.find((target) => target.component === "gui" && target.arch === "aarch64"),
     targetMatrix.find((target) => target.component === "gui" && target.arch === "x86_64"),
   ];
@@ -407,7 +373,6 @@ async function stageOutputs(runId, environment, publicDependencies) {
           host: `${environment.hostArch}-apple-darwin`,
           cargo: environment.cargo,
           rustc: environment.rustc,
-          protoc: environment.protoc,
         },
         artifacts,
       },
@@ -458,7 +423,6 @@ async function main() {
   }
 
   const hostArch = hostArchitecture();
-  const protocBinary = await ensureProtoc();
 
   await mkdir(targetRoot, { recursive: true });
   await mkdir(buildHome, { recursive: true });
@@ -472,7 +436,7 @@ async function main() {
   const stagedRoot = await mkdtemp(path.join(os.tmpdir(), "meshrix-macos-src-"));
   const stagedSourceDir = path.join(stagedRoot, "src");
   const stagedNativeDir = stagedSourceDir;
-  const env = cargoEnvironment(protocBinary);
+  const env = cargoEnvironment();
   // `cc` resolves the SDK by spawning xcrun, which writes a cache under the
   // per-user temp directory and dlopens Xcode frameworks — neither fits the
   // sealed profile. Resolving SDKROOT outside keeps clang on a pure
@@ -493,11 +457,8 @@ async function main() {
     // after this line runs offline inside the seatbelt profile.
     await run(toolchain.cargo, ["fetch", "--locked"], { cwd: stagedNativeDir, env: buildEnv });
     const profile = await cargoSandboxProfile(buildEnv, stagedSourceDir);
-    // The rebuilt protoc runs its first --version inside the sandbox too —
-    // the executable never runs outside the sealed profile.
-    environment.protoc = await sandboxedCapture(profile, protocBinary, ["--version"], { env: buildEnv, cwd: stagedNativeDir });
     process.stdout.write(
-      `macOS builder: local ${environment.hostArch} host (${environment.rustc}, ${environment.protoc}); targets aarch64-apple-darwin and x86_64-apple-darwin.\n`,
+      `macOS builder: local ${environment.hostArch} host (${environment.rustc}); targets aarch64-apple-darwin and x86_64-apple-darwin.\n`,
     );
     await buildAllTargets(buildEnv, profile, stagedNativeDir, toolchain.cargo);
 

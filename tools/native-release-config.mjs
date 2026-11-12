@@ -55,10 +55,6 @@ function validateConfig(config) {
     if (typeof profile.base !== "string" || !profile.base.includes(`@sha256:`) || !SHA256.test(profile.base.split("@sha256:")[1] ?? "")) {
       fail("native_release_config_base_pin_invalid");
     }
-    if (typeof profile.protocPackage !== "string" || !profile.protocPackage.includes(arch === "aarch64" ? "aarch" : "x86_64")) {
-      fail("native_release_config_protoc_package_invalid");
-    }
-    if (!SHA256.test(profile.protocSha256 ?? "")) fail("native_release_config_protoc_pin_invalid");
   }
 
   const runtimeImages = config.runtimeImages;
@@ -73,12 +69,6 @@ function validateConfig(config) {
       }
     }
   }
-
-  const protoc = config.macosProtoc;
-  if (typeof protoc !== "object" || protoc === null) fail("native_release_config_macos_protoc_missing");
-  if (typeof protoc.version !== "string" || !/^\d+\.\d+$/.test(protoc.version)) fail("native_release_config_protoc_version_invalid");
-  if (typeof protoc.url !== "string" || !protoc.url.startsWith("https://")) fail("native_release_config_protoc_url_invalid");
-  if (!SHA256.test(protoc.sha256 ?? "")) fail("native_release_config_protoc_sha256_invalid");
 
   return config;
 }

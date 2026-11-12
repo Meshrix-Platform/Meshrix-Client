@@ -14,7 +14,7 @@ entrypoint from that directory:
 ```
 
 For the GUI, run `./bin/meshrix-entry-gui` to open the desktop application. For the
-CLI/TUI, pass a CLI command or run `./bin/meshrix-entry tui`. The archive does not
+CLI, run `./bin/meshrix-entry managed status` or another `managed` subcommand. The archive does not
 install system packages, modify user configuration or include enrolled-agent
 state, credentials, journals or local build caches.
 

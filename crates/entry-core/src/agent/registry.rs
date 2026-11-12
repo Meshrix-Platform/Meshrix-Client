@@ -20,11 +20,8 @@ use a4aa::model::{CommandSpec, LaneSpec};
 use a4aa::{AgentSpec, SelectorPhase, SelectorSupport};
 use awp::{AgentEntry, Profile, ProfilePatch, Registry, RegistryDocument};
 
+use crate::agent::execution::{AgentDirectory, AgentExecutionSummary, AgentExecutor};
 use crate::error::entry_error;
-use crate::peer::application::AcpAgentSummary;
-use crate::peer::application_engine::{
-    PeerApplicationAgentDirectory, PeerApplicationAgentExecutor,
-};
 use crate::Result;
 
 use super::detect::{self, DetectedAgent};
@@ -129,7 +126,7 @@ impl From<String> for LegacyEnvironmentSource {
     }
 }
 
-/// Local A4AA/AwP registry plus the Peer execution-directory view.
+/// Local A4AA/AwP registry plus the managed execution-directory view.
 pub struct FileAgentProfileRegistry {
     file_path: PathBuf,
     secret_resolver: Arc<dyn a4aa::SecretResolver>,
@@ -138,6 +135,9 @@ pub struct FileAgentProfileRegistry {
     detected: RefCell<Vec<DetectedAgent>>,
     file_mtime: RefCell<Option<std::time::SystemTime>>,
     write_lock: tokio::sync::Mutex<()>,
+    /// `false` in explicit managed mode: configured profiles only, no
+    /// silent local executable/profile scanning at refresh.
+    discover_on_refresh: bool,
 }
 
 /// Read-only product availability. These rows are templates/discovery facts;
@@ -182,6 +182,26 @@ impl FileAgentProfileRegistry {
         file_path: PathBuf,
         secret_resolver: Arc<dyn a4aa::SecretResolver>,
     ) -> Result<Rc<Self>> {
+        Self::open(file_path, secret_resolver, true)
+    }
+
+    /// Managed-device composition: only explicitly configured profiles are
+    /// visible — startup never scans installed executables or profiles, and
+    /// a selected stored AwP spec resolves without the global discovered-card
+    /// availability gate. User-triggered discovery remains a separate
+    /// explicit registry operation.
+    pub fn open_explicit(
+        file_path: PathBuf,
+        secret_resolver: Arc<dyn a4aa::SecretResolver>,
+    ) -> Result<Rc<Self>> {
+        Self::open(file_path, secret_resolver, false)
+    }
+
+    fn open(
+        file_path: PathBuf,
+        secret_resolver: Arc<dyn a4aa::SecretResolver>,
+        discover_on_refresh: bool,
+    ) -> Result<Rc<Self>> {
         if file_path.as_os_str().is_empty() {
             return Err(store_error("An Agent profile registry file is required."));
         }
@@ -206,9 +226,18 @@ impl FileAgentProfileRegistry {
             detected: RefCell::new(Vec::new()),
             file_mtime: RefCell::new(None),
             write_lock: tokio::sync::Mutex::new(()),
+            discover_on_refresh,
         });
-        registry.refresh_discovery()?;
+        registry.refresh()?;
         Ok(registry)
+    }
+
+    fn refresh(&self) -> Result<()> {
+        if self.discover_on_refresh {
+            self.refresh_discovery()
+        } else {
+            self.refresh_state()
+        }
     }
 
     /// Profiles currently saved in the AwP document.
@@ -647,7 +676,7 @@ impl FileAgentProfileRegistry {
         registry: &Registry,
         state: &StoredAgentState,
         detected: &[DetectedAgent],
-    ) -> AcpAgentSummary {
+    ) -> AgentExecutionSummary {
         let agent_spec = registry.agent(&profile.agent);
         let agent_detection = detected
             .iter()
@@ -667,7 +696,7 @@ impl FileAgentProfileRegistry {
         } else {
             agent_spec.is_some()
         };
-        AcpAgentSummary {
+        AgentExecutionSummary {
             id: profile.id.clone(),
             display_name,
             description: profile_metadata.and_then(|metadata| metadata.description.clone()),
@@ -682,10 +711,10 @@ impl FileAgentProfileRegistry {
     }
 }
 
-impl PeerApplicationAgentDirectory for FileAgentProfileRegistry {
-    fn list(&self) -> LocalBoxFuture<'_, Result<Vec<AcpAgentSummary>>> {
+impl AgentDirectory for FileAgentProfileRegistry {
+    fn list(&self) -> LocalBoxFuture<'_, Result<Vec<AgentExecutionSummary>>> {
         Box::pin(async move {
-            self.refresh_discovery()?;
+            self.refresh()?;
             let state = self
                 .state
                 .borrow()
@@ -707,8 +736,8 @@ impl PeerApplicationAgentDirectory for FileAgentProfileRegistry {
         })
     }
 
-    fn get(&self, profile_id: &str) -> Option<Rc<dyn PeerApplicationAgentExecutor>> {
-        self.refresh_state().ok()?;
+    fn get(&self, profile_id: &str) -> Option<Rc<dyn AgentExecutor>> {
+        self.refresh().ok()?;
         let state = self.state.borrow().as_ref()?.clone();
         let registry = self.registry.borrow().as_ref()?.clone();
         let profile = registry.profile(profile_id)?.clone();
@@ -717,7 +746,11 @@ impl PeerApplicationAgentDirectory for FileAgentProfileRegistry {
             return None;
         }
         let _spec = registry.agent(&profile.agent)?;
-        if state.metadata.enrolled_cards.contains(&profile.agent)
+        // Explicit managed mode resolves the selected stored spec without
+        // the discovered-card availability gate; actual executable spawn
+        // still fails closed downstream.
+        if self.discover_on_refresh
+            && state.metadata.enrolled_cards.contains(&profile.agent)
             && !self
                 .detected
                 .borrow()
@@ -1024,7 +1057,7 @@ fn store_error(detail: &str) -> crate::EntryError {
 }
 
 fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::peer::store::atomic_write(path, bytes)
+    crate::private_fs::atomic_write(path, bytes)
         .map_err(|_| store_error("The Agent profile registry could not be written."))
 }
 

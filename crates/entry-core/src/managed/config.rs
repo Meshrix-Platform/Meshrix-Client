@@ -1,0 +1,545 @@
+//! Managed device configuration — nonsecret facts on disk, the device
+//! credential exclusively inside the custody adapter under a per-registration
+//! reference. An unconfigured client remains startable and reports
+//! `Unconfigured`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+
+use crate::custody::{select_custody_adapter, CustodyAdapter, CustodyOptions, CustodyPreference};
+use crate::error::{entry_error, Result};
+
+use super::schema::{compile_managed_schema, default_object_schema};
+use super::wire::device_credential_ok;
+
+pub const MANAGED_CONFIG_SCHEMA: &str = "meshrix-managed-config-1";
+pub const MANAGED_DIR_NAME: &str = "managed";
+pub const MANAGED_CREDENTIAL_REF_PREFIX: &str = "meshrix.managed-endpoint.credential";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedCommandSpec {
+    /// Capability id published to the organization.
+    pub capability_id: String,
+    pub label: String,
+    /// Configured executable only — absolute or PATH-resolved by policy.
+    pub executable: String,
+    /// Fixed argv. Task input is never spliced into argv.
+    #[serde(default)]
+    pub argv: Vec<String>,
+    /// Optional configured working directory.
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// Explicit environment bindings only; no ambient or caller env.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Closed JSON Schema for task input, validated before launch. Defaults
+    /// to a valid open object schema, not `null`.
+    #[serde(default = "default_object_schema")]
+    pub input_schema: serde_json::Value,
+    pub revision: u64,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedAgentSpec {
+    /// Capability id published to the organization.
+    pub capability_id: String,
+    /// Explicitly selected AwP profile id — never scanned or inferred.
+    pub profile_id: String,
+    pub label: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedConfig {
+    pub schema: String,
+    /// Configured self-hosted origin, e.g. https://meshrix.example.org —
+    /// immutable once set; another server requires an independent data root
+    /// and registration.
+    pub server_origin: String,
+    /// Explicit development escape hatch: literal loopback-IP HTTP only.
+    #[serde(default)]
+    pub allow_insecure_loopback_http: bool,
+    /// Optional PEM block of a private CA appended to native trust roots.
+    #[serde(default)]
+    pub private_ca_pem: Option<String>,
+    /// Nonsecret per-registration custody reference for the device
+    /// credential — unique per data root/origin binding.
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    /// Explicitly enabled command capabilities. Nothing is scanned or
+    /// published automatically.
+    #[serde(default)]
+    pub commands: Vec<ManagedCommandSpec>,
+    /// Explicitly enabled AwP profile capabilities.
+    #[serde(default)]
+    pub agent_profiles: Vec<ManagedAgentSpec>,
+    /// Maximum concurrent local executions; polling switches to
+    /// control-only (batchSize 0) at capacity.
+    #[serde(default)]
+    pub concurrency: Option<u32>,
+    /// Long-poll wait hint in milliseconds.
+    #[serde(default)]
+    pub poll_wait_ms: Option<u64>,
+    /// Lease heartbeat interval in milliseconds.
+    #[serde(default)]
+    pub heartbeat_ms: Option<u64>,
+    /// Pending-outcome upload retry interval in milliseconds.
+    #[serde(default)]
+    pub upload_retry_ms: Option<u64>,
+}
+
+impl ManagedConfig {
+    /// Configured enrollment is all-or-none: endpoint, organization and
+    /// tenant identities are either all present and nonempty or all absent.
+    pub fn configured(&self) -> bool {
+        self.endpoint_id.is_some() && self.organization_id.is_some() && self.tenant_id.is_some()
+    }
+
+    pub fn concurrency(&self) -> usize {
+        self.concurrency.unwrap_or(2) as usize
+    }
+
+    pub fn poll_wait_ms(&self) -> u64 {
+        self.poll_wait_ms.unwrap_or(30_000)
+    }
+
+    pub fn heartbeat_ms(&self) -> u64 {
+        self.heartbeat_ms.unwrap_or(15_000)
+    }
+
+    pub fn upload_retry_ms(&self) -> u64 {
+        self.upload_retry_ms.unwrap_or(5_000)
+    }
+}
+
+pub fn managed_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(MANAGED_DIR_NAME)
+}
+
+/// `None` means no per-user persistent directory could be resolved — the
+/// caller must fail closed and require an explicit data directory rather
+/// than trusting a shared or attacker-predictable location.
+pub fn default_data_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("ai", "meshrix", "entry")
+        .map(|d| d.config_dir().to_path_buf())
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".meshrix-entry")))
+}
+
+fn config_path(data_dir: &Path) -> PathBuf {
+    managed_dir(data_dir).join("managed.config.json")
+}
+
+/// The managed subtree's fixed directories must be real directories — a
+/// pre-existing symlink/reparse component fails closed instead of being
+/// followed. Per-task children are validated by their writers.
+pub fn ensure_managed_root(data_dir: &Path) -> Result<()> {
+    let root = managed_dir(data_dir);
+    crate::private_fs::ensure_owned_dir(data_dir, &root.join("journal"))?;
+    crate::private_fs::ensure_owned_dir(data_dir, &root.join("spool"))
+}
+
+pub fn load_managed_config(data_dir: &Path) -> Result<Option<ManagedConfig>> {
+    let path = config_path(data_dir);
+    use std::io::Read;
+    let raw = match crate::private_fs::open_owned_file(&path) {
+        Ok(mut file) => {
+            let mut bytes = Vec::new();
+            if let Err(e) = file.read_to_end(&mut bytes) {
+                return Err(entry_error(
+                    "managed_config_read_failed",
+                    "The managed configuration could not be read.",
+                )
+                .caused_by(e));
+            }
+            bytes
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(entry_error(
+                "managed_config_read_failed",
+                "The managed configuration could not be read.",
+            )
+            .caused_by(e));
+        }
+    };
+    let config: ManagedConfig = serde_json::from_slice(&raw).map_err(|e| {
+        entry_error(
+            "managed_config_invalid",
+            "The managed configuration is not valid.",
+        )
+        .caused_by(e)
+    })?;
+    validate_managed_config(&config)?;
+    Ok(Some(config))
+}
+
+pub fn save_managed_config(data_dir: &Path, config: &ManagedConfig) -> Result<()> {
+    validate_managed_config(config)?;
+    // A persisted origin, credential reference or bound enrollment cannot
+    // be changed in place — another server uses an independent data root.
+    if let Some(existing) = load_managed_config(data_dir)? {
+        if (!existing.server_origin.is_empty() && existing.server_origin != config.server_origin)
+            || (existing.credential_ref.is_some()
+                && existing.credential_ref != config.credential_ref)
+            || (existing.configured()
+                && (existing.endpoint_id != config.endpoint_id
+                    || existing.organization_id != config.organization_id
+                    || existing.tenant_id != config.tenant_id))
+        {
+            return Err(entry_error(
+                "managed_config_immutable",
+                "The managed origin, credential reference and enrollment cannot be changed in place.",
+            ));
+        }
+    }
+    let body = serde_json::to_vec_pretty(config).map_err(|e| {
+        entry_error(
+            "managed_config_write_failed",
+            "The managed configuration could not be serialized.",
+        )
+        .caused_by(e)
+    })?;
+    crate::private_fs::private_write_atomic(&config_path(data_dir), &body).map_err(|e| {
+        entry_error(
+            "managed_config_write_failed",
+            "The managed configuration could not be written.",
+        )
+        .caused_by(e)
+    })
+}
+
+/// Set or confirm the configured origin. An existing origin cannot be
+/// changed in place: another server requires an independent data root and
+/// registration.
+pub fn set_server_origin(config: &mut ManagedConfig, origin: &str) -> Result<()> {
+    if !config.server_origin.is_empty() && config.server_origin != origin {
+        return Err(entry_error(
+            "managed_origin_immutable",
+            "The managed server origin is already configured; use an independent data directory for a different server.",
+        ));
+    }
+    config.server_origin = origin.to_string();
+    if config.credential_ref.is_none() {
+        config.credential_ref = Some(new_credential_ref());
+    }
+    validate_origin(&config.server_origin, config.allow_insecure_loopback_http)
+}
+
+fn new_credential_ref() -> String {
+    let mut bytes = [0u8; 12];
+    rand::rng().fill_bytes(&mut bytes);
+    format!(
+        "{MANAGED_CREDENTIAL_REF_PREFIX}.{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+
+/// Origin policy shared by config and transport: a bare HTTPS origin (no
+/// userinfo, path, query or fragment) is required; literal loopback-IP HTTP
+/// exists only behind the explicit development flag.
+pub fn validate_origin(origin: &str, allow_insecure_loopback_http: bool) -> Result<()> {
+    let invalid = || {
+        entry_error(
+            "managed_origin_invalid",
+            "The managed server origin must be bare HTTPS, or literal loopback-IP HTTP behind the development flag.",
+        )
+    };
+    let url = url::Url::parse(origin.trim()).map_err(|_| invalid())?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(invalid());
+    }
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            // Literal loopback IP only — hostnames such as "localhost" do not
+            // satisfy the development escape hatch.
+            let literal_loopback = match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            };
+            if literal_loopback && allow_insecure_loopback_http {
+                return Ok(());
+            }
+            Err(invalid())
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Public bound check for runtime construction — load/save share it.
+pub fn validate_config(config: &ManagedConfig) -> Result<()> {
+    validate_managed_config(config)
+}
+
+fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
+    if config.schema != MANAGED_CONFIG_SCHEMA {
+        return Err(entry_error(
+            "managed_config_invalid",
+            "The managed configuration schema is not current.",
+        ));
+    }
+    if !config.server_origin.is_empty() {
+        validate_origin(&config.server_origin, config.allow_insecure_loopback_http)?;
+    }
+    if let Some(reference) = &config.credential_ref {
+        validate_custody_ref(reference)?;
+    }
+    let invalid = |detail: &str| {
+        entry_error(
+            "managed_config_invalid",
+            format!("The managed configuration is not valid: {detail}."),
+        )
+    };
+    if !(1..=8).contains(&config.concurrency()) {
+        return Err(invalid("concurrency must be within 1..=8"));
+    }
+    if config.poll_wait_ms() == 0 || config.poll_wait_ms() > 60_000 {
+        return Err(invalid("pollWaitMs must be within 1..=60000"));
+    }
+    if config.heartbeat_ms() == 0 || config.upload_retry_ms() == 0 {
+        return Err(invalid("heartbeat/retry intervals must be positive"));
+    }
+    if config.commands.len() + config.agent_profiles.len() > 256 {
+        return Err(invalid("at most 256 capabilities may be configured"));
+    }
+    // Enrolled endpoint identity is all-or-none: a partial registration is
+    // invalid, and unconfigured stays startable-but-inert.
+    let enrolled = [
+        config.endpoint_id.as_deref(),
+        config.organization_id.as_deref(),
+        config.tenant_id.as_deref(),
+    ];
+    if enrolled.iter().any(|v| v.is_some()) && !enrolled.iter().all(|v| v.is_some()) {
+        return Err(invalid(
+            "enrollment requires endpoint, organization and tenant identities together",
+        ));
+    }
+    if enrolled.iter().flatten().any(|v| v.is_empty()) {
+        return Err(invalid("enrolled endpoint identities must be nonempty"));
+    }
+    let capability_id_ok = |id: &str| {
+        let mut chars = id.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && chars.all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | ':' | '-')
+            })
+            && id.len() <= 128
+    };
+    let label_ok = |label: &str| !label.trim().is_empty() && label.encode_utf16().count() <= 160;
+    let mut ids = std::collections::HashSet::new();
+    for command in &config.commands {
+        if command.capability_id.is_empty() || !ids.insert(command.capability_id.clone()) {
+            return Err(invalid("capability identifiers must be unique"));
+        }
+        if !capability_id_ok(&command.capability_id) {
+            return Err(invalid(
+                "capability identifiers must be canonical bounded ids",
+            ));
+        }
+        if !label_ok(&command.label) {
+            return Err(invalid("capability labels must be nonblank and bounded"));
+        }
+        if command.revision == 0 || command.revision > 9_007_199_254_740_991 {
+            return Err(invalid(
+                "capability revisions must be positive safe integers",
+            ));
+        }
+        if command.enabled {
+            let executable = Path::new(&command.executable);
+            if !executable.is_absolute() || command.executable.contains('\0') {
+                return Err(invalid(
+                    "enabled command executables must be absolute paths without NUL",
+                ));
+            }
+            if command
+                .argv
+                .iter()
+                .chain(command.env.values())
+                .any(|v| v.contains('\0'))
+                || command
+                    .env
+                    .keys()
+                    .any(|k| k.is_empty() || k.contains('=') || k.contains('\0'))
+            {
+                return Err(invalid("argv/env values must not contain NUL and env keys must be nonempty without '='"));
+            }
+            if let Some(cwd) = &command.working_dir {
+                let path = Path::new(cwd);
+                if !path.is_absolute() || !path.is_dir() {
+                    return Err(invalid(
+                        "configured command working directories must be existing absolute paths",
+                    ));
+                }
+            }
+        }
+        compile_managed_schema(&command.input_schema)?;
+    }
+    for profile in &config.agent_profiles {
+        if profile.capability_id.is_empty() || !ids.insert(profile.capability_id.clone()) {
+            return Err(invalid("capability identifiers must be unique"));
+        }
+        if !capability_id_ok(&profile.capability_id) {
+            return Err(invalid(
+                "capability identifiers must be canonical bounded ids",
+            ));
+        }
+        if !label_ok(&profile.label) {
+            return Err(invalid("capability labels must be nonblank and bounded"));
+        }
+        if profile.revision == 0 || profile.revision > 9_007_199_254_740_991 {
+            return Err(invalid(
+                "capability revisions must be positive safe integers",
+            ));
+        }
+        if profile.enabled && profile.profile_id.trim().is_empty() {
+            return Err(invalid(
+                "enabled Agent profiles require an explicit profile id",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_custody_ref(reference: &str) -> Result<()> {
+    // The managed prefix binding is required — otherwise the managed
+    // resolver's prefix deny rule could be bypassed.
+    let suffix = reference
+        .strip_prefix(MANAGED_CREDENTIAL_REF_PREFIX)
+        .and_then(|rest| rest.strip_prefix('.'));
+    let Some(suffix) = suffix else {
+        return Err(entry_error(
+            "managed_config_invalid",
+            "The managed credential reference must use the managed credential prefix.",
+        ));
+    };
+    if suffix.is_empty() {
+        return Err(entry_error(
+            "managed_config_invalid",
+            "The managed credential reference must use the managed credential prefix.",
+        ));
+    }
+    let ok = reference.len() <= 128
+        && reference
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && reference.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-'
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(entry_error(
+            "managed_config_invalid",
+            "The managed credential reference is not a valid custody reference.",
+        ))
+    }
+}
+
+/// Mint and durably store the opaque device credential before enrollment
+/// under the config's per-registration reference. The conditional-insert
+/// winner is read back: an existing credential is preserved, never
+/// overwritten or deleted.
+pub fn device_credential(config: &ManagedConfig, custody: &dyn CustodyAdapter) -> Result<String> {
+    let reference = config.credential_ref.as_deref().ok_or_else(|| {
+        entry_error(
+            "managed_credential_ref_missing",
+            "The managed credential reference is not configured.",
+        )
+    })?;
+    if let Some(existing) = load_credential(custody, reference)? {
+        return Ok(existing);
+    }
+    let mut bytes = [0u8; 24];
+    rand::rng().fill_bytes(&mut bytes);
+    let candidate = format!(
+        "mdc_{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    custody
+        .store_secret_if_absent(reference, candidate.as_bytes())
+        .map_err(|e| {
+            entry_error(
+                "managed_credential_store_failed",
+                "The managed device credential could not be stored.",
+            )
+            .caused_by(e)
+        })?;
+    // Read the actual winner after conditional insert — a concurrent
+    // registration that arrived first owns the bound credential.
+    load_credential(custody, reference)?.ok_or_else(|| {
+        entry_error(
+            "managed_credential_store_failed",
+            "The managed device credential could not be read after insert.",
+        )
+    })
+}
+
+fn load_credential(custody: &dyn CustodyAdapter, reference: &str) -> Result<Option<String>> {
+    let raw = custody.load_secret(reference).map_err(|e| {
+        entry_error(
+            "managed_credential_load_failed",
+            "The managed device credential could not be loaded.",
+        )
+        .caused_by(e)
+    })?;
+    match raw {
+        None => Ok(None),
+        Some(bytes) => {
+            let value = String::from_utf8(bytes).map_err(|_| {
+                entry_error(
+                    "managed_credential_invalid",
+                    "The managed device credential in custody is not valid.",
+                )
+            })?;
+            if !device_credential_ok(&value) {
+                return Err(entry_error(
+                    "managed_credential_invalid",
+                    "The managed device credential in custody is not valid.",
+                ));
+            }
+            Ok(Some(value))
+        }
+    }
+}
+
+pub fn select_managed_custody(
+    data_dir: &Path,
+    wrap_secret: Option<[u8; 32]>,
+) -> Result<Box<dyn CustodyAdapter>> {
+    let preference = match wrap_secret {
+        Some(_) => CustodyPreference::File,
+        None => CustodyPreference::Auto,
+    };
+    select_custody_adapter(CustodyOptions {
+        preference,
+        file: wrap_secret.map(|secret| crate::custody::FileCustodyConfig {
+            data_dir: managed_dir(data_dir),
+            wrap_secret: secret,
+        }),
+    })
+}

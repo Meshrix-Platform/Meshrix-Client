@@ -15,8 +15,6 @@ export interface LinuxBuilderProfile {
   platform: string;
   imageTag: string;
   base: string;
-  protocPackage: string;
-  protocSha256: string;
 }
 
 export interface NativeReleaseConfig {

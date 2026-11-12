@@ -1,4 +1,4 @@
-//! Meshrix bridge from durable Peer application operations to AwP/A4AA.
+//! Meshrix bridge from durable managed operations to AwP/A4AA.
 //!
 //! AwP resolves the selected profile and owns prompt composition and model /
 //! effort defaults. A4AA owns agent adaptation, process supervision, session
@@ -12,21 +12,19 @@ use std::sync::Arc;
 use futures_util::future::LocalBoxFuture;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::agent::execution::{
+    AgentExecutionSummary, AgentExecutor, Execution, ExecutionHandlers, ExecutionPermissionContent,
+    ExecutionPermissionLocation, ExecutionPermissionOption, ExecutionPermissionPrompt,
+    ExecutionPermissionResolution, ExecutionPermissionToolCall, ExecutionProgressKind,
+    ExecutionResult,
+};
 use crate::error::entry_error;
-use crate::peer::application::{
-    AcpAgentSummary, AcpPermissionContent, AcpPermissionLocation, AcpPermissionOption,
-    AcpPermissionPrompt, AcpPermissionResolution, AcpPermissionToolCall,
-};
-use crate::peer::application_engine::{
-    PeerApplicationAgentExecutor, PeerApplicationExecution, PeerApplicationExecutionHandlers,
-    PeerApplicationExecutionResult, PeerApplicationProgressKind,
-};
 use crate::Result;
 
 enum BridgeEvent {
     Permission(
-        Box<AcpPermissionPrompt>,
-        oneshot::Sender<AcpPermissionResolution>,
+        Box<ExecutionPermissionPrompt>,
+        oneshot::Sender<ExecutionPermissionResolution>,
     ),
     BeforePrompt(oneshot::Sender<Result<()>>),
 }
@@ -50,9 +48,12 @@ impl a4aa::PermissionHandler for PermissionBridge {
             return a4aa::PermissionDecision::Cancelled;
         }
 
-        match reply_rx.await.unwrap_or(AcpPermissionResolution::Cancelled) {
-            AcpPermissionResolution::Cancelled => a4aa::PermissionDecision::Cancelled,
-            AcpPermissionResolution::Selected { option_id } => {
+        match reply_rx
+            .await
+            .unwrap_or(ExecutionPermissionResolution::Cancelled)
+        {
+            ExecutionPermissionResolution::Cancelled => a4aa::PermissionDecision::Cancelled,
+            ExecutionPermissionResolution::Selected { option_id } => {
                 a4aa::PermissionDecision::Selected(option_id)
             }
         }
@@ -90,7 +91,7 @@ impl a4aa::BeforeTurn for BeforePromptBridge {
 
 /// Executes a selected AwP profile through its resolved A4AA agent descriptor.
 pub struct ProfiledAgentExecutor {
-    summary: AcpAgentSummary,
+    summary: AgentExecutionSummary,
     registry: Rc<awp::Registry>,
     profile_id: String,
     secret_resolver: Arc<dyn a4aa::SecretResolver>,
@@ -98,7 +99,7 @@ pub struct ProfiledAgentExecutor {
 
 impl ProfiledAgentExecutor {
     pub fn new(
-        summary: AcpAgentSummary,
+        summary: AgentExecutionSummary,
         registry: Rc<awp::Registry>,
         profile_id: String,
         secret_resolver: Arc<dyn a4aa::SecretResolver>,
@@ -112,8 +113,8 @@ impl ProfiledAgentExecutor {
     }
 }
 
-impl PeerApplicationAgentExecutor for ProfiledAgentExecutor {
-    fn summary(&self) -> AcpAgentSummary {
+impl AgentExecutor for ProfiledAgentExecutor {
+    fn summary(&self) -> AgentExecutionSummary {
         self.summary.clone()
     }
 
@@ -123,8 +124,8 @@ impl PeerApplicationAgentExecutor for ProfiledAgentExecutor {
         prompt: &str,
         model: Option<String>,
         effort: Option<String>,
-        handlers: PeerApplicationExecutionHandlers,
-    ) -> PeerApplicationExecution {
+        handlers: ExecutionHandlers,
+    ) -> Execution {
         let registry = self.registry.clone();
         let profile_id = self.profile_id.clone();
         let secret_resolver = self.secret_resolver.clone();
@@ -139,8 +140,9 @@ impl PeerApplicationAgentExecutor for ProfiledAgentExecutor {
         let streamed_text_for_run = streamed_text.clone();
         let reservation_error = Rc::new(RefCell::new(None));
         let reservation_error_for_bridge = reservation_error.clone();
+        let cancel_tx_for_bridge = cancel_tx.clone();
 
-        let PeerApplicationExecutionHandlers {
+        let ExecutionHandlers {
             before_prompt,
             on_progress,
             request_permission,
@@ -170,8 +172,21 @@ impl PeerApplicationAgentExecutor for ProfiledAgentExecutor {
             while let Some(event) = bridge_rx.recv().await {
                 match event {
                     BridgeEvent::Permission(prompt, reply) => {
-                        let resolution = request_permission(*prompt).await;
-                        let _ = reply.send(resolution);
+                        match request_permission(*prompt).await {
+                            Ok(resolution) => {
+                                let _ = reply.send(resolution);
+                            }
+                            Err(error) => {
+                                // A4AA cannot express a callback failure:
+                                // deny at the adapter, retain the genuine
+                                // error, request actual cancellation and
+                                // report the original error after cleanup.
+                                *reservation_error_for_bridge.borrow_mut() = Some(error);
+                                let _ = reply.send(ExecutionPermissionResolution::Cancelled);
+                                let (ack, _rx) = oneshot::channel();
+                                let _ = cancel_tx_for_bridge.send(ack);
+                            }
+                        }
                     }
                     BridgeEvent::BeforePrompt(reply) => {
                         let result = before_prompt().await;
@@ -226,6 +241,7 @@ impl PeerApplicationAgentExecutor for ProfiledAgentExecutor {
                 };
                 let result = prompt_with_cancellation(&session, turn, &mut cancel_rx).await;
                 let close_result = session.close().await;
+                let cleanup_complete = close_result.is_ok();
                 drop(agent);
 
                 match result {
@@ -241,10 +257,16 @@ impl PeerApplicationAgentExecutor for ProfiledAgentExecutor {
                                 "A4AA session cleanup did not complete after a finished turn"
                             );
                         }
-                        Ok(PeerApplicationExecutionResult {
-                            stop_reason: peer_stop_reason(&result.stop_reason),
-                            text: result.text,
-                        })
+                        // A callback failure stored during the turn reports
+                        // the genuine error — never a synthetic cancellation.
+                        match reservation_error.borrow_mut().take() {
+                            Some(error) => Err(error),
+                            None => Ok(ExecutionResult {
+                                stop_reason: peer_stop_reason(&result.stop_reason),
+                                text: result.text,
+                                cleanup_complete,
+                            }),
+                        }
                     }
                 }
             }
@@ -276,7 +298,7 @@ impl PeerApplicationAgentExecutor for ProfiledAgentExecutor {
             let _ = result_tx.send(outcome);
         });
 
-        PeerApplicationExecution {
+        Execution {
             cancel,
             result: result_rx,
         }
@@ -343,12 +365,12 @@ async fn prompt_with_cancellation(
     }
 }
 
-fn public_permission(request: a4aa::PermissionPrompt) -> AcpPermissionPrompt {
+fn public_permission(request: a4aa::PermissionPrompt) -> ExecutionPermissionPrompt {
     let tool_call = request.raw.get("toolCall");
     let content = request
         .content_texts
         .into_iter()
-        .map(|text| AcpPermissionContent {
+        .map(|text| ExecutionPermissionContent {
             kind: "text".to_string(),
             text: Some(text),
         })
@@ -360,16 +382,16 @@ fn public_permission(request: a4aa::PermissionPrompt) -> AcpPermissionPrompt {
         .flatten()
         .filter_map(|location| {
             let path = location.get("path").and_then(serde_json::Value::as_str)?;
-            Some(AcpPermissionLocation {
+            Some(ExecutionPermissionLocation {
                 path: path.to_owned(),
                 line: location.get("line").and_then(serde_json::Value::as_u64),
             })
         })
         .collect();
 
-    AcpPermissionPrompt {
+    ExecutionPermissionPrompt {
         session_id: request.session_id,
-        tool_call: AcpPermissionToolCall {
+        tool_call: ExecutionPermissionToolCall {
             tool_call_id: request.tool_call_id,
             title: request.title,
             name: tool_call
@@ -387,7 +409,7 @@ fn public_permission(request: a4aa::PermissionPrompt) -> AcpPermissionPrompt {
         options: request
             .options
             .into_iter()
-            .map(|(option_id, name, kind)| AcpPermissionOption {
+            .map(|(option_id, name, kind)| ExecutionPermissionOption {
                 option_id,
                 name,
                 kind,
@@ -404,21 +426,19 @@ fn json_value_text(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn progress(event: a4aa::AgentEvent) -> Option<(PeerApplicationProgressKind, String)> {
+fn progress(event: a4aa::AgentEvent) -> Option<(ExecutionProgressKind, String)> {
     match event {
-        a4aa::AgentEvent::MessageChunk { text } => {
-            Some((PeerApplicationProgressKind::Message, text))
-        }
+        a4aa::AgentEvent::MessageChunk { text } => Some((ExecutionProgressKind::Message, text)),
         a4aa::AgentEvent::ToolCall { .. } => Some((
-            PeerApplicationProgressKind::Tool,
+            ExecutionProgressKind::Tool,
             "Agent is working with a tool.".to_string(),
         )),
         a4aa::AgentEvent::Plan { .. } => Some((
-            PeerApplicationProgressKind::Plan,
+            ExecutionProgressKind::Plan,
             "Agent updated its plan.".to_string(),
         )),
         a4aa::AgentEvent::Truncated => Some((
-            PeerApplicationProgressKind::State,
+            ExecutionProgressKind::State,
             "Agent output reached its configured limit.".to_string(),
         )),
         a4aa::AgentEvent::Raw { .. } | a4aa::AgentEvent::Usage { .. } => None,
@@ -480,7 +500,9 @@ mod tests {
             .expect("read profiled turn request");
         let request: serde_json::Value =
             serde_json::from_str(&input).expect("A4AA sends the configured JSON template");
-        assert_eq!(request["prompt"], "Profile instructions\n\nuser task");
+        let expected = std::env::var("MESHRIX_A4AA_AWP_FIXTURE_EXPECTED")
+            .unwrap_or_else(|_| "Profile instructions\n\nuser task".to_string());
+        assert_eq!(request["prompt"], expected);
         println!(
             "profiled-a4aa-fixture:{}:{}",
             request["model"]
@@ -499,7 +521,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("temporary fixture directory");
         let reservation_path = temp_dir.path().join("reserved");
         let registry = fixture_registry(reservation_path.clone());
-        let summary = AcpAgentSummary {
+        let summary = AgentExecutionSummary {
             id: "review-profile".to_string(),
             display_name: "Review profile".to_string(),
             description: None,
@@ -573,11 +595,11 @@ mod tests {
         assert_eq!(override_result.stop_reason, "end_turn");
         assert_eq!(default_result.stop_reason, "end_turn");
         assert!(progress_events_after.borrow().iter().any(|(kind, text)| {
-            *kind == PeerApplicationProgressKind::Message
+            *kind == ExecutionProgressKind::Message
                 && text.contains("profiled-a4aa-fixture:request-model:request-effort")
         }));
         assert!(progress_events_after.borrow().iter().any(|(kind, text)| {
-            *kind == PeerApplicationProgressKind::Message
+            *kind == ExecutionProgressKind::Message
                 && text.contains("profiled-a4aa-fixture:profile-model:profile-effort")
         }));
     }
@@ -587,7 +609,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("temporary fixture directory");
         let reservation_path = temp_dir.path().join("reserved");
         let executor = ProfiledAgentExecutor::new(
-            AcpAgentSummary {
+            AgentExecutionSummary {
                 id: "review-profile".to_owned(),
                 display_name: "Review profile".to_owned(),
                 description: None,
@@ -610,7 +632,7 @@ mod tests {
                         "user task",
                         None,
                         None,
-                        PeerApplicationExecutionHandlers {
+                        ExecutionHandlers {
                             before_prompt: Box::new(move || {
                                 Box::pin(async move { Err(entry_error(code, "authority changed")) })
                             }),
@@ -705,7 +727,7 @@ mod tests {
                 };
                 assert_eq!(prompt.tool_call.tool_call_id, "tool-1");
                 reply
-                    .send(AcpPermissionResolution::Selected {
+                    .send(ExecutionPermissionResolution::Selected {
                         option_id: "allow-once".to_string(),
                     })
                     .expect("Meshrix decision reaches A4AA");
@@ -806,9 +828,9 @@ mod tests {
     fn fixture_handlers(
         reservation_path: PathBuf,
         reservations: Rc<Cell<usize>>,
-        progress_events: Rc<RefCell<Vec<(PeerApplicationProgressKind, String)>>>,
-    ) -> PeerApplicationExecutionHandlers {
-        PeerApplicationExecutionHandlers {
+        progress_events: Rc<RefCell<Vec<(ExecutionProgressKind, String)>>>,
+    ) -> ExecutionHandlers {
+        ExecutionHandlers {
             before_prompt: Box::new(move || {
                 let reservations = reservations.clone();
                 let reservation_path = reservation_path.clone();
@@ -827,8 +849,8 @@ mod tests {
                 }) as LocalBoxFuture<'static, Result<()>>
             }),
             request_permission: Box::new(|_| {
-                Box::pin(async { AcpPermissionResolution::Cancelled })
-                    as LocalBoxFuture<'static, AcpPermissionResolution>
+                Box::pin(async { Ok(ExecutionPermissionResolution::Cancelled) })
+                    as LocalBoxFuture<'static, Result<ExecutionPermissionResolution>>
             }),
         }
     }

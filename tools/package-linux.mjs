@@ -795,17 +795,6 @@ async function collectCargoLicenseInventory(metadata) {
         });
       }
     }
-    const signalWorkspaceCrate = dependency.source?.startsWith("git+https://github.com/signalapp/libsignal.git")
-      && ["libsignal-core", "libsignal-debug", "libsignal-protocol", "signal-crypto"].includes(dependency.name);
-    if (signalWorkspaceCrate) {
-      const workspaceRoot = await realpath(path.resolve(packageDir, "../.."));
-      const workspaceManifest = await readFile(path.join(workspaceRoot, "Cargo.toml"), "utf8");
-      if (!/^\[workspace\]\s*$/mu.test(workspaceManifest)) throw new Error("dependency_license_workspace_missing");
-      candidatePaths.set(path.join(workspaceRoot, "LICENSE"), {
-        root: workspaceRoot,
-        name: "workspace-LICENSE"
-      });
-    }
 
     const copiedPaths = [];
     const dependencyDirName = `${safeToken(dependency.name, "package_name")}-${safeToken(dependency.version, "package_version")}`;

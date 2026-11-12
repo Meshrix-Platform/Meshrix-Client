@@ -1,0 +1,284 @@
+//! Managed endpoint transport: outbound HTTPS JSON requests to the
+//! configured self-hosted origin with native certificate verification, an
+//! optional explicit private CA appended to those roots, redirects disabled,
+//! and literal loopback-IP HTTP only behind the development flag. All calls
+//! are `ureq` blocking I/O independently scheduled on `spawn_blocking`, so
+//! transport never stalls the control or execution lanes.
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::error::{entry_error, Result};
+
+use super::config::validate_origin;
+use super::wire::{
+    ManagedEnrollResponse, ManagedErrorBody, ManagedPermissionCreated, ManagedPollRequest,
+    ManagedPollResponse, ManagedStartResponse, ManagedTaskOutcome, DEVICE_CREDENTIAL_HEADER,
+};
+
+#[derive(Clone)]
+pub struct ManagedTransport {
+    origin: String,
+    agent: ureq::Agent,
+    device_credential: Option<String>,
+}
+
+impl ManagedTransport {
+    pub fn new(
+        origin: &str,
+        device_credential: Option<&str>,
+        private_ca_pem: Option<&str>,
+    ) -> Result<Self> {
+        // Bare HTTPS origin is required in the constructor itself; loopback
+        // development HTTP arrives here only through `new_development`.
+        validate_origin(origin, false)?;
+        Self::build(origin, device_credential, private_ca_pem)
+    }
+
+    /// Loopback development transport — caller must have already proven the
+    /// explicit development flag before reaching here.
+    pub fn new_development(
+        origin: &str,
+        device_credential: Option<&str>,
+        private_ca_pem: Option<&str>,
+    ) -> Result<Self> {
+        validate_origin(origin, true)?;
+        Self::build(origin, device_credential, private_ca_pem)
+    }
+
+    fn build(
+        origin: &str,
+        device_credential: Option<&str>,
+        private_ca_pem: Option<&str>,
+    ) -> Result<Self> {
+        let mut certs: Vec<ureq::tls::Certificate<'static>> =
+            rustls_native_certs::load_native_certs()
+                .certs
+                .iter()
+                .map(|cert| ureq::tls::Certificate::from_der(cert.as_ref()).to_owned())
+                .collect();
+        if let Some(pem) = private_ca_pem {
+            certs.push(
+                ureq::tls::Certificate::from_pem(pem.as_bytes()).map_err(|e| {
+                    entry_error(
+                        "managed_tls_ca_invalid",
+                        "The managed private CA could not be parsed.",
+                    )
+                    .caused_by(e)
+                })?,
+            );
+        }
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(certs.into())
+                    .build(),
+            )
+            .build()
+            .into();
+        Ok(Self {
+            origin: origin.trim_end_matches('/').to_string(),
+            agent,
+            device_credential: device_credential.map(str::to_string),
+        })
+    }
+
+    async fn send<T: Serialize + Send + 'static, R: DeserializeOwned + Send + 'static>(
+        &self,
+        route: &'static str,
+        body: T,
+    ) -> Result<R> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.send_blocking(route, &body))
+            .await
+            .map_err(|e| {
+                entry_error(
+                    "managed_transport_failed",
+                    "The managed endpoint request failed.",
+                )
+                .caused_by(e)
+            })?
+    }
+
+    fn send_blocking<T: Serialize, R: DeserializeOwned>(&self, route: &str, body: &T) -> Result<R> {
+        let request = self
+            .agent
+            .post(&format!("{}{}", self.origin, route))
+            .header("accept", "application/json")
+            .header("cache-control", "no-store")
+            .header("content-type", "application/json");
+        // Device credentials travel in exactly one header — never in
+        // URLs, query strings, logs or request bodies.
+        let request = match &self.device_credential {
+            Some(credential) => request.header(DEVICE_CREDENTIAL_HEADER, credential),
+            None => request,
+        };
+        let mut response = request.send_json(body).map_err(|e| {
+            entry_error(
+                "managed_transport_unavailable",
+                "The managed endpoint request failed.",
+            )
+            .caused_by(e)
+        })?;
+        if !(200..300).contains(&response.status().as_u16()) {
+            let status = response.status().as_u16();
+            let parsed: ManagedErrorBody =
+                response.body_mut().read_json().unwrap_or(ManagedErrorBody {
+                    ok: None,
+                    error: None,
+                    code: None,
+                });
+            // Transient pressure (429/5xx) is a retryable failed control
+            // operation with a stable public code — never user cancellation
+            // and never raw status diagnostics. Definitive server domain
+            // codes pass through unchanged.
+            if status == 429 || status >= 500 {
+                return Err(entry_error(
+                    "managed_transport_unavailable",
+                    "The managed endpoint service is temporarily unavailable.",
+                ));
+            }
+            return Err(entry_error(
+                parsed
+                    .code
+                    .unwrap_or_else(|| format!("managed_request_denied_{}", status)),
+                parsed
+                    .error
+                    .unwrap_or_else(|| "The managed endpoint request was denied.".to_string()),
+            ));
+        }
+        response.body_mut().read_json().map_err(|e| {
+            entry_error(
+                "managed_response_invalid",
+                "The managed endpoint response is not valid.",
+            )
+            .caused_by(e)
+        })
+    }
+
+    pub async fn enroll(
+        &self,
+        enrollment_token: &str,
+        device_credential: &str,
+        capabilities: &[super::wire::ManagedCapability],
+    ) -> Result<ManagedEnrollResponse> {
+        let response: ManagedEnrollResponse = self
+            .send(
+                "/api/endpoints/enroll",
+                json!({
+                    "enrollmentToken": enrollment_token,
+                    "deviceCredential": device_credential,
+                    "capabilities": capabilities,
+                }),
+            )
+            .await?;
+        if response.protocol != super::wire::MANAGED_ENDPOINT_PROTOCOL {
+            return Err(entry_error(
+                "managed_response_invalid",
+                "The managed enrollment response uses an unsupported protocol.",
+            ));
+        }
+        if response.endpoint.state != super::wire::ManagedEndpointState::Active {
+            return Err(entry_error(
+                "managed_response_invalid",
+                "The managed endpoint enrollment did not activate the device.",
+            ));
+        }
+        if response.device.endpoint_id != response.endpoint.endpoint_id
+            || response.device.tenant_id != response.endpoint.tenant_id
+            || response.device.organization_id != response.endpoint.organization_id
+            || response.device.generation != response.endpoint.generation
+        {
+            return Err(entry_error(
+                "managed_response_invalid",
+                "The managed enrollment response identity does not match the endpoint.",
+            ));
+        }
+        Ok(response)
+    }
+
+    pub async fn publish_catalog(
+        &self,
+        capabilities: &[super::wire::ManagedCapability],
+    ) -> Result<serde_json::Value> {
+        self.send(
+            "/api/endpoints/worker/catalog",
+            json!({ "capabilities": capabilities }),
+        )
+        .await
+    }
+
+    pub async fn poll(&self, request: &ManagedPollRequest) -> Result<ManagedPollResponse> {
+        self.send("/api/endpoints/worker/poll", request.clone())
+            .await
+    }
+
+    pub async fn start(
+        &self,
+        assignment: &super::wire::ManagedTaskAssignment,
+    ) -> Result<ManagedStartResponse> {
+        self.send(
+            "/api/endpoints/worker/start",
+            json!({
+                "taskId": assignment.task_id,
+                "leaseId": assignment.lease_id,
+                "leaseSeq": assignment.lease_seq,
+            }),
+        )
+        .await
+    }
+
+    pub async fn progress(
+        &self,
+        assignment: &super::wire::ManagedTaskAssignment,
+        progress: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.send(
+            "/api/endpoints/worker/progress",
+            json!({
+                "taskId": assignment.task_id,
+                "leaseId": assignment.lease_id,
+                "leaseSeq": assignment.lease_seq,
+                "progress": progress,
+            }),
+        )
+        .await
+    }
+
+    /// `permission_id` is the stable device-created prompt identity; the
+    /// server repeats the resolution until it is acknowledged in a later
+    /// poll.
+    pub async fn request_permission(
+        &self,
+        assignment: &super::wire::ManagedTaskAssignment,
+        permission_id: &str,
+        prompt: &serde_json::Value,
+    ) -> Result<ManagedPermissionCreated> {
+        self.send(
+            "/api/endpoints/worker/permission",
+            json!({
+                "taskId": assignment.task_id,
+                "leaseId": assignment.lease_id,
+                "leaseSeq": assignment.lease_seq,
+                "permissionId": permission_id,
+                "prompt": prompt,
+            }),
+        )
+        .await
+    }
+
+    /// Upload the durable outcome. Replay of an identical outcome is
+    /// idempotent server-side, so a retry after a lost acknowledgement never
+    /// duplicates effects. Only the typed canonical task view counts as an
+    /// acknowledgement — a bare `{ok:true}` never does.
+    pub async fn complete(
+        &self,
+        outcome: &ManagedTaskOutcome,
+    ) -> Result<super::wire::ManagedCompletionResponse> {
+        self.send("/api/endpoints/worker/complete", outcome.clone())
+            .await
+    }
+}

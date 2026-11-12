@@ -50,12 +50,12 @@ const targetMatrix = nativeTargets("linux");
 function printHelp() {
   process.stdout.write(
     [
-      "Build the Meshrix Entry Linux CLI/TUI and GUI binaries for x86_64 and aarch64.",
+      "Build the Meshrix Entry Linux CLI and GUI binaries for x86_64 and aarch64.",
       "",
       "Usage: node tools/build-linux.mjs [--host]",
       "",
       "--host builds both binaries for the current Linux GNU host using public locked",
-      "dependencies. Requires Rust/Cargo, a C compiler, protoc and GUI development",
+      "dependencies. Requires Rust/Cargo, a C compiler and GUI development",
       "libraries (pkg-config, X11/Wayland, xkbcommon, OpenGL/EGL). Writes",
       "dist/linux-host; these are host-linked outputs, NOT portable release archives.",
       "",
@@ -206,10 +206,6 @@ async function buildBuilderImage(profile, crossArch) {
     `MANYLINUX_IMAGE=${profile.base}`,
     "--build-arg",
     `CROSS_ARCH=${crossArch}`,
-    "--build-arg",
-    `PROTOC_PACKAGE=${profile.protocPackage}`,
-    "--build-arg",
-    `PROTOC_SHA256=${profile.protocSha256}`,
     "--tag",
     profile.imageTag,
     builderDir,
@@ -246,8 +242,8 @@ export function builderCommand(jobs, hostArch) {
   const cargoBuild = (target) =>
     `cargo zigbuild --manifest-path /workspace/Cargo.toml -p ${target.packageName} --release --locked --offline --target ${target.buildTarget}`;
   const buildOrder = [
-    targetMatrix.find((target) => target.component === "cli-tui" && target.arch === "aarch64"),
-    targetMatrix.find((target) => target.component === "cli-tui" && target.arch === "x86_64"),
+    targetMatrix.find((target) => target.component === "cli" && target.arch === "aarch64"),
+    targetMatrix.find((target) => target.component === "cli" && target.arch === "x86_64"),
     targetMatrix.find((target) => target.component === "gui" && target.arch === "aarch64"),
     targetMatrix.find((target) => target.component === "gui" && target.arch === "x86_64"),
   ];
@@ -411,10 +407,6 @@ async function stageOutputs(runId, profile, hostArch, publicDependencies) {
           platform: profile.platform,
           readelf: "/usr/bin/readelf",
           patchelf: "/usr/local/bin/patchelf",
-          protoc: {
-            version: "3.12.4",
-            path: "/opt/protoc-3.12.4/bin/protoc",
-          },
           sysroots: {
             aarch64: hostArch === "aarch64" ? "/" : crossSysroot("aarch64"),
             x86_64: hostArch === "x86_64" ? "/" : crossSysroot("x86_64"),
@@ -517,7 +509,6 @@ const HOST_BUILD_ENV_PASSTHROUGH = [
   "CXXFLAGS",
   "LDFLAGS",
   "RUSTFLAGS",
-  "PROTOC",
   "PKG_CONFIG_PATH",
   "PKG_CONFIG_LIBDIR",
   "PKG_CONFIG_SYSROOT_DIR",
@@ -619,7 +610,6 @@ export async function buildNativeHost({
   const rustc = await inspect("rustc", ["--version", "--verbose"], inspectionOptions);
   const rustTarget = nativeHostTarget(rustc, platform, arch);
   const cargo = await inspect("cargo", ["--version"], inspectionOptions);
-  const protoc = await inspect(buildEnv.PROTOC || "protoc", ["--version"], inspectionOptions);
   await inspect(buildEnv.CC || "cc", ["--version"], inspectionOptions);
   await inspect("pkg-config", ["--version"], inspectionOptions);
   const toolchainDir = async (command) => {
@@ -656,7 +646,6 @@ export async function buildNativeHost({
     toolchainDirs: [
       await toolchainDir("cargo"),
       await toolchainDir("rustc"),
-      buildEnv.PROTOC?.includes(path.sep) ? path.dirname(buildEnv.PROTOC) : null,
       buildEnv.RUSTUP_HOME ?? null,
     ],
   });
@@ -675,7 +664,7 @@ export async function buildNativeHost({
       rustTarget,
       libc: "gnu",
       portableArchiveQualified: false,
-      toolchain: { rustc: rustc.split("\n")[0], cargo, protoc },
+      toolchain: { rustc: rustc.split("\n")[0], cargo },
       lockSha256: createHash("sha256").update(await readFile(path.join(workspace, "Cargo.lock"))).digest("hex"),
       dependencies: publicDependencies,
       binaries,

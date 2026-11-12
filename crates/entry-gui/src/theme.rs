@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
-    Margin, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
+    Pos2, Response, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
 };
 
 // ── color tokens ────────────────────────────────────────────────────────────
@@ -45,8 +45,6 @@ pub struct Tokens {
     pub pressed_fill: Color32,
     /// Solid neutral gray — pills/dots that must stay readable.
     pub neutral: Color32,
-    /// Dim layer behind sheets.
-    pub scrim: Color32,
 }
 
 pub fn tokens(dark: bool) -> Tokens {
@@ -70,7 +68,6 @@ pub fn tokens(dark: bool) -> Tokens {
             hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 13),
             pressed_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 23),
             neutral: Color32::from_rgb(0x8e, 0x8e, 0x96),
-            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 107),
         }
     } else {
         Tokens {
@@ -92,7 +89,6 @@ pub fn tokens(dark: bool) -> Tokens {
             hover_fill: Color32::from_rgba_unmultiplied(0, 0, 0, 10),
             pressed_fill: Color32::from_rgba_unmultiplied(0, 0, 0, 18),
             neutral: Color32::from_rgb(0x8e, 0x8e, 0x93),
-            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 56),
         }
     }
 }
@@ -427,8 +423,6 @@ pub enum Btn {
     Bordered,
     /// No chrome until hover — toolbar/secondary actions.
     Quiet,
-    /// Bordered with red label — destructive.
-    Destructive,
 }
 
 /// Hand-painted macOS push button: explicit hover/press/disabled states.
@@ -448,7 +442,6 @@ pub fn button(ui: &mut Ui, t: &Tokens, text: &str, kind: Btn, enabled: bool) -> 
 
     let (mut fill, mut stroke, mut text_color) = match kind {
         Btn::Primary => (t.accent, Stroke::NONE, Color32::WHITE),
-        Btn::Destructive => (t.card_bg, Stroke::new(1.0, t.hairline), t.red),
         Btn::Bordered => (t.card_bg, Stroke::new(1.0, t.hairline), t.label),
         Btn::Quiet => (Color32::TRANSPARENT, Stroke::NONE, t.secondary_label),
     };
@@ -508,12 +501,7 @@ pub fn button(ui: &mut Ui, t: &Tokens, text: &str, kind: Btn, enabled: bool) -> 
 /// strokes at a fixed optical size.
 #[derive(Clone, Copy)]
 pub enum Icon {
-    Agents,
     Endpoint,
-    Recovery,
-    Activity,
-    Plus,
-    Refresh,
 }
 
 fn arc_points(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
@@ -526,57 +514,10 @@ fn arc_points(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
         .collect()
 }
 
-fn quad_bez(p0: Pos2, p1: Pos2, p2: Pos2, out: &mut Vec<Pos2>) {
-    for i in 1..=6 {
-        let u = i as f32 / 6.0;
-        let m = 1.0 - u;
-        out.push(Pos2::new(
-            m * m * p0.x + 2.0 * m * u * p1.x + u * u * p2.x,
-            m * m * p0.y + 2.0 * m * u * p1.y + u * u * p2.y,
-        ));
-    }
-}
-
 pub fn paint_icon(p: &egui::Painter, kind: Icon, center: Pos2, size: f32, color: Color32) {
     let s = Stroke::new((size / 9.5).max(1.0), color);
     let c = center;
-    let h = size / 2.0;
     match kind {
-        Icon::Agents => {
-            let r = Rect::from_center_size(c, Vec2::splat(size * 0.6));
-            p.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
-            let pin = size * 0.15;
-            for d in [-size * 0.15, size * 0.15] {
-                p.line_segment(
-                    [
-                        Pos2::new(c.x + d, r.top() - pin),
-                        Pos2::new(c.x + d, r.top()),
-                    ],
-                    s,
-                );
-                p.line_segment(
-                    [
-                        Pos2::new(c.x + d, r.bottom()),
-                        Pos2::new(c.x + d, r.bottom() + pin),
-                    ],
-                    s,
-                );
-                p.line_segment(
-                    [
-                        Pos2::new(r.left() - pin, c.y + d),
-                        Pos2::new(r.left(), c.y + d),
-                    ],
-                    s,
-                );
-                p.line_segment(
-                    [
-                        Pos2::new(r.right(), c.y + d),
-                        Pos2::new(r.right() + pin, c.y + d),
-                    ],
-                    s,
-                );
-            }
-        }
         Icon::Endpoint => {
             p.circle_filled(c, size * 0.1, color);
             for r in [size * 0.28, size * 0.45] {
@@ -587,205 +528,7 @@ pub fn paint_icon(p: &egui::Painter, kind: Icon, center: Pos2, size: f32, color:
                 ));
             }
         }
-        Icon::Recovery => {
-            let w = size * 0.38;
-            let top_l = Pos2::new(c.x - w, c.y - h * 0.78);
-            let top_r = Pos2::new(c.x + w, c.y - h * 0.78);
-            let mid_r = Pos2::new(c.x + w, c.y + h * 0.12);
-            let mid_l = Pos2::new(c.x - w, c.y + h * 0.12);
-            let apex = Pos2::new(c.x, c.y + h * 0.9);
-            let mut pts = vec![top_l, top_r, mid_r];
-            quad_bez(
-                mid_r,
-                Pos2::new(c.x + w * 0.92, c.y + h * 0.7),
-                apex,
-                &mut pts,
-            );
-            quad_bez(
-                apex,
-                Pos2::new(c.x - w * 0.92, c.y + h * 0.7),
-                mid_l,
-                &mut pts,
-            );
-            p.add(egui::Shape::closed_line(pts, s));
-        }
-        Icon::Activity => {
-            let pts = vec![
-                Pos2::new(c.x - h, c.y),
-                Pos2::new(c.x - h * 0.42, c.y),
-                Pos2::new(c.x - h * 0.12, c.y - h * 0.6),
-                Pos2::new(c.x + h * 0.28, c.y + h * 0.6),
-                Pos2::new(c.x + h * 0.52, c.y),
-                Pos2::new(c.x + h, c.y),
-            ];
-            p.add(egui::Shape::line(pts, s));
-        }
-        Icon::Plus => {
-            let d = h * 0.72;
-            p.line_segment([Pos2::new(c.x - d, c.y), Pos2::new(c.x + d, c.y)], s);
-            p.line_segment([Pos2::new(c.x, c.y - d), Pos2::new(c.x, c.y + d)], s);
-        }
-        Icon::Refresh => {
-            let r = size * 0.38;
-            let a0 = 0.5f32;
-            let a1 = a0 + 4.9f32;
-            let pts = arc_points(c, r, a0, a1);
-            p.add(egui::Shape::line(pts.clone(), s));
-            let e = *pts.last().unwrap();
-            let dir = Vec2::new(-a1.sin(), a1.cos()).normalized();
-            let n = Vec2::new(-dir.y, dir.x);
-            let hl = size * 0.22;
-            p.line_segment([e, e - dir * hl + n * hl * 0.75], s);
-            p.line_segment([e, e - dir * hl - n * hl * 0.75], s);
-        }
     }
-}
-
-/// Square glyph button for toolbars and section headers.
-pub fn iconbtn(ui: &mut Ui, t: &Tokens, kind: Icon, enabled: bool) -> Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), sense);
-    if enabled && resp.hovered() {
-        let fill = if ui.input(|i| i.pointer.primary_down()) {
-            t.pressed_fill
-        } else {
-            t.hover_fill
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-    }
-    let color = if !enabled {
-        t.tertiary_label
-    } else if resp.hovered() {
-        t.label
-    } else {
-        t.secondary_label
-    };
-    paint_icon(ui.painter(), kind, rect.center(), 13.0, color);
-    resp.widget_info(|| WidgetInfo::new(WidgetType::Button));
-    if enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-// ── sidebar rows ────────────────────────────────────────────────────────────
-
-pub enum Lead {
-    Dot(Color32),
-    Icon(Icon),
-}
-
-/// Single-line source-list row: leading dot/icon + title + trailing status.
-pub fn srow(
-    ui: &mut Ui,
-    t: &Tokens,
-    selected: bool,
-    lead: Lead,
-    title: &str,
-    tail_dot: Option<Color32>,
-    tail: &str,
-) -> Response {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
-    let r = CornerRadius::same(7);
-    if selected {
-        ui.painter().rect_filled(rect, r, t.accent_soft);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, r, t.hover_fill);
-    }
-    let p = ui.painter();
-    let cy = rect.center().y;
-    let mut x = rect.left() + 10.0;
-    match lead {
-        Lead::Dot(c) => {
-            p.circle_filled(Pos2::new(x + 3.5, cy), 3.5, c);
-            x += 16.0;
-        }
-        Lead::Icon(i) => {
-            paint_icon(
-                p,
-                i,
-                Pos2::new(x + 6.5, cy),
-                13.0,
-                if selected {
-                    t.accent
-                } else {
-                    t.secondary_label
-                },
-            );
-            x += 22.0;
-        }
-    }
-    let title_col = if selected { t.accent } else { t.label };
-    let galley = p.layout_no_wrap(tail.to_owned(), Role::Footnote.font(), t.tertiary_label);
-    let dot_w = if tail_dot.is_some() { 12.0 } else { 0.0 };
-    // The title must yield to the right-aligned tail and stop at the row
-    // edge — measure and tail-elide instead of letting paint run past the
-    // clip rect.
-    let title_budget = (rect.right() - 10.0 - galley.size().x - dot_w - 8.0 - x).max(24.0);
-    let title = ellipsize(
-        ui,
-        title,
-        if selected {
-            Role::Headline
-        } else {
-            Role::BodyMedium
-        },
-        title_budget,
-    );
-    p.text(
-        Pos2::new(x, cy),
-        Align2::LEFT_CENTER,
-        &title,
-        if selected {
-            Role::Headline.font()
-        } else {
-            Role::BodyMedium.font()
-        },
-        title_col,
-    );
-    let mut tx = rect.right() - 10.0 - galley.size().x - dot_w;
-    if let Some(c) = tail_dot {
-        p.circle_filled(Pos2::new(tx + 3.5, cy), 3.5, c);
-        tx += 12.0;
-    }
-    p.galley(
-        Pos2::new(tx, cy - galley.size().y / 2.0),
-        galley,
-        t.tertiary_label,
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::SelectableLabel, selected, title.clone()));
-    resp
-}
-
-/// Text-only accent action used in group headers and row footers.
-pub fn link_btn(ui: &mut Ui, t: &Tokens, text: &str, enabled: bool) -> Response {
-    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), Role::Footnote.font(), t.accent));
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(10.0, 4.0), sense);
-    if enabled && resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(5), t.accent_soft);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    ui.painter().galley(
-        rect.center() - galley.size() / 2.0,
-        galley,
-        if enabled { t.accent } else { t.tertiary_label },
-    );
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, text));
-    resp
 }
 
 // ── grouped surfaces ────────────────────────────────────────────────────────
@@ -829,34 +572,6 @@ pub fn grow(ui: &mut Ui, t: &Tokens, first: bool, add: impl FnOnce(&mut Ui)) {
         });
         ui.add_space(8.0);
     });
-}
-
-/// Warm approval surface — pending permission requests live here, not in
-/// the operation ledger.
-pub fn banner_frame(t: &Tokens) -> Frame {
-    Frame::new()
-        .fill(soft(t.orange))
-        .corner_radius(CornerRadius::same(10))
-        .stroke(Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(0xff, 0x9f, 0x0a, 80),
-        ))
-        .inner_margin(Margin::symmetric(15, 13))
-}
-
-/// Centered sheet surface anchored like a macOS modal panel.
-pub fn sheet_frame(t: &Tokens) -> Frame {
-    Frame::new()
-        .fill(t.card_bg)
-        .corner_radius(CornerRadius::same(14))
-        .stroke(Stroke::new(1.0, t.hairline))
-        .inner_margin(Margin::symmetric(20, 16))
-        .shadow(egui::epaint::Shadow {
-            offset: [0, 10],
-            blur: 32,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 90),
-        })
 }
 
 /// Rounded text-input frame matching macOS field styling.

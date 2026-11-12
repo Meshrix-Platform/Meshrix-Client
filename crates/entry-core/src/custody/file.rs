@@ -252,7 +252,11 @@ mod tests {
     fn roundtrip_and_tamper() {
         let dir = std::env::temp_dir().join(format!("custody-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let adapter = FileCustodyAdapter::new(dir.clone(), std::array::from_fn(|i| i as u8 ^ (std::process::id() as u8))).unwrap();
+        let adapter = FileCustodyAdapter::new(
+            dir.clone(),
+            std::array::from_fn(|i| i as u8 ^ (std::process::id() as u8)),
+        )
+        .unwrap();
         assert!(adapter.available());
         assert!(adapter.load_secret("meshrix.test").unwrap().is_none());
         adapter

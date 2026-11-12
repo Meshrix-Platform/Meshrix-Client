@@ -5,8 +5,6 @@ FROM ${MANYLINUX_IMAGE:-quay.io/pypa/manylinux_2_28_aarch64@sha256:abd1230aa9e40
 
 ARG RUST_TOOLCHAIN=1.95.0
 ARG CROSS_ARCH=x86_64
-ARG PROTOC_PACKAGE=protoc-3.12.4-linux-aarch_64.zip
-ARG PROTOC_SHA256=30b4597db5d7c5c1c473f7c51d965890f025009917e1e02f06a6a72a44135002
 
 ENV CARGO_HOME=/opt/cargo \
     RUSTUP_HOME=/opt/rustup \
@@ -77,18 +75,6 @@ RUN dnf -y --installroot=/opt/meshrix-sysroot-${CROSS_ARCH} \
     && dnf clean all
 
 RUN ln -s /opt/python/cp313-cp313/lib/python3.13/site-packages/ziglang/zig /usr/local/bin/zig
-
-RUN curl -fsSL \
-      "https://github.com/protocolbuffers/protobuf/releases/download/v3.12.4/${PROTOC_PACKAGE}" \
-      -o "/tmp/${PROTOC_PACKAGE}" \
-    && echo "${PROTOC_SHA256}  /tmp/${PROTOC_PACKAGE}" \
-      | sha256sum --check --status \
-    && mkdir -p /opt/protoc-3.12.4 \
-    && python3.13 -c "import zipfile; zipfile.ZipFile('/tmp/${PROTOC_PACKAGE}').extractall('/opt/protoc-3.12.4')" \
-    && chmod +x /opt/protoc-3.12.4/bin/protoc \
-    && rm "/tmp/${PROTOC_PACKAGE}"
-
-ENV PROTOC=/opt/protoc-3.12.4/bin/protoc
 
 # The manylinux base excludes documentation by default. Restore only the
 # installed GUI runtime packages so packaging can select their license texts.

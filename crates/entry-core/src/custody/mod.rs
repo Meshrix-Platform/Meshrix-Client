@@ -5,7 +5,9 @@
 //! never return plaintext to serialized state — `store`/`load`/`delete` only.
 
 mod file;
-mod lock;
+pub mod lock;
+
+pub use lock::{CustodyMutationLock, KernelFileLock};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]

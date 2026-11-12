@@ -3,8 +3,8 @@
 
 use std::fmt;
 
-/// Honest side-effect outcomes — the same vocabulary `product-service.ts` and
-/// the pairing session use to report what actually happened.
+/// Honest side-effect outcomes — the vocabulary durable operations use to
+/// report what actually happened.
 pub mod effect_outcome {
     /// Nothing was written.
     pub const NOT_ATTEMPTED: &str = "not_attempted";

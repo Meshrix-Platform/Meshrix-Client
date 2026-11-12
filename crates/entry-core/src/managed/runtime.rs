@@ -1,0 +1,2223 @@
+//! Managed device runtime: enroll, poll, execute configured command/agent
+//! capabilities, bridge permission prompts to organization approval and
+//! upload durable outcomes. Runs on a Tokio `LocalSet` so the `Rc`-based
+//! `AgentDirectory` stays single-threaded; poll/control, per-task
+//! execution, lease heartbeats and the single durable-outcome uploader are
+//! independent lanes — a disconnected poll never cancels local work and an
+//! HTTP idle response is not a business-task timeout.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use crate::agent::execution::{
+    AgentDirectory, AgentExecutor, ExecutionHandlers, ExecutionPermissionPrompt,
+    ExecutionPermissionResolution, ExecutionProgressKind,
+};
+use crate::b64::b64u_encode;
+use crate::error::{entry_error, EntryError, Result};
+
+use super::config::{ManagedAgentSpec, ManagedCommandSpec, ManagedConfig};
+use super::journal::{self, ManagedJournalRecord};
+use super::schema::{compile_managed_schema, CompiledManagedSchema};
+use super::transport::ManagedTransport;
+use super::wire::{
+    ManagedCapability, ManagedCapabilityKind, ManagedCompletionResponse, ManagedPollControl,
+    ManagedPollRequest, ManagedTaskAssignment, ManagedTaskOutcome, ManagedTaskOutcomeState,
+};
+
+const PREVIEW_BYTES: usize = 16 * 1024;
+
+enum CapabilityTarget {
+    Command(Box<(ManagedCommandSpec, CompiledManagedSchema)>),
+    Agent(ManagedAgentSpec),
+}
+
+fn capability_targets(config: &ManagedConfig) -> Result<HashMap<String, CapabilityTarget>> {
+    let mut targets = HashMap::new();
+    for command in &config.commands {
+        if !command.enabled {
+            continue;
+        }
+        let schema = compile_managed_schema(&command.input_schema)?;
+        targets.insert(
+            command.capability_id.clone(),
+            CapabilityTarget::Command(Box::new((command.clone(), schema))),
+        );
+    }
+    for agent in &config.agent_profiles {
+        if !agent.enabled {
+            continue;
+        }
+        targets.insert(
+            agent.capability_id.clone(),
+            CapabilityTarget::Agent(agent.clone()),
+        );
+    }
+    Ok(targets)
+}
+
+pub fn published_capabilities(config: &ManagedConfig) -> Vec<ManagedCapability> {
+    let mut capabilities: Vec<ManagedCapability> = config
+        .commands
+        .iter()
+        .filter(|command| command.enabled)
+        .map(|command| ManagedCapability {
+            capability_id: command.capability_id.clone(),
+            label: command.label.clone(),
+            kind: ManagedCapabilityKind::Command,
+            input_schema: command.input_schema.clone(),
+            revision: command.revision,
+        })
+        .collect();
+    for agent in &config.agent_profiles {
+        if agent.enabled {
+            capabilities.push(ManagedCapability {
+                capability_id: agent.capability_id.clone(),
+                label: agent.label.clone(),
+                kind: ManagedCapabilityKind::Agent,
+                input_schema: super::schema::agent_input_schema(),
+                revision: agent.revision,
+            });
+        }
+    }
+    capabilities
+}
+
+/// UTF-8-safe byte bound — never slice a string at a non-char boundary.
+fn text_prefix(value: &str, max_bytes: usize) -> &str {
+    let mut end = value.len().min(max_bytes);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+type PermissionWaiters =
+    Rc<RefCell<HashMap<String, tokio::sync::oneshot::Sender<ExecutionPermissionResolution>>>>;
+
+struct PermissionWaiter {
+    waiters: PermissionWaiters,
+    permission_id: String,
+}
+
+impl Drop for PermissionWaiter {
+    fn drop(&mut self) {
+        self.waiters.borrow_mut().remove(&self.permission_id);
+    }
+}
+
+fn permission_waiter_lost(_: tokio::sync::oneshot::error::RecvError) -> EntryError {
+    entry_error(
+        "managed_permission_waiter_lost",
+        "The managed permission resolution channel was lost.",
+    )
+}
+
+struct LiveTask {
+    assignment: ManagedTaskAssignment,
+    cancel: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<Result<()>>,
+    settlement_error: Option<crate::error::EntryError>,
+}
+
+/// A non-live cancel control settling independently of the poll loop —
+/// tracked so graceful stop drains it and a panicked handle respawns.
+struct ControlSettlement {
+    control: ManagedPollControl,
+    handle: tokio::task::JoinHandle<Result<bool>>,
+}
+
+/// A control or resolution belongs to this exact lease only.
+fn live_matches(task: &LiveTask, task_id: &str, lease_id: &str, lease_seq: u64) -> bool {
+    task.assignment.task_id == task_id
+        && task.assignment.lease_id == lease_id
+        && task.assignment.lease_seq == lease_seq
+}
+
+/// One journal operation for a cancel control on a non-live task: absent
+/// or foreign-lease records are ignored, known outcomes are preserved.
+/// Returns true when a durable outcome for the exact identity exists.
+fn settle_cancelled_record(data_dir: &Path, control: &ManagedPollControl) -> Result<bool> {
+    let Some(record) = journal::load_record(data_dir, &control.task_id)? else {
+        return Ok(false);
+    };
+    if record.lease_id != control.lease_id || record.lease_seq != control.lease_seq {
+        return Ok(false);
+    }
+    if record.outcome.is_some() {
+        return Ok(true);
+    }
+    let (state, error_code) = match record.state.as_str() {
+        "accepted" => (ManagedTaskOutcomeState::Cancelled, "managed_task_cancelled"),
+        "launched" => (
+            ManagedTaskOutcomeState::Unknown,
+            "managed_execution_unknown",
+        ),
+        _ => return Ok(false),
+    };
+    journal::record_outcome(
+        data_dir,
+        &control.task_id,
+        ManagedTaskOutcome {
+            task_id: control.task_id.clone(),
+            lease_id: control.lease_id.clone(),
+            lease_seq: control.lease_seq,
+            state,
+            result: Value::Null,
+            error_code: Some(error_code.to_string()),
+        },
+    )?;
+    Ok(true)
+}
+
+fn outcome_matches_ack(
+    ack: &ManagedCompletionResponse,
+    record: &ManagedJournalRecord,
+    outcome: &ManagedTaskOutcome,
+    config: &ManagedConfig,
+) -> bool {
+    let task = &ack.task;
+    let expected_state = match outcome.state {
+        ManagedTaskOutcomeState::Succeeded => "succeeded",
+        ManagedTaskOutcomeState::Failed => "failed",
+        ManagedTaskOutcomeState::Cancelled => "cancelled",
+        ManagedTaskOutcomeState::Unknown => "unknown",
+    };
+    task.task_id == outcome.task_id
+        && task.state == expected_state
+        && task.endpoint_id == record.endpoint_id
+        && task.organization_id == record.organization_id
+        && Some(&task.tenant_id) == config.tenant_id.as_ref()
+        && task.capability_id == record.capability_id
+        && task.capability_revision == record.capability_revision
+        && task.result == outcome.result
+        && task.error_code == outcome.error_code.as_deref().unwrap_or("")
+}
+
+/// The single durable-outcome uploader. Execution persists the result and
+/// notifies by task identity only; this lane owns every retry of the same
+/// stored outcome. `mark_uploaded` lands only on a valid matching
+/// acknowledgement — cancellation never removes a durable outcome.
+struct Uploader {
+    data_dir: PathBuf,
+    config: ManagedConfig,
+    transport: ManagedTransport,
+    pending: RefCell<BTreeSet<String>>,
+    /// Task ids whose completion was already acknowledged over the wire —
+    /// only the local `mark_uploaded` remains to settle; the known result
+    /// is never uploaded a second time.
+    acked: RefCell<BTreeSet<String>>,
+    in_flight: RefCell<bool>,
+    wake: tokio::sync::Notify,
+}
+
+impl Uploader {
+    fn new(data_dir: PathBuf, config: ManagedConfig, transport: ManagedTransport) -> Self {
+        Self {
+            data_dir,
+            config,
+            transport,
+            pending: RefCell::new(BTreeSet::new()),
+            acked: RefCell::new(BTreeSet::new()),
+            in_flight: RefCell::new(false),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// One startup snapshot — the poll loop never rescans full history.
+    fn bootstrap(&self) -> Result<()> {
+        for record in journal::pending_uploads(&self.data_dir)? {
+            self.pending.borrow_mut().insert(record.task_id);
+        }
+        Ok(())
+    }
+
+    fn notify(&self, task_id: &str) {
+        self.pending.borrow_mut().insert(task_id.to_string());
+        self.wake.notify_one();
+    }
+
+    /// One pass over the pending identity set. At most one pass runs at a
+    /// time — there is never a second in-flight upload owner for a task.
+    async fn drain_once(&self) {
+        if *self.in_flight.borrow() {
+            return;
+        }
+        *self.in_flight.borrow_mut() = true;
+        // The flag clears on every exit path, including unwind — a dropped
+        // drain never leaves the single uploader permanently busy.
+        struct Guard<'a>(&'a RefCell<bool>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                *self.0.borrow_mut() = false;
+            }
+        }
+        let result = {
+            let _guard = Guard(&self.in_flight);
+            self.drain_inner().await
+        };
+        if result.is_err() {
+            // Pending identities are retained; the next wake retries on the
+            // configured schedule — no immediate hot-loop self-notify.
+        }
+    }
+
+    /// Local mark retry for an already-acknowledged outcome — the network
+    /// result is known; only durable marking remains.
+    async fn mark_only(&self, id: &str) {
+        let data_dir = self.data_dir.clone();
+        let tid = id.to_string();
+        if let Ok(Ok(())) =
+            tokio::task::spawn_blocking(move || journal::mark_uploaded(&data_dir, &tid)).await
+        {
+            self.pending.borrow_mut().remove(id);
+            self.acked.borrow_mut().remove(id);
+        }
+    }
+
+    async fn drain_inner(&self) -> Result<()> {
+        let ids: Vec<String> = self.pending.borrow().iter().cloned().collect();
+        for id in ids {
+            let data_dir = self.data_dir.clone();
+            let tid = id.clone();
+            let record = tokio::task::spawn_blocking(move || journal::load_record(&data_dir, &tid))
+                .await
+                .map_err(|e| {
+                    entry_error("managed_io_failed", "The managed local operation failed.")
+                        .caused_by(e)
+                })??;
+            let Some(record) = record else {
+                self.pending.borrow_mut().remove(&id);
+                continue;
+            };
+            if record.state == "uploaded" {
+                self.pending.borrow_mut().remove(&id);
+                continue;
+            }
+            let Some(outcome) = record.outcome.clone() else {
+                self.pending.borrow_mut().remove(&id);
+                continue;
+            };
+            // An already-acknowledged outcome retries only its local mark —
+            // never a second network upload of the known result.
+            if self.acked.borrow().contains(&id) {
+                self.mark_only(&id).await;
+                continue;
+            }
+            match self.transport.complete(&outcome).await {
+                Ok(ack) if outcome_matches_ack(&ack, &record, &outcome, &self.config) => {
+                    // The HTTP completion is retained until the local mark
+                    // lands — a mark failure keeps the id pending and the
+                    // next drain marks without re-uploading.
+                    self.acked.borrow_mut().insert(id.clone());
+                    self.mark_only(&id).await;
+                }
+                // A malformed/foreign success body is not an ACK: keep the
+                // outcome pending.
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared lane context — `Rc`/`RefCell` members keep the whole runtime
+/// local to its `LocalSet`; transport I/O is independently scheduled on
+/// blocking workers.
+#[derive(Clone)]
+struct Lane {
+    data_dir: PathBuf,
+    config: ManagedConfig,
+    transport: ManagedTransport,
+    agents: Option<Rc<dyn AgentDirectory>>,
+    permission_waiters: PermissionWaiters,
+    uploader: Rc<Uploader>,
+    /// Configured capabilities with schemas compiled once per runtime —
+    /// never recompiled per task.
+    targets: Rc<HashMap<String, CapabilityTarget>>,
+}
+
+impl Lane {
+    async fn blocking<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        tokio::task::spawn_blocking(f).await.map_err(|e| {
+            entry_error("managed_io_failed", "The managed local operation failed.").caused_by(e)
+        })?
+    }
+
+    /// The exact start gate: an authorized, uncancelled response matching
+    /// this assignment's task/lease/sequence. Transient failures retry;
+    /// definitive authority failures propagate.
+    async fn start_gate(
+        &self,
+        assignment: &ManagedTaskAssignment,
+        cancel: &tokio::sync::watch::Sender<bool>,
+    ) -> Result<()> {
+        let mut cancel_rx = cancel.subscribe();
+        loop {
+            if *cancel_rx.borrow() {
+                return Err(entry_error(
+                    "managed_task_cancelled",
+                    "The managed task was cancelled.",
+                ));
+            }
+            let response = self.transport.start(assignment).await;
+            if *cancel_rx.borrow() {
+                continue;
+            }
+            match response {
+                Ok(start) => {
+                    if start.task_id == assignment.task_id
+                        && start.lease_id == assignment.lease_id
+                        && start.lease_seq == assignment.lease_seq
+                    {
+                        if start.cancel_requested {
+                            return Err(entry_error(
+                                "managed_task_cancelled",
+                                "The managed task was cancelled.",
+                            ));
+                        }
+                        if start.authorized {
+                            return Ok(());
+                        }
+                    }
+                    return Err(entry_error(
+                        "managed_start_denied",
+                        "The managed start was not authorized for this lease.",
+                    ));
+                }
+                Err(error) if is_transient(&error) => {
+                    // A transient control failure preserves the awaiting
+                    // operation — it never becomes user cancellation.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(self.config.heartbeat_ms()),
+                        cancel_rx.changed(),
+                    )
+                    .await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// One claimed assignment end to end: journal intent → explicit start
+    /// authorization → launch → durable outcome → uploader notification.
+    /// The upload itself is owned by the single `Uploader`.
+    async fn execute_assignment(
+        &self,
+        assignment: &ManagedTaskAssignment,
+        cancel: &tokio::sync::watch::Sender<bool>,
+    ) -> Result<()> {
+        let targets = &self.targets;
+        check_assignment_identity(&self.config, targets, assignment)?;
+        let data_dir = self.data_dir.clone();
+        let for_journal = assignment.clone();
+        let record = self
+            .blocking(move || journal::accept(&data_dir, &for_journal))
+            .await?;
+        if record.state == "uploaded" {
+            return Ok(());
+        }
+        if let Some(existing) = &record.outcome {
+            // Duplicate delivery of already-resolved work returns the
+            // durable result — never a second effect.
+            self.uploader.notify(&existing.task_id);
+            return Ok(());
+        }
+        if record.state == "launched" {
+            // Potentially started before a restart: the outcome stays
+            // unknown and the effect is never replayed.
+            self.persist_outcome(
+                assignment,
+                ManagedTaskOutcome {
+                    task_id: assignment.task_id.clone(),
+                    lease_id: assignment.lease_id.clone(),
+                    lease_seq: assignment.lease_seq,
+                    state: ManagedTaskOutcomeState::Unknown,
+                    result: Value::Null,
+                    error_code: Some("managed_execution_unknown".to_string()),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+
+        if let Err(error) = self.start_gate(assignment, cancel).await {
+            if error.code == "managed_task_cancelled" {
+                self.persist_outcome(
+                    assignment,
+                    ManagedTaskOutcome {
+                        task_id: assignment.task_id.clone(),
+                        lease_id: assignment.lease_id.clone(),
+                        lease_seq: assignment.lease_seq,
+                        state: ManagedTaskOutcomeState::Cancelled,
+                        result: Value::Null,
+                        error_code: Some("managed_task_cancelled".to_string()),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            return Err(error.with_effect(crate::error::effect_outcome::NOT_ATTEMPTED));
+        }
+
+        let data_dir = self.data_dir.clone();
+        let task_id = assignment.task_id.clone();
+        self.blocking(move || journal::mark_launched(&data_dir, &task_id))
+            .await
+            .map_err(|error| error.with_effect(crate::error::effect_outcome::NOT_ATTEMPTED))?;
+
+        let outcome = match targets.get(&assignment.capability_id) {
+            Some(CapabilityTarget::Command(target)) => {
+                self.run_command(assignment, &target.0, &target.1, cancel)
+                    .await
+            }
+            Some(CapabilityTarget::Agent(spec)) => self.run_agent(assignment, spec, cancel).await,
+            None => unreachable!("capability checked above"),
+        };
+        let outcome = outcome.unwrap_or_else(|error| ManagedTaskOutcome {
+            task_id: assignment.task_id.clone(),
+            lease_id: assignment.lease_id.clone(),
+            lease_seq: assignment.lease_seq,
+            state: ManagedTaskOutcomeState::Failed,
+            result: json!({ "error": error.message }),
+            error_code: Some(error.code.clone()),
+        });
+        self.persist_outcome(assignment, outcome).await
+    }
+
+    /// Durable outcome before upload; the uploader is notified by identity
+    /// and owns every subsequent retry of the stored result.
+    async fn persist_outcome(
+        &self,
+        assignment: &ManagedTaskAssignment,
+        outcome: ManagedTaskOutcome,
+    ) -> Result<()> {
+        // The computed result stays owned in memory: on storage failure
+        // only this exact outcome's journal write retries — the effect is
+        // never re-executed and the known result is never downgraded.
+        loop {
+            let data_dir = self.data_dir.clone();
+            let task_id = assignment.task_id.clone();
+            let outcome = outcome.clone();
+            match self
+                .blocking(move || journal::record_outcome(&data_dir, &task_id, outcome))
+                .await
+            {
+                Ok(_) => break,
+                // Identity/outcome conflicts are quarantined — never
+                // overwritten and never retried.
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "managed_journal_conflict" | "managed_journal_invalid"
+                    ) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        self.config.upload_retry_ms(),
+                    ))
+                    .await;
+                }
+            }
+        }
+        self.uploader.notify(&assignment.task_id);
+        Ok(())
+    }
+
+    async fn reconcile_failure(
+        &self,
+        assignment: &ManagedTaskAssignment,
+        failure: &crate::error::EntryError,
+    ) -> Result<()> {
+        loop {
+            let data_dir = self.data_dir.clone();
+            let for_journal = assignment.clone();
+            let error_code = failure.code.clone();
+            let not_attempted =
+                failure.effect.as_deref() == Some(crate::error::effect_outcome::NOT_ATTEMPTED);
+            let settled = self
+                .blocking(move || {
+                    let assignment = for_journal;
+                    let record = match journal::load_assignment(&data_dir, &assignment)? {
+                        Some(record) => record,
+                        None if not_attempted => journal::accept(&data_dir, &assignment)?,
+                        None => {
+                            return Err(entry_error(
+                                "managed_journal_missing",
+                                "The managed task journal record does not exist.",
+                            ))
+                        }
+                    };
+                    let (state, error_code) = match (record.state.as_str(), record.outcome.as_ref())
+                    {
+                        ("resolved" | "uploaded", Some(_)) => return Ok(()),
+                        ("accepted", None) => (ManagedTaskOutcomeState::Failed, error_code),
+                        ("launched", None) => (
+                            ManagedTaskOutcomeState::Unknown,
+                            "managed_execution_unknown".to_string(),
+                        ),
+                        _ => {
+                            return Err(entry_error(
+                                "managed_journal_invalid",
+                                "The managed journal state is inconsistent.",
+                            ))
+                        }
+                    };
+                    journal::record_outcome(
+                        &data_dir,
+                        &assignment.task_id,
+                        ManagedTaskOutcome {
+                            task_id: assignment.task_id.clone(),
+                            lease_id: assignment.lease_id,
+                            lease_seq: assignment.lease_seq,
+                            state,
+                            result: Value::Null,
+                            error_code: Some(error_code),
+                        },
+                    )
+                    .map(|_| ())
+                })
+                .await;
+            if settled.is_ok() {
+                self.uploader.notify(&assignment.task_id);
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                self.config.upload_retry_ms(),
+            ))
+            .await;
+        }
+    }
+
+    /// A queued-but-never-launched record settles as cancelled through the
+    /// durable outcome path; a launched-but-uncertain record stays unknown.
+    /// Foreign leases are ignored. A failed local write retries at this
+    /// owning layer — the durable outcome survives a graceful stop.
+    async fn settle_cancelled_control(&self, control: &ManagedPollControl) -> Result<bool> {
+        loop {
+            let data_dir = self.data_dir.clone();
+            let control = control.clone();
+            match self
+                .blocking(move || settle_cancelled_record(&data_dir, &control))
+                .await
+            {
+                Ok(settled) => return Ok(settled),
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "managed_journal_conflict" | "managed_journal_invalid"
+                    ) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        self.config.upload_retry_ms(),
+                    ))
+                    .await;
+                }
+            }
+        }
+    }
+
+    /// Lease heartbeat lane — independent of execution; a failed heartbeat
+    /// never cancels healthy work and the durable outcome can still
+    /// reconcile the same lease after server expiry.
+    async fn heartbeat(
+        &self,
+        assignment: &ManagedTaskAssignment,
+        cancel: &tokio::sync::watch::Sender<bool>,
+    ) {
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_millis(self.config.heartbeat_ms()));
+        let mut cancel_rx = cancel.subscribe();
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    let _ = self
+                        .transport
+                        .progress(assignment, &json!({ "kind": "heartbeat" }))
+                        .await;
+                }
+                _ = cancel_rx.changed() => break,
+            }
+        }
+    }
+
+    /// Configured command capability: configured executable + fixed argv +
+    /// configured working directory + explicit env bindings; validated JSON
+    /// on stdin; output drained concurrently into the task-owned private
+    /// spool. No caller-controlled shell, argv, cwd or environment.
+    async fn run_command(
+        &self,
+        assignment: &ManagedTaskAssignment,
+        spec: &ManagedCommandSpec,
+        schema: &CompiledManagedSchema,
+        cancel: &tokio::sync::watch::Sender<bool>,
+    ) -> Result<ManagedTaskOutcome> {
+        schema.validate(&assignment.input)?;
+        let executable = spec.executable.as_str();
+        if executable.is_empty() || executable.contains('\0') {
+            return Err(entry_error(
+                "managed_command_invalid",
+                "The configured command executable is invalid.",
+            ));
+        }
+        let mut cancel_rx = cancel.subscribe();
+        if *cancel_rx.borrow() {
+            return Ok(ManagedTaskOutcome {
+                task_id: assignment.task_id.clone(),
+                lease_id: assignment.lease_id.clone(),
+                lease_seq: assignment.lease_seq,
+                state: ManagedTaskOutcomeState::Cancelled,
+                result: Value::Null,
+                error_code: Some("managed_task_cancelled".to_string()),
+            });
+        }
+        let spool_dir = spool_dir(&self.data_dir, &assignment.task_id);
+        let stdout_path = spool_dir.join("stdout");
+        let stderr_path = spool_dir.join("stderr");
+        {
+            let spool_dir = spool_dir.clone();
+            let data_dir = self.data_dir.clone();
+            self.blocking(move || {
+                // Every component under the managed root must be a real
+                // directory — a pre-existing task-spool symlink fails
+                // closed instead of writing output into foreign storage.
+                crate::private_fs::ensure_owned_dir(&data_dir, &spool_dir)
+            })
+            .await?;
+        }
+        let mut command = tokio::process::Command::new(executable);
+        command
+            .args(&spec.argv)
+            .env_clear()
+            .envs(&spec.env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // `None` resolves to the task-owned private workspace — never the
+        // ambient process cwd.
+        match &spec.working_dir {
+            Some(cwd) => command.current_dir(cwd),
+            None => command.current_dir(&spool_dir),
+        };
+        // A cancellation racing in after spool preparation but before the
+        // spawn prevents the effect entirely — the child never starts.
+        #[cfg(test)]
+        if let Some(hooks) = super::test_hooks::get(&self.data_dir, &assignment.task_id) {
+            hooks.before_spawn().await;
+        }
+        if *cancel_rx.borrow() {
+            return Ok(ManagedTaskOutcome {
+                task_id: assignment.task_id.clone(),
+                lease_id: assignment.lease_id.clone(),
+                lease_seq: assignment.lease_seq,
+                state: ManagedTaskOutcomeState::Cancelled,
+                result: Value::Null,
+                error_code: Some("managed_task_cancelled".to_string()),
+            });
+        }
+        let mut child = a4aa::SupervisedChild::spawn(&mut command, a4aa::IoPlan::default())
+            .map_err(|e| {
+                entry_error(
+                    "managed_command_spawn_failed",
+                    "The configured command could not be started.",
+                )
+                .caused_by(e)
+            })?;
+        let input_bytes = serde_json::to_vec(&assignment.input).map_err(|e| {
+            entry_error(
+                "managed_input_invalid",
+                "The managed task input is not valid JSON.",
+            )
+            .caused_by(e)
+        })?;
+        let mut stdin = child.stdin().ok_or_else(|| {
+            entry_error(
+                "managed_command_spawn_failed",
+                "The configured command has no stdin pipe.",
+            )
+        })?;
+        let mut child_stdout = child.stdout().ok_or_else(|| {
+            entry_error(
+                "managed_command_spawn_failed",
+                "The configured command has no stdout pipe.",
+            )
+        })?;
+        let mut child_stderr = child.stderr().ok_or_else(|| {
+            entry_error(
+                "managed_command_spawn_failed",
+                "The configured command has no stderr pipe.",
+            )
+        })?;
+        let write_input = tokio::task::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let write = stdin.write_all(&input_bytes).await;
+            let _ = stdin.shutdown().await;
+            write
+        });
+        let stdout_path2 = stdout_path.clone();
+        let drain_out =
+            tokio::task::spawn(async move { spool_stream(&mut child_stdout, &stdout_path2).await });
+        let stderr_path2 = stderr_path.clone();
+        let drain_err =
+            tokio::task::spawn(async move { spool_stream(&mut child_stderr, &stderr_path2).await });
+
+        let heartbeat_lane = self.clone();
+        let heartbeat_assignment = assignment.clone();
+        let heartbeat_cancel = cancel.clone();
+        let heartbeat = tokio::task::spawn_local(async move {
+            heartbeat_lane
+                .heartbeat(&heartbeat_assignment, &heartbeat_cancel)
+                .await;
+        });
+
+        let mut cancelled = false;
+        let mut termination_failed = false;
+        let status = tokio::select! {
+            status = child.wait() => status,
+            _ = cancel_rx.changed() => {
+                cancelled = true;
+                // Cancellation is terminal only after actual termination
+                // evidence — `terminate` kills the whole descendant tree.
+                match child.terminate().await {
+                    Ok(Some(status)) => Ok(status),
+                    Ok(None) | Err(_) => {
+                        termination_failed = true;
+                        child.wait().await
+                    }
+                }
+            }
+        };
+        heartbeat.abort();
+        let _ = heartbeat.await;
+        let stdin_write = write_input.await.map_err(|e| {
+            entry_error(
+                "managed_command_failed",
+                "The configured command did not complete.",
+            )
+            .caused_by(e)
+        })?;
+        let stdout_bytes = drain_out.await.map_err(|e| {
+            entry_error(
+                "managed_command_failed",
+                "The managed output could not be spooled.",
+            )
+            .caused_by(e)
+        })??;
+        let stderr_bytes = drain_err.await.map_err(|e| {
+            entry_error(
+                "managed_command_failed",
+                "The managed output could not be spooled.",
+            )
+            .caused_by(e)
+        })??;
+
+        let (exit_code, state) = match (cancelled, termination_failed, status) {
+            // Termination could not be proven — the outcome is unknown, not
+            // falsely cancelled.
+            (true, true, _) => (None, ManagedTaskOutcomeState::Unknown),
+            (true, false, _) => (None, ManagedTaskOutcomeState::Cancelled),
+            (false, _, Ok(status)) if status.success() => {
+                // A child that succeeded before consuming its input still
+                // completed — but a failed stdin write to a successful exit
+                // must not be reported as clean input delivery.
+                match stdin_write {
+                    Ok(()) => (status.code(), ManagedTaskOutcomeState::Succeeded),
+                    Err(_) => (status.code(), ManagedTaskOutcomeState::Failed),
+                }
+            }
+            (false, _, Ok(status)) => (status.code(), ManagedTaskOutcomeState::Failed),
+            (false, _, Err(e)) => {
+                return Err(entry_error(
+                    "managed_command_failed",
+                    "The configured command did not complete.",
+                )
+                .caused_by(e));
+            }
+        };
+        let result = loop {
+            let task_id = assignment.task_id.clone();
+            let stdout_path = stdout_path.clone();
+            let stderr_path = stderr_path.clone();
+            #[cfg(test)]
+            let output_hooks = super::test_hooks::get(&self.data_dir, &task_id);
+            let result = self
+                .blocking(move || {
+                    #[cfg(test)]
+                    if output_hooks.is_some_and(|hooks| hooks.command_preview.take()) {
+                        return Err(entry_error(
+                            "managed_output_read_failed",
+                            "The managed output could not be read.",
+                        ));
+                    }
+                    task_result(
+                        &task_id,
+                        &stdout_path,
+                        &stderr_path,
+                        stdout_bytes,
+                        stderr_bytes,
+                        exit_code,
+                    )
+                })
+                .await;
+            match result {
+                Ok(result) => break result,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        self.config.upload_retry_ms(),
+                    ))
+                    .await
+                }
+            }
+        };
+        Ok(ManagedTaskOutcome {
+            task_id: assignment.task_id.clone(),
+            lease_id: assignment.lease_id.clone(),
+            lease_seq: assignment.lease_seq,
+            state,
+            result,
+            error_code: match state {
+                ManagedTaskOutcomeState::Cancelled => Some("managed_task_cancelled".to_string()),
+                ManagedTaskOutcomeState::Failed => Some("managed_command_failed".to_string()),
+                ManagedTaskOutcomeState::Unknown => Some("managed_execution_unknown".to_string()),
+                _ => None,
+            },
+        })
+    }
+
+    /// Agent capability through the neutral `AgentExecutor`/`AgentDirectory`
+    /// contract: explicit profile selection only, closed input, A4AA
+    /// supervision, a live `worker/start` gate at every actual prompt
+    /// boundary and organization-scoped permission waiting.
+    async fn run_agent(
+        &self,
+        assignment: &ManagedTaskAssignment,
+        spec: &ManagedAgentSpec,
+        cancel: &tokio::sync::watch::Sender<bool>,
+    ) -> Result<ManagedTaskOutcome> {
+        super::schema::validate_agent_input(&assignment.input)?;
+        let agents = self.agents.clone().ok_or_else(|| {
+            entry_error(
+                "managed_agent_directory_missing",
+                "No Agent directory is configured on this device.",
+            )
+        })?;
+        let executor: Rc<dyn AgentExecutor> = agents.get(&spec.profile_id).ok_or_else(|| {
+            entry_error(
+                "managed_agent_profile_unpublished",
+                "The managed Agent profile is not selected on this device.",
+            )
+        })?;
+        let input = &assignment.input;
+        let prompt = input["prompt"].as_str().unwrap_or_default().to_string();
+        let model = input
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let effort = input
+            .get("effort")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let mut cancel_rx = cancel.subscribe();
+        if *cancel_rx.borrow() {
+            return Ok(ManagedTaskOutcome {
+                task_id: assignment.task_id.clone(),
+                lease_id: assignment.lease_id.clone(),
+                lease_seq: assignment.lease_seq,
+                state: ManagedTaskOutcomeState::Cancelled,
+                result: Value::Null,
+                error_code: Some("managed_task_cancelled".to_string()),
+            });
+        }
+
+        let heartbeat_lane = self.clone();
+        let heartbeat_assignment = assignment.clone();
+        let heartbeat_cancel = cancel.clone();
+        let heartbeat = tokio::task::spawn_local(async move {
+            heartbeat_lane
+                .heartbeat(&heartbeat_assignment, &heartbeat_cancel)
+                .await;
+        });
+
+        let gate_lane = self.clone();
+        let transport = self.transport.clone();
+        let assignment_c = assignment.clone();
+        let data_dir = self.data_dir.clone();
+        let waiters = self.permission_waiters.clone();
+        let cancel_lane = cancel.clone();
+        let retry_ms = self.config.upload_retry_ms();
+        let (progress_tx, progress_rx) = tokio::sync::watch::channel::<Option<Value>>(None);
+        let progress_lane = {
+            let transport = transport.clone();
+            let progress_assignment = assignment_c.clone();
+            let mut latest_rx = progress_rx;
+            tokio::task::spawn_local(async move {
+                while latest_rx.changed().await.is_ok() {
+                    let projection = latest_rx.borrow_and_update().clone();
+                    let Some(projection) = projection else {
+                        continue;
+                    };
+                    let _ = transport.progress(&progress_assignment, &projection).await;
+                }
+            })
+        };
+        let handlers = ExecutionHandlers {
+            // Every actual prompt boundary re-runs the exact start gate —
+            // revocation during preparation prevents the prompt.
+            before_prompt: {
+                let gate_lane = gate_lane.clone();
+                let assignment = assignment_c.clone();
+                let cancel = cancel_lane.clone();
+                Box::new(move || {
+                    let gate_lane = gate_lane.clone();
+                    let assignment = assignment.clone();
+                    let cancel = cancel.clone();
+                    Box::pin(async move { gate_lane.start_gate(&assignment, &cancel).await })
+                })
+            },
+            on_progress: {
+                // One bounded coalesced lane per task: the callback only
+                // enqueues the latest projection and returns immediately —
+                // a withheld progress reply never blocks the turn, the
+                // result channel or cancellation.
+                let latest_tx = progress_tx.clone();
+                Box::new(move |kind: ExecutionProgressKind, text: String| {
+                    let latest_tx = latest_tx.clone();
+                    Box::pin(async move {
+                        let kind = match kind {
+                            ExecutionProgressKind::State => "state",
+                            ExecutionProgressKind::Message => "message",
+                            ExecutionProgressKind::Tool => "tool",
+                            ExecutionProgressKind::Plan => "plan",
+                        };
+                        // Bounded/coalesced: superseded projections may be
+                        // dropped; the durable final text/outcome is never
+                        // carried by progress.
+                        let _ = latest_tx.send(Some(
+                            json!({ "kind": kind, "text": text_prefix(&text, 4096) }),
+                        ));
+                        Ok(())
+                    })
+                })
+            },
+            request_permission: {
+                let data_dir = data_dir.clone();
+                let waiters = waiters.clone();
+                let assignment = assignment_c.clone();
+                let transport = transport.clone();
+                Box::new(move |prompt: ExecutionPermissionPrompt| {
+                    let data_dir = data_dir.clone();
+                    let waiters = waiters.clone();
+                    let assignment = assignment.clone();
+                    let transport = transport.clone();
+                    let cancel = cancel_lane.clone();
+                    Box::pin(async move {
+                        request_permission_lane(
+                            data_dir, waiters, transport, assignment, prompt, cancel, retry_ms,
+                        )
+                        .await
+                    })
+                })
+            },
+        };
+        let execution = executor.start(&assignment.task_id, &prompt, model, effort, handlers);
+        let mut result_rx = execution.result;
+        let cancel_exec = execution.cancel;
+        // `result` is a one-shot channel — flatten the receive layer so a
+        // dropped sender reports a failed execution, not a cancelled task.
+        let result: Result<crate::agent::execution::ExecutionResult> = tokio::select! {
+            result = &mut result_rx => result.unwrap_or_else(|_| Err(entry_error(
+                "managed_execution_lost",
+                "The managed execution ended without a result.",
+            ))),
+            _ = cancel_rx.changed() => {
+                (cancel_exec)().await;
+                result_rx.await.unwrap_or_else(|_| Err(entry_error(
+                    "managed_execution_lost",
+                    "The managed execution ended without a result.",
+                )))
+            }
+        };
+        heartbeat.abort();
+        let _ = heartbeat.await;
+        progress_lane.abort();
+        let _ = progress_lane.await;
+        // A `cancelled` stop reason only counts with provider cleanup
+        // evidence; a local cancel racing a completed result preserves the
+        // completed result; a failed turn under local cancel is unknown,
+        // never falsely succeeded.
+        let local_cancel = *cancel_rx.borrow();
+        let state = match &result {
+            Ok(result) if result.stop_reason == "cancelled" && result.cleanup_complete => {
+                ManagedTaskOutcomeState::Cancelled
+            }
+            Ok(result) if result.stop_reason == "cancelled" => ManagedTaskOutcomeState::Unknown,
+            Ok(_) => ManagedTaskOutcomeState::Succeeded,
+            Err(_) if local_cancel => ManagedTaskOutcomeState::Unknown,
+            Err(_) => ManagedTaskOutcomeState::Failed,
+        };
+        let (text, stop_reason, execution_error) = match result {
+            Ok(result) => (result.text, result.stop_reason, None),
+            Err(error) => (String::new(), error.code.clone(), Some(error.code)),
+        };
+        let text = std::sync::Arc::new(text);
+        // Full Agent text is spooled privately like command output.
+        let stdout_path = spool_dir(&self.data_dir, &assignment.task_id).join("agent.stdout");
+        loop {
+            let stdout_path = stdout_path.clone();
+            let text = text.clone();
+            #[cfg(test)]
+            let output_hooks = super::test_hooks::get(&self.data_dir, &assignment.task_id);
+            let written = self
+                .blocking(move || {
+                    #[cfg(test)]
+                    if output_hooks.is_some_and(|hooks| hooks.agent_spool_write.take()) {
+                        return Err(entry_error(
+                            "managed_output_write_failed",
+                            "The managed output could not be written.",
+                        ));
+                    }
+                    if let Some(parent) = stdout_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    crate::private_fs::private_write_atomic(&stdout_path, text.as_bytes())
+                })
+                .await;
+            if written.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                self.config.upload_retry_ms(),
+            ))
+            .await;
+        }
+        let bytes = text.len() as u64;
+        let preview = text_prefix(&text, PREVIEW_BYTES).to_string();
+        Ok(ManagedTaskOutcome {
+            task_id: assignment.task_id.clone(),
+            lease_id: assignment.lease_id.clone(),
+            lease_seq: assignment.lease_seq,
+            state,
+            result: json!({
+                "stopReason": stop_reason,
+                "outputRef": format!("task.{}", b64u_encode(assignment.task_id.as_bytes())),
+                "stdout": { "bytes": bytes, "preview": preview, "truncated": bytes > PREVIEW_BYTES as u64 },
+            }),
+            error_code: match state {
+                ManagedTaskOutcomeState::Cancelled => Some("managed_task_cancelled".to_string()),
+                ManagedTaskOutcomeState::Failed => execution_error,
+                ManagedTaskOutcomeState::Unknown => Some("managed_execution_unknown".to_string()),
+                _ => None,
+            },
+        })
+    }
+}
+
+/// Definitive credential/endpoint revocation — never a transient outage.
+fn is_revocation(error: &EntryError) -> bool {
+    error.code.ends_with("credential_invalid") || error.code.ends_with("endpoint_revoked")
+}
+
+/// Transient transport failures preserve the awaiting operation; definitive
+/// server domain codes propagate untouched.
+fn is_transient(error: &EntryError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "managed_transport_unavailable" | "managed_transport_failed" | "managed_response_invalid"
+    )
+}
+
+pub(super) fn validate_permission_reply(
+    permission: &super::wire::ManagedPermissionRecord,
+    assignment: &ManagedTaskAssignment,
+    permission_id: &str,
+    prompt: &Value,
+) -> Result<()> {
+    let valid_state = match (
+        permission.state.as_str(),
+        permission.selected_option_id.as_deref(),
+    ) {
+        ("pending", None) => true,
+        ("resolved", Some(selected)) => prompt
+            .get("options")
+            .and_then(Value::as_array)
+            .is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option.get("optionId").and_then(Value::as_str) == Some(selected))
+            }),
+        _ => false,
+    };
+    if permission.permission_id != permission_id
+        || permission.task_id != assignment.task_id
+        || permission.prompt != *prompt
+        || !valid_state
+    {
+        return Err(entry_error(
+            "managed_permission_invalid",
+            "The managed permission reply does not match the requested prompt and state.",
+        ));
+    }
+    Ok(())
+}
+
+/// Durable resolution for a permission id, if one already landed.
+fn stored_resolution(
+    record: &ManagedJournalRecord,
+    permission_id: &str,
+) -> Option<ExecutionPermissionResolution> {
+    record
+        .resolved_permissions
+        .get(permission_id)
+        .and_then(|value| {
+            value
+                .get("selectedOptionId")
+                .and_then(|v| v.as_str())
+                .map(|id| ExecutionPermissionResolution::Selected {
+                    option_id: id.to_string(),
+                })
+        })
+}
+
+/// Waiter-keyed permission lane: the waiter is registered and the prompt
+/// persisted BEFORE the request leaves, so an early poll resolution fulfils
+/// the registered waiter even while the HTTP reply is withheld. Only
+/// explicit cancellation returns `Cancelled`; persistence/definitive
+/// authority failures propagate as `Err`. Transient failures retry the same
+/// idempotent prompt at the configured retry interval — never Agent replay.
+pub(super) async fn request_permission_lane(
+    data_dir: PathBuf,
+    waiters: PermissionWaiters,
+    transport: ManagedTransport,
+    assignment: ManagedTaskAssignment,
+    prompt: ExecutionPermissionPrompt,
+    cancel: tokio::sync::watch::Sender<bool>,
+    retry_ms: u64,
+) -> Result<ExecutionPermissionResolution> {
+    let dd = data_dir.clone();
+    let tid = assignment.task_id.clone();
+    let permission_id = tokio::task::spawn_blocking(move || journal::next_permission_id(&dd, &tid))
+        .await
+        .map_err(|e| {
+            entry_error("managed_io_failed", "The managed local operation failed.").caused_by(e)
+        })??;
+    let prompt_value = serde_json::to_value(&prompt).map_err(|e| {
+        entry_error(
+            "managed_permission_invalid",
+            "The managed permission prompt is not serializable.",
+        )
+        .caused_by(e)
+    })?;
+    {
+        let dd = data_dir.clone();
+        let tid = assignment.task_id.clone();
+        let pid = permission_id.clone();
+        let pv = prompt_value.clone();
+        tokio::task::spawn_blocking(move || {
+            journal::persist_permission_prompt(&dd, &tid, &pid, &pv)
+        })
+        .await
+        .map_err(|e| {
+            entry_error("managed_io_failed", "The managed local operation failed.").caused_by(e)
+        })??;
+    }
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    waiters.borrow_mut().insert(permission_id.clone(), tx);
+    let _waiter = PermissionWaiter {
+        waiters,
+        permission_id: permission_id.clone(),
+    };
+    let mut cancel_rx = cancel.subscribe();
+    let resolution = loop {
+        if *cancel_rx.borrow() {
+            return Ok(ExecutionPermissionResolution::Cancelled);
+        }
+        // An early resolution may already be durable while a delayed
+        // request is still in flight — fulfil the waiter from the journal.
+        {
+            let dd = data_dir.clone();
+            let tid = assignment.task_id.clone();
+            let pid = permission_id.clone();
+            let stored = tokio::task::spawn_blocking(move || {
+                journal::load_record(&dd, &tid)
+                    .map(|record| record.and_then(|record| stored_resolution(&record, &pid)))
+            })
+            .await
+            .map_err(|e| {
+                entry_error("managed_io_failed", "The managed local operation failed.").caused_by(e)
+            })?;
+            if let Some(resolution) = stored? {
+                break resolution;
+            }
+        }
+        let request = transport.request_permission(&assignment, &permission_id, &prompt_value);
+        tokio::pin!(request);
+        // Select concurrently on the request reply, a registered resolution
+        // waiter and explicit cancellation — a withheld HTTP reply cannot
+        // strand an already-durable resolution.
+        enum Step {
+            Requested(Result<super::wire::ManagedPermissionCreated>),
+            Resolved(ExecutionPermissionResolution),
+            Cancelled,
+        }
+        let step = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|cancelled| *cancelled) => Step::Cancelled,
+            resolution = &mut rx => Step::Resolved(resolution.map_err(permission_waiter_lost)?),
+            response = &mut request => Step::Requested(response),
+        };
+        match step {
+            Step::Cancelled => {
+                return Ok(ExecutionPermissionResolution::Cancelled);
+            }
+            Step::Resolved(resolution) => break resolution,
+            Step::Requested(Err(error)) => {
+                if is_transient(&error) {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(retry_ms),
+                        cancel_rx.wait_for(|cancelled| *cancelled),
+                    )
+                    .await;
+                    continue;
+                }
+                return Err(error);
+            }
+            Step::Requested(Ok(created)) => {
+                // The permission-created DTO must echo this prompt's exact
+                // stable identity — a foreign or mismatched reply is a
+                // definitive failure, not a resolution.
+                let permission = &created.permission;
+                validate_permission_reply(permission, &assignment, &permission_id, &prompt_value)?;
+                // The request landed; now await the organization
+                // resolution — no timeout, no auto-grant.
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                        return Ok(ExecutionPermissionResolution::Cancelled);
+                    }
+                    resolution = &mut rx => break resolution.map_err(permission_waiter_lost)?,
+                }
+            }
+        }
+    };
+    if *cancel_rx.borrow() {
+        return Ok(ExecutionPermissionResolution::Cancelled);
+    }
+    Ok(resolution)
+}
+
+/// Drain a process stream into its private task-owned spool file; returns
+/// the byte count. The file is created private with create_new and never
+/// follows an existing symlink — only the task id names it.
+async fn spool_stream(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    path: &Path,
+) -> Result<u64> {
+    use tokio::io::AsyncWriteExt;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            entry_error(
+                "managed_spool_failed",
+                "The managed output spool cannot be created.",
+            )
+            .caused_by(e)
+        })?;
+    }
+    if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
+        if meta.file_type().is_symlink() {
+            return Err(entry_error(
+                "managed_spool_failed",
+                "The managed output spool path is unsafe.",
+            ));
+        }
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).await.map_err(|e| {
+        entry_error(
+            "managed_spool_failed",
+            "The managed output spool cannot be opened.",
+        )
+        .caused_by(e)
+    })?;
+    let bytes = tokio::io::copy(reader, &mut file).await.map_err(|e| {
+        entry_error(
+            "managed_spool_failed",
+            "The managed output could not be spooled.",
+        )
+        .caused_by(e)
+    })?;
+    file.flush().await.map_err(|e| {
+        entry_error(
+            "managed_spool_failed",
+            "The managed output could not be flushed.",
+        )
+        .caused_by(e)
+    })?;
+    file.sync_all().await.map_err(|e| {
+        entry_error(
+            "managed_spool_failed",
+            "The managed output could not be persisted.",
+        )
+        .caused_by(e)
+    })?;
+    Ok(bytes)
+}
+
+/// Truthful bounded result: private spool retains full raw bytes; the wire
+/// result carries lossy previews, byte counts, truncation flags and an
+/// opaque reference — never host paths.
+pub(super) fn task_result(
+    task_id: &str,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    exit_code: Option<i32>,
+) -> Result<Value> {
+    let (stdout_preview, stdout_lossy, stdout_truncated) = read_preview(stdout_path, stdout_bytes)?;
+    let (stderr_preview, stderr_lossy, stderr_truncated) = read_preview(stderr_path, stderr_bytes)?;
+    Ok(json!({
+        "exitCode": exit_code,
+        "outputRef": format!("task.{}", b64u_encode(task_id.as_bytes())),
+        "stdout": {
+            "bytes": stdout_bytes,
+            "preview": stdout_preview,
+            "truncated": stdout_truncated,
+            "lossy": stdout_lossy,
+        },
+        "stderr": {
+            "bytes": stderr_bytes,
+            "preview": stderr_preview,
+            "truncated": stderr_truncated,
+            "lossy": stderr_lossy,
+        },
+    }))
+}
+
+/// Bounded preview: raw spool bytes are preserved untouched; the RENDERED
+/// UTF-8 output is capped at `PREVIEW_BYTES` after lossy conversion so
+/// expansion of replacement characters cannot exceed the wire budget. The
+/// second flag reports actual lossy conversion — distinct from raw-output
+/// truncation.
+fn read_preview(path: &Path, total_bytes: u64) -> Result<(String, bool, bool)> {
+    let file = match crate::private_fs::open_owned_file(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && total_bytes == 0 => {
+            return Ok((String::new(), false, false));
+        }
+        Err(e) => {
+            return Err(entry_error(
+                "managed_spool_failed",
+                "The managed output could not be read.",
+            )
+            .caused_by(e));
+        }
+    };
+    let actual_bytes = file
+        .metadata()
+        .map_err(|e| {
+            entry_error(
+                "managed_spool_failed",
+                "The managed output could not be inspected.",
+            )
+            .caused_by(e)
+        })?
+        .len();
+    if actual_bytes != total_bytes {
+        return Err(entry_error(
+            "managed_spool_failed",
+            "The managed output size does not match its recorded result.",
+        ));
+    }
+    let read_bytes = total_bytes.min((PREVIEW_BYTES + char::MAX.len_utf8() - 1) as u64);
+    let mut buffer = Vec::with_capacity(read_bytes as usize);
+    file.take(read_bytes)
+        .read_to_end(&mut buffer)
+        .map_err(|e| {
+            entry_error(
+                "managed_spool_failed",
+                "The managed output could not be read.",
+            )
+            .caused_by(e)
+        })?;
+    if buffer.len() as u64 != read_bytes {
+        return Err(entry_error(
+            "managed_spool_failed",
+            "The managed output is not fully available.",
+        ));
+    }
+    let mut preview = String::with_capacity(buffer.len().min(PREVIEW_BYTES));
+    let mut consumed = 0_u64;
+    let mut lossy = false;
+    for chunk in buffer.utf8_chunks() {
+        let prefix = text_prefix(chunk.valid(), PREVIEW_BYTES - preview.len());
+        preview.push_str(prefix);
+        consumed += prefix.len() as u64;
+        if prefix.len() != chunk.valid().len() {
+            return Ok((preview, lossy, true));
+        }
+        if !chunk.invalid().is_empty() {
+            if preview.len() + '\u{fffd}'.len_utf8() > PREVIEW_BYTES {
+                return Ok((preview, lossy, true));
+            }
+            preview.push('\u{fffd}');
+            consumed += chunk.invalid().len() as u64;
+            lossy = true;
+        }
+    }
+    Ok((preview, lossy, consumed < total_bytes))
+}
+
+fn check_assignment_identity(
+    config: &ManagedConfig,
+    targets: &HashMap<String, CapabilityTarget>,
+    assignment: &ManagedTaskAssignment,
+) -> Result<()> {
+    if !assignment.protocol_ok() {
+        return Err(entry_error(
+            "managed_assignment_protocol_invalid",
+            "The managed assignment protocol is not current.",
+        ));
+    }
+    if Some(&assignment.endpoint_id) != config.endpoint_id.as_ref()
+        || Some(&assignment.organization_id) != config.organization_id.as_ref()
+    {
+        return Err(entry_error(
+            "managed_assignment_foreign",
+            "The managed assignment does not belong to this device.",
+        ));
+    }
+    let revision = match targets.get(&assignment.capability_id) {
+        Some(CapabilityTarget::Command(target)) => target.0.revision,
+        Some(CapabilityTarget::Agent(spec)) => spec.revision,
+        None => {
+            return Err(entry_error(
+                "managed_capability_unpublished",
+                "The managed capability is not enabled on this device.",
+            ));
+        }
+    };
+    if revision != assignment.capability_revision {
+        return Err(entry_error(
+            "managed_capability_revision_mismatch",
+            "The managed capability revision is not current.",
+        ));
+    }
+    Ok(())
+}
+
+fn spool_dir(data_dir: &Path, task_id: &str) -> PathBuf {
+    super::config::managed_dir(data_dir)
+        .join("spool")
+        .join(b64u_encode(task_id.as_bytes()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedOutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedOutputChunk {
+    pub offset: u64,
+    pub next_offset: u64,
+    pub total_bytes: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// Bounded byte access to the private task-owned spool by task id and
+/// stream only — no arbitrary caller paths, no unbounded reads.
+pub fn read_task_output(
+    data_dir: &Path,
+    task_id: &str,
+    stream: ManagedOutputStream,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<ManagedOutputChunk> {
+    if !(1..=65_536).contains(&max_bytes) {
+        return Err(entry_error(
+            "managed_output_range_invalid",
+            "The managed output chunk size is out of range.",
+        ));
+    }
+    // The task must belong to this device's journal — output is never
+    // addressable by name alone.
+    if journal::load_record(data_dir, task_id)?.is_none() {
+        return Err(entry_error(
+            "managed_task_unknown",
+            "The managed task does not exist on this device.",
+        ));
+    }
+    let dir = spool_dir(data_dir, task_id);
+    let name = match (stream, dir.join("agent.stdout").exists()) {
+        (ManagedOutputStream::Stdout, true) => "agent.stdout",
+        (ManagedOutputStream::Stdout, false) => "stdout",
+        (ManagedOutputStream::Stderr, _) => "stderr",
+    };
+    let path = dir.join(name);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A missing spool at offset > 0 is a range error (total 0), not
+            // an impossible successful empty chunk.
+            if offset > 0 {
+                return Err(entry_error(
+                    "managed_output_range_invalid",
+                    "The managed output offset is out of range.",
+                ));
+            }
+            return Ok(ManagedOutputChunk {
+                offset,
+                next_offset: offset,
+                total_bytes: 0,
+                bytes: Vec::new(),
+            });
+        }
+        Err(e) => {
+            return Err(entry_error(
+                "managed_spool_failed",
+                "The managed output could not be read.",
+            )
+            .caused_by(e));
+        }
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(entry_error(
+            "managed_spool_failed",
+            "The managed output spool path is unsafe.",
+        ));
+    }
+    let total = meta.len();
+    if offset > total {
+        return Err(entry_error(
+            "managed_output_range_invalid",
+            "The managed output offset is out of range.",
+        ));
+    }
+    let file = crate::private_fs::open_owned_file(&path).map_err(|e| {
+        entry_error(
+            "managed_spool_failed",
+            "The managed output could not be read.",
+        )
+        .caused_by(e)
+    })?;
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::io::BufReader::new(file);
+    file.seek(SeekFrom::Start(offset)).map_err(|e| {
+        entry_error(
+            "managed_spool_failed",
+            "The managed output could not be read.",
+        )
+        .caused_by(e)
+    })?;
+    let want = max_bytes.min((total - offset) as usize);
+    let mut bytes = vec![0u8; want];
+    file.read_exact(&mut bytes).map_err(|e| {
+        entry_error(
+            "managed_spool_failed",
+            "The managed output could not be read.",
+        )
+        .caused_by(e)
+    })?;
+    let read = bytes.len();
+    Ok(ManagedOutputChunk {
+        offset,
+        next_offset: offset + read as u64,
+        total_bytes: total,
+        bytes,
+    })
+}
+
+pub struct ManagedRuntime {
+    data_dir: PathBuf,
+    config: ManagedConfig,
+    transport: ManagedTransport,
+    agents: Option<Rc<dyn AgentDirectory>>,
+    permission_waiters: PermissionWaiters,
+    uploader: Rc<Uploader>,
+    stop: Arc<AtomicBool>,
+    /// Kernel-held exclusive ownership of this managed data root — no
+    /// second runtime can ever own the same state, and the lock is
+    /// released by the kernel on process death.
+    owner: Arc<crate::custody::KernelFileLock>,
+}
+
+impl ManagedRuntime {
+    pub fn new(data_dir: &Path, config: ManagedConfig, credential: &str) -> Result<Self> {
+        super::config::ensure_managed_root(data_dir)?;
+        let owner = crate::custody::KernelFileLock::try_acquire(
+            &super::config::managed_dir(data_dir),
+            "runtime.owner.lock",
+        )?
+        .ok_or_else(|| {
+            entry_error(
+                "managed_runtime_busy",
+                "Another managed runtime already owns this device state.",
+            )
+        })?;
+        let transport = ManagedTransport::new(
+            &config.server_origin,
+            Some(credential),
+            config.private_ca_pem.as_deref(),
+        )?;
+        Self::assemble(data_dir, config, transport, owner)
+    }
+
+    /// Development constructor for literal loopback origins only — callers
+    /// must have proven the explicit development flag.
+    pub fn new_development(
+        data_dir: &Path,
+        config: ManagedConfig,
+        credential: &str,
+    ) -> Result<Self> {
+        super::config::ensure_managed_root(data_dir)?;
+        let owner = crate::custody::KernelFileLock::try_acquire(
+            &super::config::managed_dir(data_dir),
+            "runtime.owner.lock",
+        )?
+        .ok_or_else(|| {
+            entry_error(
+                "managed_runtime_busy",
+                "Another managed runtime already owns this device state.",
+            )
+        })?;
+        let transport = ManagedTransport::new_development(
+            &config.server_origin,
+            Some(credential),
+            config.private_ca_pem.as_deref(),
+        )?;
+        Self::assemble(data_dir, config, transport, owner)
+    }
+
+    fn assemble(
+        data_dir: &Path,
+        config: ManagedConfig,
+        transport: ManagedTransport,
+        owner: crate::custody::KernelFileLock,
+    ) -> Result<Self> {
+        // Configuration must be internally consistent before ownership is
+        // exercised — construction fails closed.
+        super::config::validate_config(&config)?;
+        if !config.configured() {
+            return Err(entry_error(
+                "managed_not_enrolled",
+                "The managed device must be enrolled before starting execution.",
+            ));
+        }
+        let uploader = Rc::new(Uploader::new(
+            data_dir.to_path_buf(),
+            config.clone(),
+            transport.clone(),
+        ));
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            config,
+            transport,
+            agents: None,
+            permission_waiters: Rc::new(RefCell::new(HashMap::new())),
+            uploader,
+            stop: Arc::new(AtomicBool::new(false)),
+            owner: Arc::new(owner),
+        })
+    }
+
+    pub fn with_agent_directory(mut self, agents: Rc<dyn AgentDirectory>) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    pub fn stop_handle(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    fn lane(&self, targets: Rc<HashMap<String, CapabilityTarget>>) -> Lane {
+        Lane {
+            data_dir: self.data_dir.clone(),
+            config: self.config.clone(),
+            transport: self.transport.clone(),
+            agents: self.agents.clone(),
+            permission_waiters: self.permission_waiters.clone(),
+            uploader: self.uploader.clone(),
+            targets,
+        }
+    }
+
+    /// Execute one claimed assignment end to end on its own `LocalSet`;
+    /// the same single `Uploader` carries the outcome afterwards.
+    #[cfg(test)]
+    pub async fn execute_assignment(&self, assignment: &ManagedTaskAssignment) -> Result<()> {
+        let (cancel, _rx) = tokio::sync::watch::channel(false);
+        self.execute_assignment_with_cancel(assignment, &cancel)
+            .await
+    }
+
+    #[cfg(test)]
+    pub async fn execute_assignment_with_cancel(
+        &self,
+        assignment: &ManagedTaskAssignment,
+        cancel: &tokio::sync::watch::Sender<bool>,
+    ) -> Result<()> {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let targets = Rc::new(capability_targets(&self.config)?);
+                self.lane(targets)
+                    .execute_assignment(assignment, cancel)
+                    .await
+            })
+            .await?;
+        // Same single uploader, driven to settlement for the test path —
+        // the durable outcome survives every failed ACK attempt.
+        while !self.uploader.pending.borrow().is_empty() {
+            self.uploader.drain_once().await;
+            if !self.uploader.pending.borrow().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    self.config.upload_retry_ms(),
+                ))
+                .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Continuous poll/control lane. `LocalSet` keeps Agent executors
+    /// single-threaded; per-assignment lanes never block polling.
+    pub async fn run(&self) -> Result<()> {
+        let local = tokio::task::LocalSet::new();
+        local.run_until(self.run_inner()).await
+    }
+
+    async fn run_inner(&self) -> Result<()> {
+        self.transport
+            .publish_catalog(&published_capabilities(&self.config))
+            .await?;
+
+        let live: Rc<RefCell<HashMap<String, LiveTask>>> = Rc::new(RefCell::new(HashMap::new()));
+        let mut settling: HashMap<(String, String, u64), ControlSettlement> = HashMap::new();
+        let targets: Rc<HashMap<String, CapabilityTarget>> =
+            Rc::new(capability_targets(&self.config)?);
+        let lane = self.lane(targets.clone());
+
+        // Startup reconciliation: launched-before-stop records settle as
+        // unknown and accepted-but-never-launched records settle as
+        // failed — in both cases without any effect replay. The uploader
+        // snapshot is the single owner of outcome retries.
+        for record in journal::unresolved_records(&self.data_dir)? {
+            let (state, error_code) = match record.state.as_str() {
+                "launched" => (
+                    ManagedTaskOutcomeState::Unknown,
+                    "managed_execution_unknown",
+                ),
+                _ => (ManagedTaskOutcomeState::Failed, "managed_execution_failed"),
+            };
+            let outcome = ManagedTaskOutcome {
+                task_id: record.task_id.clone(),
+                lease_id: record.lease_id.clone(),
+                lease_seq: record.lease_seq,
+                state,
+                result: Value::Null,
+                error_code: Some(error_code.to_string()),
+            };
+            let data_dir = self.data_dir.clone();
+            let task_id = record.task_id.clone();
+            lane.blocking(move || journal::record_outcome(&data_dir, &task_id, outcome))
+                .await?;
+            self.uploader.notify(&record.task_id);
+        }
+        self.uploader.bootstrap()?;
+
+        // The single uploader lane — independent of poll/control; a stalled
+        // upload never blocks heartbeats, polls or cancellations.
+        let uploader_task = {
+            let uploader = self.uploader.clone();
+            let stop = self.stop.clone();
+            tokio::task::spawn_local(async move {
+                // One more drain after stop may still land; failures stay
+                // durably pending for the next run — never retried forever.
+                let mut drained_after_stop = false;
+                loop {
+                    uploader.drain_once().await;
+                    if stop.load(Ordering::SeqCst) {
+                        if uploader.pending.borrow().is_empty() || drained_after_stop {
+                            break;
+                        }
+                        drained_after_stop = true;
+                    }
+                    tokio::select! {
+                        _ = uploader.wake.notified() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(
+                            uploader.config.upload_retry_ms(),
+                        )) => {}
+                    }
+                }
+            })
+        };
+
+        // Admission stays open until stop; after stop, control-only
+        // polling continues while live work — including permission
+        // waiters — drains. A storage failure pauses admission without
+        // propagating out of healthy work.
+        loop {
+            // Observe finished lanes — a panicked/aborted task whose record
+            // is launched-but-unresolved settles as durable unknown.
+            let finished: Vec<String> = live
+                .borrow()
+                .iter()
+                .filter(|(_, task)| task.handle.is_finished())
+                .map(|(id, _)| id.clone())
+                .collect();
+            for task_id in finished {
+                let Some(mut task) = live.borrow_mut().remove(&task_id) else {
+                    continue;
+                };
+                let failure = match task.handle.await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => error,
+                    Err(_) => entry_error(
+                        "managed_execution_failed",
+                        "The managed execution was interrupted.",
+                    ),
+                };
+                let failure = task.settlement_error.get_or_insert(failure).clone();
+                let task_lane = lane.clone();
+                let assignment = task.assignment.clone();
+                let owner = self.owner.clone();
+                task.handle = tokio::task::spawn_local(async move {
+                    let _owner = owner;
+                    task_lane.reconcile_failure(&assignment, &failure).await
+                });
+                live.borrow_mut().insert(task_id, task);
+            }
+
+            // Observe finished control settlements — a completed settle is
+            // removed; a failed or panicked handle respawns the same
+            // control so the cancellation is never silently dropped.
+            let finished_controls: Vec<(String, String, u64)> = settling
+                .iter()
+                .filter(|(_, settlement)| settlement.handle.is_finished())
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in finished_controls {
+                let Some(mut settlement) = settling.remove(&key) else {
+                    continue;
+                };
+                match settlement.handle.await {
+                    Ok(Ok(true)) => self.uploader.notify(&settlement.control.task_id),
+                    Ok(Ok(false)) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        let task_lane = lane.clone();
+                        let control = settlement.control.clone();
+                        let owner = self.owner.clone();
+                        settlement.handle = tokio::task::spawn_local(async move {
+                            let _owner = owner;
+                            task_lane.settle_cancelled_control(&control).await
+                        });
+                        settling.insert(key, settlement);
+                    }
+                }
+            }
+
+            let admission_open = !self.stop.load(Ordering::SeqCst);
+            if !admission_open && live.borrow().is_empty() && settling.is_empty() {
+                break;
+            }
+            let admission_open = admission_open
+                && settling.is_empty()
+                && !live
+                    .borrow()
+                    .values()
+                    .any(|task| task.settlement_error.is_some());
+            let live_count = live.borrow().len();
+            let capacity = self.config.concurrency();
+            let data_dir = self.data_dir.clone();
+            // A pending-ACK read failure pauses admission and keeps
+            // control-only polling — it is never propagated out of live work.
+            let (batch_size, acks) = match lane
+                .blocking(move || journal::pending_ack_batch(&data_dir))
+                .await
+            {
+                Ok(acks) => {
+                    let batch_size = if !admission_open || live_count >= capacity {
+                        0
+                    } else {
+                        (capacity - live_count) as u32
+                    };
+                    (batch_size, acks)
+                }
+                Err(_) => (0, Vec::new()),
+            };
+            let request = ManagedPollRequest {
+                batch_size,
+                wait_ms: self.config.poll_wait_ms(),
+                lease_timeout_ms: 60_000,
+                acknowledged_permission_ids: acks.clone(),
+            };
+            let poll = match self.transport.poll(&request).await {
+                Ok(poll) => poll,
+                Err(error) => {
+                    if is_revocation(&error) {
+                        // Definitive revocation is not a transient outage:
+                        // admission closes and live execution is explicitly
+                        // cancelled.
+                        self.stop.store(true, Ordering::SeqCst);
+                        for task in live.borrow().values() {
+                            task.cancel.send_replace(true);
+                        }
+                        continue;
+                    }
+                    // Transport interruption is not task state: durable work
+                    // keeps running and the loop retries after a bounded
+                    // backoff.
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        self.config.upload_retry_ms(),
+                    ))
+                    .await;
+                    continue;
+                }
+            };
+            if poll.protocol != super::wire::MANAGED_ENDPOINT_PROTOCOL {
+                // A foreign/malformed poll response applies no effects and
+                // does not clear the pending ACK batch.
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    self.config.upload_retry_ms(),
+                ))
+                .await;
+                continue;
+            }
+            // The sent ACK batch clears only on a successful response.
+            if !acks.is_empty() {
+                let data_dir = self.data_dir.clone();
+                let sent = acks.clone();
+                let _ = lane
+                    .blocking(move || journal::clear_acks(&data_dir, &sent))
+                    .await;
+            }
+
+            // Durably apply permission resolutions before acknowledging;
+            // the server repeats unacknowledged resolutions.
+            for resolution in &poll.permission_resolutions {
+                let data_dir = self.data_dir.clone();
+                let task_id = resolution.task_id.clone();
+                let permission_id = resolution.permission_id.clone();
+                let value = resolution.resolution.clone();
+                let lease_id = resolution.lease_id.clone();
+                let lease_seq = resolution.lease_seq;
+                let applied = lane
+                    .blocking(move || {
+                        // The resolution must bind the exact recorded
+                        // task/lease and the stored prompt/options — a
+                        // foreign or stale lease is rejected outright.
+                        let record =
+                            journal::load_record(&data_dir, &task_id)?.ok_or_else(|| {
+                                entry_error(
+                                    "managed_permission_foreign",
+                                    "The managed permission resolution is not for this device.",
+                                )
+                            })?;
+                        if record.lease_id != lease_id || record.lease_seq != lease_seq {
+                            return Err(entry_error(
+                                "managed_permission_foreign",
+                                "The managed permission resolution is not for this lease.",
+                            ));
+                        }
+                        let prompt =
+                            record
+                                .permission_prompts
+                                .get(&permission_id)
+                                .ok_or_else(|| {
+                                    entry_error(
+                                "managed_permission_foreign",
+                                "The managed permission resolution is not for a pending prompt.",
+                            )
+                                })?;
+                        // The selected option must be an exact stored
+                        // opaque option id — no trimming, no coercion.
+                        let selected = value
+                            .get("selectedOptionId")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                entry_error(
+                                    "managed_permission_invalid",
+                                    "The managed permission resolution selects no option.",
+                                )
+                            })?;
+                        let valid = prompt
+                            .get("options")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|options| {
+                                options.iter().any(|option| {
+                                    option.get("optionId").and_then(|v| v.as_str())
+                                        == Some(selected)
+                                })
+                            });
+                        if !valid {
+                            return Err(entry_error(
+                                "managed_permission_invalid",
+                                "The managed permission resolution selects an unknown option.",
+                            ));
+                        }
+                        journal::record_permission_resolution(
+                            &data_dir,
+                            &task_id,
+                            &permission_id,
+                            &value,
+                        )
+                    })
+                    .await;
+                if applied.is_ok() {
+                    if let Some(waiter) = self
+                        .permission_waiters
+                        .borrow_mut()
+                        .remove(&resolution.permission_id)
+                    {
+                        let selected = resolution
+                            .resolution
+                            .get("selectedOptionId")
+                            .and_then(|v| v.as_str())
+                            .map(|id| ExecutionPermissionResolution::Selected {
+                                option_id: id.to_string(),
+                            })
+                            .unwrap_or(ExecutionPermissionResolution::Cancelled);
+                        let _ = waiter.send(selected);
+                    }
+                }
+            }
+
+            for control in &poll.controls {
+                if control.kind != "cancel" {
+                    continue;
+                }
+                let live_cancel = live
+                    .borrow()
+                    .get(&control.task_id)
+                    .filter(|task| {
+                        live_matches(task, &control.task_id, &control.lease_id, control.lease_seq)
+                    })
+                    .map(|task| task.cancel.clone());
+                match live_cancel {
+                    // send_replace persists the value even before any
+                    // receiver subscribes.
+                    Some(cancel) => {
+                        cancel.send_replace(true);
+                        #[cfg(test)]
+                        if let Some(hooks) =
+                            super::test_hooks::get(&self.data_dir, &control.task_id)
+                        {
+                            hooks.cancel_seen.notify();
+                        }
+                    }
+                    None => {
+                        let key = (
+                            control.task_id.clone(),
+                            control.lease_id.clone(),
+                            control.lease_seq,
+                        );
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            settling.entry(key)
+                        {
+                            let handle = self.spawn_control_settlement(&lane, control);
+                            entry.insert(ControlSettlement {
+                                control: control.clone(),
+                                handle,
+                            });
+                        }
+                    }
+                }
+            }
+
+            for assignment in &poll.assignments {
+                if !admission_open {
+                    break;
+                }
+                if live.borrow().contains_key(&assignment.task_id)
+                    || live.borrow().len() >= capacity
+                    || check_assignment_identity(&self.config, &targets, assignment).is_err()
+                {
+                    continue;
+                }
+                // A cancel control delivered in the same poll as the
+                // assignment still applies: the channel starts cancelled so
+                // the task is journaled and settled — never started.
+                let (cancel, _rx) =
+                    tokio::sync::watch::channel(poll.controls.iter().any(|control| {
+                        control.kind == "cancel"
+                            && control.task_id == assignment.task_id
+                            && control.lease_id == assignment.lease_id
+                            && control.lease_seq == assignment.lease_seq
+                    }));
+                let task_lane = lane.clone();
+                let task_assignment = assignment.clone();
+                let task_id = assignment.task_id.clone();
+                let lane_cancel = cancel.clone();
+                let owner = self.owner.clone();
+                let handle = tokio::task::spawn_local(async move {
+                    let _owner = owner;
+                    task_lane
+                        .execute_assignment(&task_assignment, &lane_cancel)
+                        .await
+                });
+                live.borrow_mut().insert(
+                    task_id,
+                    LiveTask {
+                        assignment: assignment.clone(),
+                        cancel,
+                        handle,
+                        settlement_error: None,
+                    },
+                );
+            }
+        }
+
+        // Graceful stop: admission is closed; live work drains into durable
+        // outcomes before this service returns — the LocalSet is never
+        // dropped on top of healthy tasks.
+        // The owned uploader lane is joined, not abandoned: a withheld
+        // reply is aborted and still-unacknowledged outcomes stay durable
+        // pending — recovered on the next run, never discarded.
+        uploader_task.abort();
+        let _ = uploader_task.await;
+        Ok(())
+    }
+
+    /// Independent settlement lane for a cancel control on a non-live
+    /// task — a stalled poll or an early stop never drops the control.
+    fn spawn_control_settlement(
+        &self,
+        lane: &Lane,
+        control: &ManagedPollControl,
+    ) -> tokio::task::JoinHandle<Result<bool>> {
+        let task_lane = lane.clone();
+        let control = control.clone();
+        let owner = self.owner.clone();
+        tokio::task::spawn_local(async move {
+            let _owner = owner;
+            task_lane.settle_cancelled_control(&control).await
+        })
+    }
+}

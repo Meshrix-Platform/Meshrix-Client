@@ -14,11 +14,11 @@ entrypoint from that directory:
 ```
 
 For the GUI, run `./bin/meshrix-entry-gui` to open the desktop application. For the
-CLI/TUI, pass a CLI command or run `./bin/meshrix-entry tui`. The archive does not
+CLI, run `./bin/meshrix-entry managed status` or another `managed` subcommand. The archive does not
 install system packages, modify user configuration or include enrolled-agent
 state, credentials, journals or local build caches.
 
-The CLI/TUI archive targets musl. Verify static linkage from the matching
+The CLI archive targets musl. Verify static linkage from the matching
 artifact report rather than inferring it from the target name. The GUI archive
 targets GNU and needs a host X11 or Wayland display stack plus compatible
 graphics drivers. The display server, compositor and graphics drivers are

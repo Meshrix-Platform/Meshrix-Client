@@ -6,7 +6,7 @@
 //! independent lanes — a disconnected poll never cancels local work and an
 //! HTTP idle response is not a business-task timeout.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -29,10 +29,67 @@ use super::schema::{compile_managed_schema, CompiledManagedSchema};
 use super::transport::ManagedTransport;
 use super::wire::{
     ManagedCapability, ManagedCapabilityKind, ManagedCompletionResponse, ManagedPollControl,
-    ManagedPollRequest, ManagedTaskAssignment, ManagedTaskOutcome, ManagedTaskOutcomeState,
+    ManagedPollRequest, ManagedTaskAssignment, ManagedTaskEvent, ManagedTaskOutcome,
+    ManagedTaskOutcomeState, ManagedWorkspace,
 };
 
 const PREVIEW_BYTES: usize = 16 * 1024;
+
+/// RFC 3339 UTC timestamp — no external time dependency.
+fn iso8601_utc(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// One timeline event under the task's device-owned sequence — every
+/// `worker.event` call also renews the server-side lease.
+pub(super) fn task_event(seq: &Cell<u64>, kind: &str, payload: Value) -> ManagedTaskEvent {
+    seq.set(seq.get() + 1);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ManagedTaskEvent {
+        seq: seq.get(),
+        kind: kind.to_string(),
+        at: iso8601_utc(secs),
+        payload,
+    }
+}
+
+/// Resolve the member-referenced logical workspace to its configured local
+/// path — paths never cross the wire.
+pub(super) fn workspace_dir(
+    config: &ManagedConfig,
+    assignment: &ManagedTaskAssignment,
+) -> Result<Option<PathBuf>> {
+    let Some(id) = &assignment.workspace_id else {
+        return Ok(None);
+    };
+    config
+        .workspaces
+        .iter()
+        .find(|workspace| &workspace.workspace_id == id)
+        .map(|workspace| Some(PathBuf::from(&workspace.path)))
+        .ok_or_else(|| {
+            entry_error(
+                "managed_workspace_unavailable",
+                "The referenced workspace is not declared on this device.",
+            )
+        })
+}
 
 enum CapabilityTarget {
     Command(Box<(ManagedCommandSpec, CompiledManagedSchema)>),
@@ -88,6 +145,20 @@ pub fn published_capabilities(config: &ManagedConfig) -> Vec<ManagedCapability> 
         }
     }
     capabilities
+}
+
+/// Public workspace declarations — the local `path` binding is stripped;
+/// only ids, labels and hints ever leave the device.
+pub fn published_workspaces(config: &ManagedConfig) -> Vec<ManagedWorkspace> {
+    config
+        .workspaces
+        .iter()
+        .map(|workspace| ManagedWorkspace {
+            workspace_id: workspace.workspace_id.clone(),
+            label: workspace.label.clone(),
+            hint: workspace.hint.clone(),
+        })
+        .collect()
 }
 
 /// UTF-8-safe byte bound — never slice a string at a non-char boundary.
@@ -641,6 +712,7 @@ impl Lane {
         &self,
         assignment: &ManagedTaskAssignment,
         cancel: &tokio::sync::watch::Sender<bool>,
+        seq: &Rc<Cell<u64>>,
     ) {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_millis(self.config.heartbeat_ms()));
@@ -651,9 +723,11 @@ impl Lane {
                     if *cancel_rx.borrow() {
                         break;
                     }
+                    // The timeline call is the lease keepalive — every
+                    // worker.event renews the server-side lease binding.
                     let _ = self
                         .transport
-                        .progress(assignment, &json!({ "kind": "heartbeat" }))
+                        .events(assignment, &[task_event(seq, "agent.heartbeat", json!({}))])
                         .await;
                 }
                 _ = cancel_rx.changed() => break,
@@ -713,11 +787,14 @@ impl Lane {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        // `None` resolves to the task-owned private workspace — never the
-        // ambient process cwd.
-        match &spec.working_dir {
-            Some(cwd) => command.current_dir(cwd),
-            None => command.current_dir(&spool_dir),
+        // A referenced `workspaceId` selects the declared workspace over
+        // the configured working directory; `None` resolves to the
+        // task-owned private workspace — never the ambient process cwd.
+        let workspace = workspace_dir(&self.config, assignment)?;
+        match (&workspace, &spec.working_dir) {
+            (Some(path), _) => command.current_dir(path),
+            (None, Some(cwd)) => command.current_dir(cwd),
+            (None, None) => command.current_dir(&spool_dir),
         };
         // A cancellation racing in after spool preparation but before the
         // spawn prevents the effect entirely — the child never starts.
@@ -781,12 +858,14 @@ impl Lane {
         let drain_err =
             tokio::task::spawn(async move { spool_stream(&mut child_stderr, &stderr_path2).await });
 
+        let event_seq = Rc::new(Cell::new(0u64));
         let heartbeat_lane = self.clone();
         let heartbeat_assignment = assignment.clone();
         let heartbeat_cancel = cancel.clone();
+        let heartbeat_seq = event_seq.clone();
         let heartbeat = tokio::task::spawn_local(async move {
             heartbeat_lane
-                .heartbeat(&heartbeat_assignment, &heartbeat_cancel)
+                .heartbeat(&heartbeat_assignment, &heartbeat_cancel, &heartbeat_seq)
                 .await;
         });
 
@@ -915,6 +994,9 @@ impl Lane {
         cancel: &tokio::sync::watch::Sender<bool>,
     ) -> Result<ManagedTaskOutcome> {
         super::schema::validate_agent_input(&assignment.input)?;
+        // The referenced workspace must be declared on this device — the
+        // AwP profile owns the concrete execution directory.
+        let _workspace = workspace_dir(&self.config, assignment)?;
         let agents = self.agents.clone().ok_or_else(|| {
             entry_error(
                 "managed_agent_directory_missing",
@@ -950,12 +1032,14 @@ impl Lane {
             });
         }
 
+        let event_seq = Rc::new(Cell::new(0u64));
         let heartbeat_lane = self.clone();
         let heartbeat_assignment = assignment.clone();
         let heartbeat_cancel = cancel.clone();
+        let heartbeat_seq = event_seq.clone();
         let heartbeat = tokio::task::spawn_local(async move {
             heartbeat_lane
-                .heartbeat(&heartbeat_assignment, &heartbeat_cancel)
+                .heartbeat(&heartbeat_assignment, &heartbeat_cancel, &heartbeat_seq)
                 .await;
         });
 
@@ -966,18 +1050,25 @@ impl Lane {
         let waiters = self.permission_waiters.clone();
         let cancel_lane = cancel.clone();
         let retry_ms = self.config.upload_retry_ms();
-        let (progress_tx, progress_rx) = tokio::sync::watch::channel::<Option<Value>>(None);
+        let (progress_tx, progress_rx) =
+            tokio::sync::watch::channel::<Option<(String, Value)>>(None);
         let progress_lane = {
             let transport = transport.clone();
             let progress_assignment = assignment_c.clone();
+            let progress_seq = event_seq.clone();
             let mut latest_rx = progress_rx;
             tokio::task::spawn_local(async move {
                 while latest_rx.changed().await.is_ok() {
                     let projection = latest_rx.borrow_and_update().clone();
-                    let Some(projection) = projection else {
+                    let Some((kind, payload)) = projection else {
                         continue;
                     };
-                    let _ = transport.progress(&progress_assignment, &projection).await;
+                    let _ = transport
+                        .events(
+                            &progress_assignment,
+                            &[task_event(&progress_seq, &kind, payload)],
+                        )
+                        .await;
                 }
             })
         };
@@ -1012,10 +1103,11 @@ impl Lane {
                         };
                         // Bounded/coalesced: superseded projections may be
                         // dropped; the durable final text/outcome is never
-                        // carried by progress.
-                        let _ = latest_tx.send(Some(
-                            json!({ "kind": kind, "text": text_prefix(&text, 4096) }),
-                        ));
+                        // carried by the event timeline.
+                        let _ = latest_tx.send(Some((
+                            format!("agent.{kind}"),
+                            json!({ "text": text_prefix(&text, 4096) }),
+                        )));
                         Ok(())
                     })
                 })
@@ -1815,7 +1907,10 @@ impl ManagedRuntime {
 
     async fn run_inner(&self) -> Result<()> {
         self.transport
-            .publish_catalog(&published_capabilities(&self.config))
+            .publish_catalog(
+                &published_capabilities(&self.config),
+                &published_workspaces(&self.config),
+            )
             .await?;
 
         let live: Rc<RefCell<HashMap<String, LiveTask>>> = Rc::new(RefCell::new(HashMap::new()));

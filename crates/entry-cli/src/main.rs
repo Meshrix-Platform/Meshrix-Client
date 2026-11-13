@@ -223,6 +223,7 @@ mod managed_ops {
                     tenant_id: None,
                     commands: vec![],
                     agent_profiles: vec![],
+                    workspaces: vec![],
                     concurrency: None,
                     poll_wait_ms: None,
                     heartbeat_ms: None,

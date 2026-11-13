@@ -17,14 +17,16 @@ use crate::custody::{CustodyOptions, CustodyPreference, FileCustodyConfig};
 
 use super::config::{
     device_credential, load_managed_config, managed_dir, save_managed_config, set_server_origin,
-    validate_origin, ManagedAgentSpec, ManagedCommandSpec, ManagedConfig, MANAGED_CONFIG_SCHEMA,
+    validate_origin, ManagedAgentSpec, ManagedCommandSpec, ManagedConfig, ManagedWorkspaceSpec,
+    MANAGED_CONFIG_SCHEMA,
 };
 use super::journal::{
     accept, launched_unknowns, load_record, mark_launched, pending_uploads, record_outcome,
     restart_state,
 };
 use super::runtime::{
-    published_capabilities, read_task_output, ManagedOutputStream, ManagedRuntime,
+    published_capabilities, published_workspaces, read_task_output, task_event, workspace_dir,
+    ManagedOutputStream, ManagedRuntime,
 };
 use super::wire::*;
 
@@ -140,6 +142,7 @@ fn config_at(_dir: &std::path::Path, origin: &str) -> ManagedConfig {
         tenant_id: Some("ten_0000000001".to_string()),
         commands: vec![],
         agent_profiles: vec![],
+        workspaces: vec![],
         concurrency: Some(2),
         poll_wait_ms: Some(15),
         heartbeat_ms: Some(25),
@@ -170,6 +173,7 @@ fn assignment(input: Value) -> ManagedTaskAssignment {
         organization_id: "org_0000000001".to_string(),
         capability_id: "cap.child".to_string(),
         capability_revision: 1,
+        workspace_id: None,
         input,
         lease_id: "lease_00000000000000000001".to_string(),
         lease_seq: 1,
@@ -309,7 +313,7 @@ fn ack_view(body: &Value, capability_id: &str) -> Value {
             "workItemId": "wi_0000000001",
             "state": body["state"],
             "cancelRequested": false,
-            "progress": null,
+            "workspaceId": "",
             "result": body["result"],
             "errorCode": body["errorCode"].as_str().unwrap_or(""),
             "createdAtMs": 1,
@@ -400,7 +404,7 @@ async fn managed_e2e_enroll_poll_start_execute_complete() {
                 )
             }
             "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-            "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+            "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
             "/api/endpoints/worker/complete" => {
                 completed_h.lock().unwrap().push(_body.clone());
                 (200, ack_view(_body, "cap.child"))
@@ -655,7 +659,7 @@ async fn managed_heartbeat_runs_during_long_work() {
             (200, poll_body(json!(assignments), json!([]), json!([])))
         }
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => {
+        "/api/endpoints/worker/event" => {
             progress_h.lock().unwrap().push(body.clone());
             (200, json!({"ok": true}))
         }
@@ -1033,7 +1037,7 @@ async fn managed_durability_agent_spool_failure_keeps_completed_text() {
     hooks.agent_spool_write.fail_next(1);
     let server = FakeServer::start(Arc::new(|path, body| match path {
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => (200, ack_view(body, "cap.agent")),
         _ => (404, json!({})),
     }));
@@ -1092,7 +1096,7 @@ async fn managed_durability_command_preview_failure_keeps_completed_outcome() {
     hooks.command_preview.fail_next(1);
     let server = FakeServer::start(Arc::new(|path, body| match path {
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => (200, ack_view(body, "cap.child")),
         _ => (404, json!({})),
     }));
@@ -1188,7 +1192,7 @@ async fn managed_start_gate_observes_cancel_during_before_prompt_reply() {
             }
             (200, start_ok("task_00000000000000000001"))
         }
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => (200, ack_view(body, "cap.agent")),
         _ => (404, json!({})),
     }));
@@ -1582,7 +1586,7 @@ async fn managed_permission_poll_rejects_foreign_option_and_lease() {
     let observed_h = observed.clone();
     let completed_h = completed.clone();
     let server = FakeServer::start(Arc::new(move |path, body| match path {
-        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/progress" => {
+        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/event" => {
             (200, json!({"ok": true}))
         }
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
@@ -1734,7 +1738,7 @@ async fn assert_cancel_control(case: CancelControlCase) {
     let accept_task = task.clone();
     let stage_accept = !matches!(case, CancelControlCase::SameDelivery);
     let server = FakeServer::start(Arc::new(move |path, body| match path {
-        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/progress" => {
+        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/event" => {
             (200, json!({"ok": true}))
         }
         "/api/endpoints/worker/poll" => {
@@ -1926,7 +1930,7 @@ async fn managed_revocation_cancels_live_work_and_preserves_journal() {
             );
         }
         match path {
-            "/api/endpoints/worker/catalog" | "/api/endpoints/worker/progress" => {
+            "/api/endpoints/worker/catalog" | "/api/endpoints/worker/event" => {
                 (200, json!({"ok": true}))
             }
             "/api/endpoints/worker/poll" => {
@@ -1998,7 +2002,7 @@ async fn managed_pending_ack_read_failure_pauses_admission_preserving_bytes() {
     let completed_h = completed.clone();
     let assignment_json = serde_json::to_value(assignment(json!({"x": 1}))).unwrap();
     let server = FakeServer::start(Arc::new(move |path: &str, body: &Value| match path {
-        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/progress" => {
+        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/event" => {
             (200, json!({"ok": true}))
         }
         "/api/endpoints/worker/poll" => {
@@ -2111,7 +2115,7 @@ async fn managed_symlink_spool_dir_fails_closed_preserving_target() {
     let outcomes = Arc::new(Mutex::new(Vec::<Value>::new()));
     let outcomes_h = outcomes.clone();
     let server = FakeServer::start(Arc::new(move |path: &str, body: &Value| match path {
-        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/progress" => {
+        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/event" => {
             (200, json!({"ok": true}))
         }
         "/api/endpoints/worker/poll" => {
@@ -2166,7 +2170,7 @@ async fn managed_startup_sweeps_accepted_record_as_failed() {
     let completed = Arc::new(Mutex::new(Vec::<Value>::new()));
     let completed_h = completed.clone();
     let server = FakeServer::start(Arc::new(move |path: &str, body: &Value| match path {
-        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/progress" => {
+        "/api/endpoints/worker/catalog" | "/api/endpoints/worker/event" => {
             (200, json!({"ok": true}))
         }
         "/api/endpoints/worker/poll" => (200, poll_body(json!([]), json!([]), json!([]))),
@@ -2321,7 +2325,7 @@ async fn assert_reconciled_failure(launched: bool, write_failures: usize, intent
             response["authorized"] = json!(launched);
             (200, response)
         }
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => (200, ack_view(body, capability)),
         _ => (404, json!({})),
     }));
@@ -2486,7 +2490,7 @@ async fn managed_agent_execution_permission_and_ack() {
                 )
             }
             "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-            "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+            "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
             "/api/endpoints/worker/permission" => {
                 *permission_h.lock().unwrap() = Some(body.clone());
                 (200, pending_permission_reply(body))
@@ -2749,6 +2753,7 @@ fn managed_config_and_journal_rules() {
         generation: 1,
         allowed_capability_ids: vec![],
         published_capabilities: vec![],
+        workspaces: vec![],
     })
     .unwrap();
     assert!(!endpoint_json.contains("credential"));
@@ -3138,7 +3143,7 @@ async fn managed_early_permission_resolution_while_http_held() {
                 )
             }
             "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-            "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+            "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
             "/api/endpoints/worker/permission" => {
                 *permission_h.lock().unwrap() = Some(body.clone());
                 // Hold the HTTP reply until the test releases it — the
@@ -3268,7 +3273,7 @@ async fn managed_transient_permission_request_retries_same_id() {
                 )
             }
             "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-            "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+            "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
             "/api/endpoints/worker/permission" => {
                 permission_h.lock().unwrap().push(body.clone());
                 if permission_h.lock().unwrap().len() == 1 {
@@ -3384,7 +3389,7 @@ async fn managed_stop_drains_agent_permission_wait() {
                 )
             }
             "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-            "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+            "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
             "/api/endpoints/worker/permission" => {
                 *permission_h.lock().unwrap() = Some(body.clone());
                 (200, pending_permission_reply(body))
@@ -3484,7 +3489,7 @@ async fn managed_cancel_live_child_kills_descendant() {
             )
         }
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => {
             completed_h.lock().unwrap().push(body.clone());
             (200, ack_view(body, "cap.child"))
@@ -3582,7 +3587,7 @@ async fn managed_cancel_before_spawn_prevents_effect() {
             )
         }
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => {
             completed_h.lock().unwrap().push(body.clone());
             (200, ack_view(body, "cap.child"))
@@ -3650,7 +3655,7 @@ async fn managed_withheld_upload_does_not_block_polling_or_persistence() {
                 (200, poll_body(json!(assignments), json!([]), json!([])))
             }
             "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-            "/api/endpoints/worker/progress" => {
+            "/api/endpoints/worker/event" => {
                 *progress_h.lock().unwrap() += 1;
                 (200, json!({"ok": true}))
             }
@@ -3741,7 +3746,7 @@ async fn managed_outcome_write_failure_preserves_result() {
             (200, poll_body(json!(assignments), json!([]), json!([])))
         }
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => {
             completed_h.lock().unwrap().push(body.clone());
             (200, ack_view(body, "cap.child"))
@@ -3803,7 +3808,7 @@ async fn managed_uploaded_mark_failure_retries_without_second_upload() {
             (200, poll_body(json!(assignments), json!([]), json!([])))
         }
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => {
             *completes_h.lock().unwrap() += 1;
             (200, ack_view(body, "cap.child"))
@@ -3886,7 +3891,7 @@ async fn managed_malformed_completion_ack_stays_pending() {
                 (200, poll_body(json!(assignments), json!([]), json!([])))
             }
             "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-            "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+            "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
             "/api/endpoints/worker/complete" => {
                 *completes_h.lock().unwrap() += 1;
                 let mut ack = ack_view(body, "cap.child");
@@ -3966,7 +3971,7 @@ async fn managed_binary_output_spool_and_lossy_preview() {
             (200, poll_body(json!(assignments), json!([]), json!([])))
         }
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => {
             completed_h.lock().unwrap().push(body.clone());
             (200, ack_view(body, "cap.child"))
@@ -4082,7 +4087,7 @@ async fn managed_agent_cancelled_without_cleanup_is_unknown() {
             )
         }
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/permission" => {
             *permission_h.lock().unwrap() = Some(body.clone());
             (200, pending_permission_reply(body))
@@ -4196,7 +4201,7 @@ async fn managed_agent_result_survives_cancel_race() {
                 )
             }
             "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-            "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+            "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
             "/api/endpoints/worker/permission" => {
                 *permission_h.lock().unwrap() = Some(body.clone());
                 (200, pending_permission_reply(body))
@@ -4290,7 +4295,7 @@ async fn managed_before_prompt_denial_blocks_prompt() {
                 "cancelRequested": false,
             }),
         ),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => {
             completed_h.lock().unwrap().push(body.clone());
             (200, ack_view(body, "cap.agent"))
@@ -4479,7 +4484,7 @@ async fn managed_open_explicit_agent_profile_runs_real_fixture() {
             (200, poll_body(json!(assignments), json!([]), json!([])))
         }
         "/api/endpoints/worker/start" => (200, start_ok("task_00000000000000000001")),
-        "/api/endpoints/worker/progress" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/event" => (200, json!({"taskId":"mtask_0","accepted":1,"lastSeq":1})),
         "/api/endpoints/worker/complete" => {
             completed_h.lock().unwrap().push(body.clone());
             (200, ack_view(body, "cap.agent"))
@@ -4520,4 +4525,68 @@ async fn managed_open_explicit_agent_profile_runs_real_fixture() {
         .as_str()
         .unwrap()
         .contains("profiled-a4aa-fixture:unset:unset"));
+}
+
+#[test]
+fn managed_workspace_publication_and_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_at(dir.path(), "https://meshrix.example.org");
+    config.workspaces = vec![ManagedWorkspaceSpec {
+        workspace_id: "repo.main".to_string(),
+        label: "Main checkout".to_string(),
+        path: dir.path().to_string_lossy().to_string(),
+        hint: Some(json!({ "vcs": "git" })),
+    }];
+
+    // The published declaration strips the local path — only the logical
+    // id, label and hint ever leave the device.
+    let published = published_workspaces(&config);
+    assert_eq!(published.len(), 1);
+    let encoded = serde_json::to_value(&published[0]).unwrap();
+    assert_eq!(encoded["workspaceId"], json!("repo.main"));
+    assert_eq!(encoded["hint"], json!({ "vcs": "git" }));
+    assert!(encoded.get("path").is_none());
+
+    // Resolution binds the referenced id to the configured local path.
+    let mut bound = assignment(json!({}));
+    bound.workspace_id = Some("repo.main".to_string());
+    assert_eq!(
+        workspace_dir(&config, &bound).unwrap(),
+        Some(dir.path().to_path_buf())
+    );
+    bound.workspace_id = Some("repo.missing".to_string());
+    assert!(workspace_dir(&config, &bound).is_err());
+    bound.workspace_id = None;
+    assert_eq!(workspace_dir(&config, &bound).unwrap(), None);
+
+    // Events carry a device-owned strictly increasing sequence.
+    let seq = std::cell::Cell::new(0u64);
+    let first = task_event(&seq, "agent.state", json!({ "text": "working" }));
+    let second = task_event(&seq, "agent.heartbeat", json!({}));
+    assert_eq!((first.seq, second.seq), (1, 2));
+    assert!(first.kind.starts_with("agent."));
+    assert!(first.at.ends_with('Z'));
+}
+
+#[test]
+fn managed_workspace_config_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = |id: &str, path: &str| ManagedWorkspaceSpec {
+        workspace_id: id.to_string(),
+        label: "Workspace".to_string(),
+        path: path.to_string(),
+        hint: None,
+    };
+    // Duplicated public ids are rejected.
+    let mut config = config_at(dir.path(), "https://meshrix.example.org");
+    config.workspaces = vec![
+        spec("repo.main", &dir.path().to_string_lossy()),
+        spec("repo.main", &dir.path().to_string_lossy()),
+    ];
+    assert!(save_managed_config(dir.path(), &config).is_err());
+    // Relative or missing paths are rejected — workspaces resolve to
+    // existing absolute directories only.
+    let mut config = config_at(dir.path(), "https://meshrix.example.org");
+    config.workspaces = vec![spec("repo.main", "relative/path")];
+    assert!(save_managed_config(dir.path(), &config).is_err());
 }

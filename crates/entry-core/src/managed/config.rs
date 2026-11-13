@@ -58,6 +58,21 @@ pub struct ManagedAgentSpec {
     pub enabled: bool,
 }
 
+/// Logical workspace declaration — the public id is published in the
+/// catalog; `path` binds it to a local directory and never leaves the
+/// device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedWorkspaceSpec {
+    pub workspace_id: String,
+    pub label: String,
+    /// Local absolute directory bound to the public id — device-local.
+    pub path: String,
+    /// Optional opaque hint published alongside the declaration.
+    #[serde(default)]
+    pub hint: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedConfig {
@@ -89,6 +104,10 @@ pub struct ManagedConfig {
     /// Explicitly enabled AwP profile capabilities.
     #[serde(default)]
     pub agent_profiles: Vec<ManagedAgentSpec>,
+    /// Logical workspaces published to the organization. Task inputs
+    /// reference `workspaceId`; this binding stays local.
+    #[serde(default)]
+    pub workspaces: Vec<ManagedWorkspaceSpec>,
     /// Maximum concurrent local executions; polling switches to
     /// control-only (batchSize 0) at capacity.
     #[serde(default)]
@@ -419,6 +438,35 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
             return Err(invalid(
                 "enabled Agent profiles require an explicit profile id",
             ));
+        }
+    }
+    let mut workspace_ids = std::collections::HashSet::new();
+    if config.workspaces.len() > 256 {
+        return Err(invalid("at most 256 workspaces may be configured"));
+    }
+    for workspace in &config.workspaces {
+        if !capability_id_ok(&workspace.workspace_id)
+            || !workspace_ids.insert(workspace.workspace_id.clone())
+        {
+            return Err(invalid(
+                "workspace identifiers must be unique canonical bounded ids",
+            ));
+        }
+        if !label_ok(&workspace.label) {
+            return Err(invalid("workspace labels must be nonblank and bounded"));
+        }
+        let path = Path::new(&workspace.path);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(invalid(
+                "configured workspace paths must be existing absolute directories",
+            ));
+        }
+        if let Some(hint) = &workspace.hint {
+            let encoded = serde_json::to_vec(hint)
+                .map_err(|_| invalid("workspace hints must serialize as JSON"))?;
+            if encoded.len() > 4 * 1024 {
+                return Err(invalid("workspace hints are bounded to 4KiB"));
+            }
         }
     }
     Ok(())

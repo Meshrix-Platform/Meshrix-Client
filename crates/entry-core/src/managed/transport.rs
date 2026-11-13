@@ -203,10 +203,11 @@ impl ManagedTransport {
     pub async fn publish_catalog(
         &self,
         capabilities: &[super::wire::ManagedCapability],
+        workspaces: &[super::wire::ManagedWorkspace],
     ) -> Result<serde_json::Value> {
         self.send(
             "/api/endpoints/worker/catalog",
-            json!({ "capabilities": capabilities }),
+            json!({ "capabilities": capabilities, "workspaces": workspaces }),
         )
         .await
     }
@@ -231,18 +232,21 @@ impl ManagedTransport {
         .await
     }
 
-    pub async fn progress(
+    /// Append one batch of structured timeline events under the lease
+    /// tuple. Every call renews the server-side lease; the timeline is the
+    /// durable progress channel.
+    pub async fn events(
         &self,
         assignment: &super::wire::ManagedTaskAssignment,
-        progress: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
+        events: &[super::wire::ManagedTaskEvent],
+    ) -> Result<super::wire::ManagedEventResponse> {
         self.send(
-            "/api/endpoints/worker/progress",
+            "/api/endpoints/worker/event",
             json!({
                 "taskId": assignment.task_id,
                 "leaseId": assignment.lease_id,
                 "leaseSeq": assignment.lease_seq,
-                "progress": progress,
+                "events": events,
             }),
         )
         .await

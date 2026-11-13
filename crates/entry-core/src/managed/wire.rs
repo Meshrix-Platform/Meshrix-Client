@@ -42,6 +42,17 @@ pub enum ManagedCapabilityKind {
     Agent,
 }
 
+/// Logical workspace declaration published in the catalog — the device
+/// binds the id to a local path; paths never cross the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedWorkspace {
+    pub workspace_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedEndpoint {
@@ -54,6 +65,8 @@ pub struct ManagedEndpoint {
     pub generation: u64,
     pub allowed_capability_ids: Vec<String>,
     pub published_capabilities: Vec<ManagedCapability>,
+    #[serde(default)]
+    pub workspaces: Vec<ManagedWorkspace>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +93,10 @@ pub struct ManagedTaskAssignment {
     pub organization_id: String,
     pub capability_id: String,
     pub capability_revision: u64,
+    /// Logical workspace the member referenced — the device resolves it to
+    /// a configured local path; absent means no workspace binding.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     pub input: Value,
     pub lease_id: String,
     pub lease_seq: u64,
@@ -156,9 +173,11 @@ pub struct ManagedTaskView {
     pub work_item_id: String,
     pub state: String,
     pub cancel_requested: bool,
+    /// Logical workspace binding echoed from the request; empty when none.
+    #[serde(default)]
+    pub workspace_id: String,
     /// Required nullable projection fields — a missing key is malformed,
     /// not an absent value.
-    pub progress: Value,
     pub result: Value,
     /// Required string; empty when the server carries no domain code.
     pub error_code: String,
@@ -229,6 +248,26 @@ pub struct ManagedPermissionRecord {
     /// Required nullable — missing key is malformed.
     #[serde(deserialize_with = "Option::deserialize")]
     pub selected_option_id: Option<String>,
+}
+
+/// Structured timeline event — the device owns `seq` (strictly increasing
+/// and above the stored tail, gaps legal) and `at`; `task.*` kinds are
+/// reserved for protocol lifecycle and never emitted by a worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedTaskEvent {
+    pub seq: u64,
+    pub kind: String,
+    pub at: String,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedEventResponse {
+    pub task_id: String,
+    pub accepted: u64,
+    pub last_seq: u64,
 }
 
 /// Server poll input — `batchSize: 0` is control-only polling at local

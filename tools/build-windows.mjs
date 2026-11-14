@@ -52,6 +52,11 @@ function printHelp() {
       "when missing. Cargo dependencies resolve from crates.io exactly as pinned",
       "in Cargo.lock.",
       "",
+      "Compilation executes third-party build scripts and proc macros, so this",
+      "entry refuses to run on an ordinary workstation. Run it on a disposable",
+      "or isolated build host (VM, sandbox, or dedicated builder) and attest to",
+      "that boundary with MESH_RELEASE_ISOLATED_HOST=1.",
+      "",
     ].join("\n"),
   );
 }
@@ -207,9 +212,9 @@ export async function resolveRustToolchain(env, cwd, {
 // `cargo build` executes third-party build scripts and proc macros. The
 // network is therefore used only by `cargo fetch`, which downloads the
 // locked crates without running dependency code; compilation then runs
-// `--offline`. Windows has no seatbelt-equivalent applied here — the actual
-// boundary is the allowlisted environment and isolated build state above,
-// nothing more.
+// `--offline`. The outer entry refuses unsandboxed hosts outright: the
+// boundary is the operator-attested isolated host, plus the allowlisted
+// environment and isolated build state here.
 async function buildAllTargets(env, stagedNativeDir, cargoBinary) {
   const buildOrder = [
     targetMatrix.find((target) => target.component === "cli"),
@@ -322,6 +327,17 @@ async function main() {
   }
   if (args.length > 0) {
     throw new Error("This build entry does not accept options; use --help for usage.");
+  }
+  // `cargo build` executes third-party build scripts and proc macros on this
+  // host. Refuse to run on an ordinary workstation: the operator must attest
+  // that this machine is a disposable or isolated build environment (VM,
+  // sandbox, or dedicated builder) before dependency code may execute here.
+  if (process.env.MESH_RELEASE_ISOLATED_HOST !== "1") {
+    throw new Error(
+      "windows_build_unsandboxed_host: compilation executes third-party build scripts and proc macros; " +
+        "run on a disposable or isolated build host (VM, sandbox, or dedicated builder) " +
+        "and set MESH_RELEASE_ISOLATED_HOST=1 to attest to that boundary.",
+    );
   }
 
   const hostArch = hostArchitecture();

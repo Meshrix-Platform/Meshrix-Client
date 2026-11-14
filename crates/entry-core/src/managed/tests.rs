@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -834,6 +835,7 @@ async fn managed_restart_unknown_uploaded_on_recovery() {
 struct FakeAgentExecutor {
     permission_reply: Arc<Mutex<Option<oneshot::Sender<ExecutionPermissionResolution>>>>,
     prompt_seen: Arc<Mutex<Option<String>>>,
+    cwd_seen: Arc<Mutex<Option<PathBuf>>>,
     progress_seen: Arc<Mutex<Vec<String>>>,
     stop_reason: &'static str,
     cleanup_complete: bool,
@@ -857,8 +859,10 @@ impl AgentExecutor for FakeAgentExecutor {
         prompt: &str,
         _model: Option<String>,
         _effort: Option<String>,
+        cwd: Option<PathBuf>,
         handlers: ExecutionHandlers,
     ) -> Execution {
+        *self.cwd_seen.lock().unwrap() = cwd;
         let permission_reply = self.permission_reply.clone();
         let progress_seen = self.progress_seen.clone();
         let prompt_seen = self.prompt_seen.clone();
@@ -969,6 +973,7 @@ impl AgentExecutor for CountingAgentExecutor {
         _prompt: &str,
         _model: Option<String>,
         _effort: Option<String>,
+        _cwd: Option<PathBuf>,
         handlers: ExecutionHandlers,
     ) -> Execution {
         let effects = self.effects.clone();
@@ -1648,6 +1653,7 @@ async fn managed_permission_poll_rejects_foreign_option_and_lease() {
         executor: Rc::new(FakeAgentExecutor {
             permission_reply: Arc::new(Mutex::new(None)),
             prompt_seen: Arc::new(Mutex::new(None)),
+            cwd_seen: Arc::new(Mutex::new(None)),
             progress_seen: Arc::new(Mutex::new(Vec::new())),
             stop_reason: "end_turn",
             cleanup_complete: true,
@@ -2261,6 +2267,7 @@ impl AgentExecutor for PanickingAgentExecutor {
         _prompt: &str,
         _model: Option<String>,
         _effort: Option<String>,
+        _cwd: Option<PathBuf>,
         _handlers: ExecutionHandlers,
     ) -> Execution {
         self.attempts
@@ -2438,6 +2445,12 @@ async fn managed_agent_execution_permission_and_ack() {
         revision: 1,
         enabled: true,
     }];
+    config.workspaces = vec![ManagedWorkspaceSpec {
+        workspace_id: "repo.main".to_string(),
+        label: "Main checkout".to_string(),
+        path: dir.path().to_string_lossy().to_string(),
+        hint: None,
+    }];
 
     let permission_request = Arc::new(Mutex::new(Option::<Value>::None));
     let permission_h = permission_request.clone();
@@ -2447,6 +2460,7 @@ async fn managed_agent_execution_permission_and_ack() {
     let completed_h = completed.clone();
     let mut agent_assignment = assignment(json!({"prompt": "do work"}));
     agent_assignment.capability_id = "cap.agent".to_string();
+    agent_assignment.workspace_id = Some("repo.main".to_string());
     let assignment_json = serde_json::to_value(agent_assignment).unwrap();
     let server = FakeServer::start(Arc::new(move |path: &str, body: &Value| {
         match path {
@@ -2504,9 +2518,11 @@ async fn managed_agent_execution_permission_and_ack() {
     }));
     config.server_origin = server.origin.clone();
 
+    let cwd_seen = Arc::new(Mutex::new(None::<PathBuf>));
     let executor = Rc::new(FakeAgentExecutor {
         permission_reply: Arc::new(Mutex::new(None)),
         prompt_seen: Arc::new(Mutex::new(None)),
+        cwd_seen: cwd_seen.clone(),
         progress_seen: Arc::new(Mutex::new(Vec::new())),
         stop_reason: "end_turn",
         cleanup_complete: true,
@@ -2534,6 +2550,12 @@ async fn managed_agent_execution_permission_and_ack() {
     assert_eq!(
         outcomes[0]["result"]["stdout"]["preview"],
         json!("agent-finished:allow")
+    );
+    // The referenced workspace resolves to the real declared device path —
+    // the member-facing identifier never reaches the executor.
+    assert_eq!(
+        *cwd_seen.lock().unwrap(),
+        Some(dir.path().to_path_buf())
     );
     // The resolution was delivered repeatedly until durably acknowledged.
     let poll_bodies = server.hits("/api/endpoints/worker/poll");
@@ -2753,7 +2775,7 @@ fn managed_config_and_journal_rules() {
         generation: 1,
         allowed_capability_ids: vec![],
         published_capabilities: vec![],
-        workspaces: vec![],
+        published_workspaces: vec![],
     })
     .unwrap();
     assert!(!endpoint_json.contains("credential"));
@@ -3168,6 +3190,7 @@ async fn managed_early_permission_resolution_while_http_held() {
     let executor = Rc::new(FakeAgentExecutor {
         permission_reply: Arc::new(Mutex::new(None)),
         prompt_seen: Arc::new(Mutex::new(None)),
+        cwd_seen: Arc::new(Mutex::new(None)),
         progress_seen: Arc::new(Mutex::new(Vec::new())),
         stop_reason: "end_turn",
         cleanup_complete: true,
@@ -3295,6 +3318,7 @@ async fn managed_transient_permission_request_retries_same_id() {
     let executor = Rc::new(FakeAgentExecutor {
         permission_reply: Arc::new(Mutex::new(None)),
         prompt_seen: Arc::new(Mutex::new(None)),
+        cwd_seen: Arc::new(Mutex::new(None)),
         progress_seen: Arc::new(Mutex::new(Vec::new())),
         stop_reason: "end_turn",
         cleanup_complete: true,
@@ -3406,6 +3430,7 @@ async fn managed_stop_drains_agent_permission_wait() {
     let executor = Rc::new(FakeAgentExecutor {
         permission_reply: Arc::new(Mutex::new(None)),
         prompt_seen: Arc::new(Mutex::new(None)),
+        cwd_seen: Arc::new(Mutex::new(None)),
         progress_seen: Arc::new(Mutex::new(Vec::new())),
         stop_reason: "end_turn",
         cleanup_complete: true,
@@ -4103,6 +4128,7 @@ async fn managed_agent_cancelled_without_cleanup_is_unknown() {
     let executor = Rc::new(FakeAgentExecutor {
         permission_reply: Arc::new(Mutex::new(None)),
         prompt_seen: Arc::new(Mutex::new(None)),
+        cwd_seen: Arc::new(Mutex::new(None)),
         progress_seen: Arc::new(Mutex::new(Vec::new())),
         stop_reason: "cancelled",
         cleanup_complete: false,
@@ -4218,6 +4244,7 @@ async fn managed_agent_result_survives_cancel_race() {
     let executor = Rc::new(FakeAgentExecutor {
         permission_reply: Arc::new(Mutex::new(None)),
         prompt_seen: Arc::new(Mutex::new(None)),
+        cwd_seen: Arc::new(Mutex::new(None)),
         progress_seen: Arc::new(Mutex::new(Vec::new())),
         stop_reason: "end_turn",
         cleanup_complete: true,
@@ -4305,9 +4332,11 @@ async fn managed_before_prompt_denial_blocks_prompt() {
     config.server_origin = server.origin.clone();
 
     let prompt_seen = Arc::new(Mutex::new(None::<String>));
+    let cwd_seen = Arc::new(Mutex::new(None::<PathBuf>));
     let executor = Rc::new(FakeAgentExecutor {
         permission_reply: Arc::new(Mutex::new(None)),
         prompt_seen: prompt_seen.clone(),
+        cwd_seen: cwd_seen.clone(),
         progress_seen: Arc::new(Mutex::new(Vec::new())),
         stop_reason: "end_turn",
         cleanup_complete: true,

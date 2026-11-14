@@ -66,7 +66,7 @@ pub struct ManagedEndpoint {
     pub allowed_capability_ids: Vec<String>,
     pub published_capabilities: Vec<ManagedCapability>,
     #[serde(default)]
-    pub workspaces: Vec<ManagedWorkspace>,
+    pub published_workspaces: Vec<ManagedWorkspace>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -712,7 +712,6 @@ impl Lane {
         &self,
         assignment: &ManagedTaskAssignment,
         cancel: &tokio::sync::watch::Sender<bool>,
-        seq: &Rc<Cell<u64>>,
     ) {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_millis(self.config.heartbeat_ms()));
@@ -723,12 +722,10 @@ impl Lane {
                     if *cancel_rx.borrow() {
                         break;
                     }
-                    // The timeline call is the lease keepalive — every
-                    // worker.event renews the server-side lease binding.
-                    let _ = self
-                        .transport
-                        .events(assignment, &[task_event(seq, "agent.heartbeat", json!({}))])
-                        .await;
+                    // An empty batch is the keepalive form — the call still
+                    // fences and renews the server-side lease without
+                    // spending bounded timeline entries on heartbeats.
+                    let _ = self.transport.events(assignment, &[]).await;
                 }
                 _ = cancel_rx.changed() => break,
             }
@@ -858,14 +855,12 @@ impl Lane {
         let drain_err =
             tokio::task::spawn(async move { spool_stream(&mut child_stderr, &stderr_path2).await });
 
-        let event_seq = Rc::new(Cell::new(0u64));
         let heartbeat_lane = self.clone();
         let heartbeat_assignment = assignment.clone();
         let heartbeat_cancel = cancel.clone();
-        let heartbeat_seq = event_seq.clone();
         let heartbeat = tokio::task::spawn_local(async move {
             heartbeat_lane
-                .heartbeat(&heartbeat_assignment, &heartbeat_cancel, &heartbeat_seq)
+                .heartbeat(&heartbeat_assignment, &heartbeat_cancel)
                 .await;
         });
 
@@ -994,9 +989,10 @@ impl Lane {
         cancel: &tokio::sync::watch::Sender<bool>,
     ) -> Result<ManagedTaskOutcome> {
         super::schema::validate_agent_input(&assignment.input)?;
-        // The referenced workspace must be declared on this device — the
-        // AwP profile owns the concrete execution directory.
-        let _workspace = workspace_dir(&self.config, assignment)?;
+        // A referenced workspace resolves to its real declared path on this
+        // device and becomes the turn's working directory — never a virtual
+        // mapping and never the member-visible identifier.
+        let workspace = workspace_dir(&self.config, assignment)?;
         let agents = self.agents.clone().ok_or_else(|| {
             entry_error(
                 "managed_agent_directory_missing",
@@ -1036,10 +1032,9 @@ impl Lane {
         let heartbeat_lane = self.clone();
         let heartbeat_assignment = assignment.clone();
         let heartbeat_cancel = cancel.clone();
-        let heartbeat_seq = event_seq.clone();
         let heartbeat = tokio::task::spawn_local(async move {
             heartbeat_lane
-                .heartbeat(&heartbeat_assignment, &heartbeat_cancel, &heartbeat_seq)
+                .heartbeat(&heartbeat_assignment, &heartbeat_cancel)
                 .await;
         });
 
@@ -1132,7 +1127,7 @@ impl Lane {
                 })
             },
         };
-        let execution = executor.start(&assignment.task_id, &prompt, model, effort, handlers);
+        let execution = executor.start(&assignment.task_id, &prompt, model, effort, workspace, handlers);
         let mut result_rx = execution.result;
         let cancel_exec = execution.cancel;
         // `result` is a one-shot channel — flatten the receive layer so a

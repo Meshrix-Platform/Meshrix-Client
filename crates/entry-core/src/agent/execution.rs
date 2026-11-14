@@ -3,6 +3,7 @@
 //! retired personal-peer application modules; the serde shape of the
 //! permission records is unchanged so A4AA event translation keeps working.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures_util::future::LocalBoxFuture;
@@ -131,6 +132,9 @@ pub trait AgentExecutor {
         prompt: &str,
         model: Option<String>,
         effort: Option<String>,
+        // Real device directory the turn runs in — the resolved managed
+        // workspace overrides the profile's configured cwd when present.
+        cwd: Option<PathBuf>,
         handlers: ExecutionHandlers,
     ) -> Execution;
 }

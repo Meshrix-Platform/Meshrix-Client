@@ -6,6 +6,7 @@
 //! events to Meshrix's durable reservation, permission and progress handlers.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -124,6 +125,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
         prompt: &str,
         model: Option<String>,
         effort: Option<String>,
+        cwd: Option<PathBuf>,
         handlers: ExecutionHandlers,
     ) -> Execution {
         let registry = self.registry.clone();
@@ -227,7 +229,15 @@ impl AgentExecutor for ProfiledAgentExecutor {
                     }));
 
                 let session = agent
-                    .open_session(a4aa::SessionRequest::default(), event_tx.clone())
+                    .open_session(
+                        a4aa::SessionRequest {
+                            // A managed workspace overrides the profile cwd;
+                            // `None` keeps the spec's configured directory.
+                            cwd,
+                            ..Default::default()
+                        },
+                        event_tx.clone(),
+                    )
                     .await
                     .map_err(execution_error)?;
                 if is_acp {
@@ -547,6 +557,7 @@ mod tests {
                     "user task",
                     Some("request-model".to_string()),
                     Some("request-effort".to_string()),
+                    None,
                     fixture_handlers(
                         reservation_path.clone(),
                         reservations.clone(),
@@ -562,6 +573,7 @@ mod tests {
                 let default_execution = executor.start(
                     "fixture-default-operation",
                     "user task",
+                    None,
                     None,
                     None,
                     fixture_handlers(reservation_path, reservations, progress_events),
@@ -630,6 +642,7 @@ mod tests {
                     let execution = executor.start(
                         "authority-operation",
                         "user task",
+                        None,
                         None,
                         None,
                         ExecutionHandlers {

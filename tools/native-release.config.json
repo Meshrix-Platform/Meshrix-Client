@@ -72,6 +72,24 @@
         "binaryName": "meshrix-entry-gui",
         "libc": "system"
       }
+    ],
+    "windows": [
+      {
+        "component": "cli",
+        "arch": "x86_64",
+        "rustTarget": "x86_64-pc-windows-msvc",
+        "packageName": "meshrix-entry-cli",
+        "binaryName": "meshrix-entry",
+        "libc": "system"
+      },
+      {
+        "component": "gui",
+        "arch": "x86_64",
+        "rustTarget": "x86_64-pc-windows-msvc",
+        "packageName": "meshrix-entry-gui",
+        "binaryName": "meshrix-entry-gui",
+        "libc": "system"
+      }
     ]
   },
   "linuxBuilders": {

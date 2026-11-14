@@ -28,7 +28,6 @@ async-trait.workspace = true
 a4aa.workspace = true
 awp.workspace = true
 a4aa-dialects.workspace = true
-libc.workspace = true
 jsonschema = { version = "0.29.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]

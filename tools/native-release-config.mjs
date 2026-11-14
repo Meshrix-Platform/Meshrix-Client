@@ -20,8 +20,8 @@ function fail(code) {
 
 const freeze = (value) => Object.freeze(value);
 
-function validateTargetSet(entries) {
-  if (!Array.isArray(entries) || entries.length !== 4) fail("native_release_config_targets_incomplete");
+function validateTargetSet(entries, expectedCount) {
+  if (!Array.isArray(entries) || entries.length !== expectedCount) fail("native_release_config_targets_incomplete");
   const seen = new Set();
   for (const entry of entries) {
     if (typeof entry !== "object" || entry === null) fail("native_release_config_target_invalid");
@@ -42,8 +42,9 @@ function validateConfig(config) {
     fail("native_release_config_schema_invalid");
   }
   if (typeof config.targets !== "object" || config.targets === null) fail("native_release_config_targets_missing");
-  validateTargetSet(config.targets.linux);
-  validateTargetSet(config.targets.macos);
+  validateTargetSet(config.targets.linux, 4);
+  validateTargetSet(config.targets.macos, 4);
+  validateTargetSet(config.targets.windows, 2);
 
   const builders = config.linuxBuilders;
   if (typeof builders !== "object" || builders === null || Object.keys(builders).sort().join(",") !== "aarch64,x86_64") {
@@ -91,15 +92,17 @@ export function loadNativeReleaseConfig() {
 
 // Canonical targets plus the derived paths every consumer agreed on:
 // binaries are laid out bin/<arch>/<name> in the build manifest and
-// bin/<name> inside the release archive.
+// bin/<name> inside the release archive. Windows executables keep their
+// real .exe file name in both layouts.
 export function nativeTargets(platform) {
   const entries = loadNativeReleaseConfig().targets[platform];
   if (!entries) fail("native_release_platform_unknown");
+  const exeSuffix = platform === "windows" ? ".exe" : "";
   return freeze(entries.map((entry) => freeze({
     ...entry,
     buildTarget: entry.buildTarget ?? entry.rustTarget,
-    binaryPath: `bin/${entry.arch}/${entry.binaryName}`,
+    binaryPath: `bin/${entry.arch}/${entry.binaryName}${exeSuffix}`,
     archiveProduct: entry.binaryName,
-    archiveBinary: `bin/${entry.binaryName}`,
+    archiveBinary: `bin/${entry.binaryName}${exeSuffix}`,
   })));
 }

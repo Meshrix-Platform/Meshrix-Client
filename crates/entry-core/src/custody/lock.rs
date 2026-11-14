@@ -271,11 +271,11 @@ fn try_lock_file(file: &File) -> Result<bool> {
         Ok(()) => Ok(true),
         Err(e)
             if e.code()
-                == windows::Win32::Foundation::HRESULT::from_win32(
+                == windows::core::HRESULT::from_win32(
                     windows::Win32::Foundation::ERROR_LOCK_VIOLATION.0,
                 )
                 || e.code()
-                    == windows::Win32::Foundation::HRESULT::from_win32(
+                    == windows::core::HRESULT::from_win32(
                         windows::Win32::Foundation::ERROR_IO_PENDING.0,
                     ) =>
         {

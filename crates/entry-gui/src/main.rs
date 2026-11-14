@@ -1,3 +1,8 @@
+// Release builds ship as a Windows GUI binary: the console subsystem would
+// otherwise flash a terminal window on launch. Debug builds keep the console
+// so tracing output stays visible.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Meshrix Entry — managed-endpoint desktop shell on `entry-core`.
 //!
 //! A background tokio worker owns the single `ManagedService`; while the

@@ -290,7 +290,9 @@ export async function stageWorkspace(stageDir, pathspec = ["."], rootDir = repoR
       if (!(await realpath(source)).startsWith(`${realRoot}${path.sep}`)) {
         throw new Error(`staged_source_escapes_repo:${relative}`);
       }
-      const handle = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW);
+      // O_NOFOLLOW is POSIX-only and absent from Windows Node constants;
+      // where it exists it closes the check/use race on the descriptor.
+      const handle = await open(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       try {
         if (!(await handle.stat()).isFile()) {
           throw new Error(`staged_source_not_regular:${relative}`);
@@ -323,7 +325,7 @@ export async function copyVerifiedBuildOutput(source, destination, confinementRo
   if (!realSource.startsWith(`${realRoot}${path.sep}`)) {
     throw new Error("build_output_escapes_target_dir");
   }
-  const handle = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await open(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     if (!(await handle.stat()).isFile()) {
       throw new Error("build_output_not_a_regular_file");

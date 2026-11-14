@@ -122,6 +122,24 @@ archive downloaded through a browser clear the Gatekeeper quarantine
 attribute once. Minimum macOS, Mach-O architecture and direct library
 references are recorded per archive by the macOS artifact verification.
 
+## Portable Windows artifacts
+
+The maintained Windows build entry runs on a Windows host with the MSVC
+toolchain (`x86_64-pc-windows-msvc`); cross-compiling from another OS is not
+a maintained path:
+
+```sh
+node tools/build-windows.mjs
+node tools/package-windows.mjs \
+  --input-dir dist/windows \
+  --output-dir dist/windows/packages
+```
+
+Both artifacts are thin single-architecture PE executables linked only
+against system libraries; nothing is bundled and no third-party runtime is
+required. The binaries are unsigned. PE machine type and direct library
+references are recorded per archive by the Windows artifact verification.
+
 ## Verify
 
 From the repository root, run the native workspace checks independently:

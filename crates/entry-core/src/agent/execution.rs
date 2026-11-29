@@ -24,8 +24,8 @@ pub struct AgentExecutionSummary {
     /// `cli+desktop`, `configured`, or absent when no detection evidence applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected: Option<String>,
-    /// Callable A4AA lane — `acp`, `rpc`, or `cli`; absent when no lane is
-    /// callable on this device.
+    /// Callable A4AA lane — `acp`, `rpc`, `cli`, or `serve`; absent when no
+    /// lane is callable on this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
 }
@@ -94,6 +94,13 @@ pub enum ExecutionProgressKind {
     Plan,
 }
 
+/// Controlled execution and anti-injection policy passed into an Agent turn.
+#[derive(Debug, Clone, Default)]
+pub struct AgentExecutionSecurity {
+    pub sandbox_plan: Option<crate::sandbox::SandboxPlan>,
+    pub prompt_envelope: bool,
+}
+
 /// Callback surface the managed runtime hands to every execution. A4AA owns
 /// prompt composition and process supervision; these hooks only connect its
 /// events to the durable managed task channel.
@@ -106,6 +113,7 @@ pub struct ExecutionHandlers {
             ExecutionPermissionPrompt,
         ) -> LocalBoxFuture<'static, Result<ExecutionPermissionResolution>>,
     >,
+    pub security: AgentExecutionSecurity,
 }
 
 #[derive(Debug)]

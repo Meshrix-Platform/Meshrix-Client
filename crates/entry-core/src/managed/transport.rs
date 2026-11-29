@@ -14,7 +14,8 @@ use crate::error::{entry_error, Result};
 use super::config::validate_origin;
 use super::wire::{
     ManagedEnrollResponse, ManagedErrorBody, ManagedPermissionCreated, ManagedPollRequest,
-    ManagedPollResponse, ManagedStartResponse, ManagedTaskOutcome, DEVICE_CREDENTIAL_HEADER,
+    ManagedPollResponse, ManagedSignaturePolicyResponse, ManagedStartResponse, ManagedTaskOutcome,
+    DEVICE_CREDENTIAL_HEADER,
 };
 
 #[derive(Clone)]
@@ -272,6 +273,13 @@ impl ManagedTransport {
             }),
         )
         .await
+    }
+
+    /// Fetch the organization's detached-signature policy sheet scoped to
+    /// this device's authenticated credential.
+    pub async fn signature_policy(&self) -> Result<ManagedSignaturePolicyResponse> {
+        self.send("/api/endpoints/worker/signature-policy", json!({}))
+            .await
     }
 
     /// Upload the durable outcome. Replay of an identical outcome is

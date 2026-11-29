@@ -10,7 +10,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.95"
 
 [workspace.dependencies]
 meshrix-entry-core = { path = "crates/entry-core" }
@@ -43,10 +43,11 @@ ureq = { version = "3", default-features = false, features = ["json", "rustls"] 
 url = "2"
 futures-util = "0.3"
 
-# CLI / GUI
+# CLI / GPUI desktop shell
 clap = { version = "4", features = ["derive", "cargo", "env"] }
-eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
-egui_extras = { version = "0.32", features = ["image"] }
+gpui = { package = "gpui-pre", version = "=0.3.9" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+unicode-segmentation = "1"
 
 directories = "6"
 libc = "0.2"

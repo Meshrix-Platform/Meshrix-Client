@@ -1,18 +1,19 @@
 # Meshrix Client — managed-device client workspace
 
 The maintained Meshrix Entry client is Rust-native: one workspace and three
-crates provide the core library, the CLI and the egui desktop app. A device
+crates provide the core library, the CLI and the GPUI desktop app. A device
 registers with the organization's Meshrix server, publishes its capabilities,
-polls managed tasks, executes them locally and durably reports results. The
-native client uses A4AA for Agent adaptation and AwP for behavior profiles.
-This repository is the client's standalone home — it was extracted from the
-Meshrix.js monorepo's `apps/entry-native` tree with its history intact.
+polls managed tasks, executes them locally inside an OS sandbox and durably
+reports results. The native client uses A4AA for Agent adaptation and AwP for
+behavior profiles. This repository is the client's standalone home — it was
+extracted from the Meshrix.js monorepo's `apps/entry-native` tree with its
+history intact.
 
 | Crate | Binary | Purpose |
 |---|---|---|
-| `meshrix-entry-core` | (lib) | Custody adapters, managed configuration/journal/runtime, server transport, A4AA/AwP Agent execution |
+| `meshrix-entry-core` | (lib) | Custody adapters, Ed25519 signature policy, OS sandbox, managed configuration/journal/runtime, server transport, A4AA/AwP Agent execution |
 | `meshrix-entry-cli` | `meshrix-entry` | clap CLI for the managed-device lifecycle |
-| `meshrix-entry-gui` | `meshrix-entry-gui` | egui desktop shell (enrollment, service control, task journal, output) |
+| `meshrix-entry-gui` | `meshrix-entry-gui` | GPUI desktop shell (tasks, Agent profiles, OS sandbox boundary, endpoint enrollment) |
 
 ## Build
 
@@ -42,11 +43,12 @@ node tools/build-linux.mjs --host
 Install a native GNU Rust/Cargo toolchain, a C compiler, `pkg-config`, and
 `bubblewrap` first — compilation runs dependency build scripts inside a
 `bwrap` filesystem and network sandbox, and the entry refuses to build
-without it. GUI development and runtime dependencies include X11/Wayland,
-xkbcommon and OpenGL/EGL. On a Debian/Ubuntu development machine these are
-normally provided by `build-essential pkg-config bubblewrap libx11-dev
-libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev libwayland-dev
-libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev`. Installing OS packages
+without it. GUI development and runtime dependencies include fontconfig,
+freetype, X11/Wayland, xkbcommon and EGL/Vulkan. On a Debian/Ubuntu
+development machine these are normally provided by `build-essential pkg-config
+bubblewrap libfontconfig1-dev libfreetype-dev libxcb1-dev libx11-dev
+libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libegl1-mesa-dev
+libvulkan-dev`. Installing OS packages
 remains an explicit operator action; the build entry does not use sudo or
 modify system packages.
 
@@ -78,7 +80,7 @@ node tools/package-linux.mjs \
 ```
 
 The CLI artifacts target musl for x86_64 and aarch64. GUI artifacts target
-GNU for both architectures and include the eframe X11 and Wayland backends.
+GNU for both architectures and include the GPUI X11 and Wayland backends.
 The packaging step writes versioned `tar.gz` archives plus
 `package-manifest.json`. Each archive can be extracted and launched directly;
 there is no installer or AppImage/FUSE prerequisite. The GUI still needs a
@@ -206,15 +208,20 @@ and `enroll` serialize under the same owner identity.
 
 ## GUI
 
-`meshrix-entry-gui` opens a single window:
+`meshrix-entry-gui` opens a single GPUI desktop window with four primary
+surfaces and a reflowing settings side panel:
 
-- **Enrollment** — server origin, loopback development flag, organization
-  enrollment token.
-- **Service** — start/stop the managed runtime on this device.
-- **Tasks** — the durable managed task journal.
-- **Output** — paged spooled stdout/stderr for the selected task.
-- **Log** — rolling service event feed.
+- **Tasks (`任务`)** — durable managed task journal, read-only ANSI-safe live
+  stdout/stderr stream, inline local operator approval/denial for out-of-bounds
+  or high-risk tool requests, and process-tree Kill-Switch.
+- **Agents (`代理`)** — detected local CLI/ACP/RPC/Serve Agents, AwP profiles,
+  published capability security policies, custom Agent specs and fixed command
+  capabilities.
+- **Boundary (`边界`)** — OS sandbox posture (`sandbox-exec`, `bwrap`, Windows
+  Job Object), read-only self-escalation locks, and named local workspaces.
+- **Endpoint (`接入`)** — server origin, private CA bundle, organization
+  enrollment token, and Ed25519 task signature policy and trusted keys.
 
 The render loop is fully message-driven; all `ManagedService` calls run on a
 background tokio worker that also owns the single `ManagedRuntime` under the
-kernel owner lock.
+kernel owner lock, never aborting in-flight tasks when configuration is updated.

@@ -56,7 +56,7 @@ function printHelp() {
       "",
       "--host builds both binaries for the current Linux GNU host using public locked",
       "dependencies. Requires Rust/Cargo, a C compiler and GUI development",
-      "libraries (pkg-config, X11/Wayland, xkbcommon, OpenGL/EGL). Writes",
+      "libraries (pkg-config, fontconfig, freetype, X11/Wayland, xkbcommon, EGL/Vulkan). Writes",
       "dist/linux-host; these are host-linked outputs, NOT portable release archives.",
       "",
       "Without --host, the command uses the local Linux Docker builder and writes",

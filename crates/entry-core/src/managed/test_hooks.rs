@@ -43,14 +43,20 @@ impl Fault {
     }
 
     pub fn take(&self) -> bool {
-        if self
-            .remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                value.checked_sub(1)
-            })
-            .is_err()
-        {
-            return false;
+        let mut current = self.remaining.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = current.checked_sub(1) else {
+                return false;
+            };
+            match self.remaining.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
         self.observed.fetch_add(1, Ordering::SeqCst);
         self.event.notify();

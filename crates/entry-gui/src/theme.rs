@@ -1,584 +1,442 @@
-//! macOS-oriented visual system for the egui shell.
+//! GPUI visual tokens, typography, and atomic UI primitives.
 //!
-//! Inter (OFL) is bundled for real weight control — SF is a variable font and
-//! egui can only render its default instance. SF Mono / PingFang are loaded
-//! from the system at runtime when present (validated first — egui panics on
-//! unparsable font data).
+//! Enforces one unified corner-radius scale, one 14px SVG icon size token,
+//! non-clickable status capsules with leading indicator dot, label-free
+//! bottom-right toggles, and single blue section headers.
 
-use std::sync::Arc;
-
-use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin,
-    Pos2, Response, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
+use gpui::{
+    div, prelude::*, px, rgb, rgba, svg, AnyElement, CursorStyle, Div, ElementId, FontWeight, Hsla,
+    SharedString, Stateful, WindowAppearance,
 };
+use meshrix_entry_core::terminal::TerminalColor;
 
-// ── color tokens ────────────────────────────────────────────────────────────
-
-/// Semantic palette resolved per appearance. Named after macOS dynamic colors.
-#[derive(Clone, Copy)]
-pub struct Tokens {
-    pub dark: bool,
-    /// windowBackground — the canvas under everything.
-    pub window_bg: Color32,
-    /// Sidebar/source-list material (flat approximation — egui has no blur).
-    pub sidebar_bg: Color32,
-    /// Toolbar strip under the native title bar.
-    pub toolbar_bg: Color32,
-    /// Content cards / grouped surfaces.
-    pub card_bg: Color32,
-    /// Slightly raised surface for text inputs, combo boxes.
-    pub control_bg: Color32,
-    /// 1px hairlines.
-    pub hairline: Color32,
-    pub label: Color32,
-    pub secondary_label: Color32,
-    pub tertiary_label: Color32,
-    pub accent: Color32,
-    /// accent at low alpha — selected rows, tinted chips.
-    pub accent_soft: Color32,
-    pub green: Color32,
-    pub red: Color32,
-    pub orange: Color32,
-    /// Hover fill on neutral rows/buttons.
-    pub hover_fill: Color32,
-    /// Pressed fill on neutral rows/buttons.
-    pub pressed_fill: Color32,
-    /// Solid neutral gray — pills/dots that must stay readable.
-    pub neutral: Color32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Graphite,
 }
 
-pub fn tokens(dark: bool) -> Tokens {
-    if dark {
-        Tokens {
-            dark,
-            window_bg: Color32::from_rgb(0x1b, 0x1b, 0x1f),
-            sidebar_bg: Color32::from_rgb(0x20, 0x20, 0x25),
-            toolbar_bg: Color32::from_rgb(0x20, 0x20, 0x25),
-            card_bg: Color32::from_rgb(0x26, 0x26, 0x2b),
-            control_bg: Color32::from_rgb(0x32, 0x32, 0x38),
-            hairline: Color32::from_rgba_unmultiplied(255, 255, 255, 17),
-            label: Color32::from_rgba_unmultiplied(246, 246, 250, 235),
-            secondary_label: Color32::from_rgba_unmultiplied(235, 235, 245, 158),
-            tertiary_label: Color32::from_rgba_unmultiplied(235, 235, 245, 92),
-            accent: Color32::from_rgb(0x4c, 0x8d, 0xff),
-            accent_soft: Color32::from_rgba_unmultiplied(0x4c, 0x8d, 0xff, 42),
-            green: Color32::from_rgb(0x34, 0xc7, 0x59),
-            red: Color32::from_rgb(0xff, 0x45, 0x3a),
-            orange: Color32::from_rgb(0xff, 0x9f, 0x0a),
-            hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 13),
-            pressed_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 23),
-            neutral: Color32::from_rgb(0x8e, 0x8e, 0x96),
-        }
-    } else {
-        Tokens {
-            dark,
-            window_bg: Color32::from_rgb(0xf2, 0xf2, 0xf4),
-            sidebar_bg: Color32::from_rgb(0xe9, 0xe9, 0xec),
-            toolbar_bg: Color32::from_rgb(0xed, 0xed, 0xf0),
-            card_bg: Color32::from_rgb(0xff, 0xff, 0xff),
-            control_bg: Color32::from_rgb(0xf0, 0xf0, 0xf3),
-            hairline: Color32::from_rgba_unmultiplied(0, 0, 0, 18),
-            label: Color32::from_rgba_unmultiplied(0, 0, 0, 224),
-            secondary_label: Color32::from_rgba_unmultiplied(60, 60, 67, 158),
-            tertiary_label: Color32::from_rgba_unmultiplied(60, 60, 67, 92),
-            accent: Color32::from_rgb(0x0b, 0x5d, 0xff),
-            accent_soft: Color32::from_rgba_unmultiplied(0x0b, 0x5d, 0xff, 26),
-            green: Color32::from_rgb(0x1f, 0xa9, 0x4b),
-            red: Color32::from_rgb(0xd7, 0x00, 0x15),
-            orange: Color32::from_rgb(0xc9, 0x4f, 0x00),
-            hover_fill: Color32::from_rgba_unmultiplied(0, 0, 0, 10),
-            pressed_fill: Color32::from_rgba_unmultiplied(0, 0, 0, 18),
-            neutral: Color32::from_rgb(0x8e, 0x8e, 0x93),
-        }
-    }
-}
-
-/// Small status-tone palette behind a colored label (pills, dots).
-pub fn soft(tone: Color32) -> Color32 {
-    let [r, g, b, _] = tone.to_array();
-    Color32::from_rgba_unmultiplied(r, g, b, 30)
-}
-
-fn shade(c: Color32, factor: f32) -> Color32 {
-    let [r, g, b, a] = c.to_array();
-    Color32::from_rgba_premultiplied(
-        (r as f32 * factor) as u8,
-        (g as f32 * factor) as u8,
-        (b as f32 * factor) as u8,
-        a,
-    )
-}
-
-// ── type scale ──────────────────────────────────────────────────────────────
-
-fn fam(name: &str) -> FontFamily {
-    FontFamily::Name(Arc::from(name))
-}
-
-/// macOS text styles mapped onto Inter weights.
-#[derive(Clone, Copy)]
-pub enum Role {
-    /// 20pt display semibold — detail-pane titles.
-    Title2,
-    /// 13pt semibold — buttons, emphasized rows.
-    Headline,
-    /// 13pt regular — primary text.
-    Body,
-    /// 13pt medium — labels next to values.
-    BodyMedium,
-    /// 12pt regular — secondary text.
-    Callout,
-    /// 11pt regular — captions, metadata.
-    Footnote,
-    /// 10pt medium — pills, section headers.
-    Caption,
-    /// 12pt monospace.
-    Mono,
-    /// 10.5pt monospace — logs.
-    MonoSmall,
-}
-
-impl Role {
-    pub fn font(self) -> FontId {
+impl ThemePreference {
+    pub fn label(self) -> &'static str {
         match self {
-            Role::Title2 => FontId::new(20.0, fam("display-semibold")),
-            Role::Headline => FontId::new(13.0, fam("text-semibold")),
-            Role::Body => FontId::new(13.0, FontFamily::Proportional),
-            Role::BodyMedium => FontId::new(13.0, fam("text-medium")),
-            Role::Callout => FontId::new(12.0, FontFamily::Proportional),
-            Role::Footnote => FontId::new(11.0, FontFamily::Proportional),
-            Role::Caption => FontId::new(10.0, fam("text-medium")),
-            Role::Mono => FontId::new(12.0, FontFamily::Monospace),
-            Role::MonoSmall => FontId::new(10.5, FontFamily::Monospace),
+            Self::System => "跟随系统",
+            Self::Light => "雾白浅色",
+            Self::Graphite => "石墨深色",
         }
+    }
+
+    pub fn all() -> [Self; 3] {
+        [Self::System, Self::Light, Self::Graphite]
     }
 }
 
-pub fn rt(text: impl Into<String>, role: Role, color: Color32) -> RichText {
-    RichText::new(text.into()).font(role.font()).color(color)
+#[derive(Clone, Copy, Debug)]
+pub struct ThemeTokens {
+    pub app_bg: Hsla,
+    pub sidebar_bg: Hsla,
+    pub chrome_bg: Hsla,
+    pub pane_bg: Hsla,
+    pub surface_bg: Hsla,
+    pub terminal_bg: Hsla,
+    pub terminal_fg: Hsla,
+    pub input_bg: Hsla,
+    pub hover_bg: Hsla,
+    pub selected_bg: Hsla,
+    pub hairline: Hsla,
+    pub border_strong: Hsla,
+    pub fg: Hsla,
+    pub fg_muted: Hsla,
+    pub fg_subtle: Hsla,
+    pub accent: Hsla,
+    pub accent_soft: Hsla,
+    pub green: Hsla,
+    pub green_soft: Hsla,
+    pub amber: Hsla,
+    pub amber_soft: Hsla,
+    pub red: Hsla,
+    pub red_soft: Hsla,
+    pub neutral_soft: Hsla,
 }
 
-pub fn label(ui: &mut Ui, text: impl Into<String>, role: Role, color: Color32) -> Response {
-    ui.label(rt(text, role, color))
-}
-
-/// Truncate `text` so its rendered galley fits `max_width`; a clipped value
-/// ends with a single "…". Never wraps and never elides the middle — ids keep
-/// their identifying prefix.
-pub fn ellipsize(ui: &Ui, text: &str, role: Role, max_width: f32) -> String {
-    let font = role.font();
-    let fits = |s: &str| {
-        ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE))
-            .size()
-            .x
+pub fn resolve_theme(pref: ThemePreference, appearance: WindowAppearance) -> ThemeTokens {
+    let dark = match pref {
+        ThemePreference::System => {
+            matches!(
+                appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            )
+        }
+        ThemePreference::Light => false,
+        ThemePreference::Graphite => true,
     };
-    if fits(text) <= max_width {
-        return text.to_owned();
-    }
-    let budget = (max_width - fits("…")).max(0.0);
-    let chars: Vec<char> = text.chars().collect();
-    let (mut lo, mut hi) = (0usize, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if fits(&chars[..mid].iter().collect::<String>()) <= budget {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+    if dark {
+        ThemeTokens {
+            app_bg: rgb(0x16181c).into(),
+            sidebar_bg: rgb(0x1b1e23).into(),
+            chrome_bg: rgb(0x1b1e23).into(),
+            pane_bg: rgb(0x181b20).into(),
+            surface_bg: rgb(0x20242b).into(),
+            terminal_bg: rgb(0x121418).into(),
+            terminal_fg: rgb(0xe4e8ef).into(),
+            input_bg: rgb(0x14171b).into(),
+            hover_bg: rgba(0xffffff0f).into(),
+            selected_bg: rgba(0x4c8dff29).into(),
+            hairline: rgba(0xffffff17).into(),
+            border_strong: rgba(0xffffff2b).into(),
+            fg: rgb(0xedf0f5).into(),
+            fg_muted: rgb(0x9aa3b2).into(),
+            fg_subtle: rgb(0x697384).into(),
+            accent: rgb(0x5b9bff).into(),
+            accent_soft: rgba(0x5b9bff24).into(),
+            green: rgb(0x34c759).into(),
+            green_soft: rgba(0x34c75924).into(),
+            amber: rgb(0xff9f0a).into(),
+            amber_soft: rgba(0xff9f0a24).into(),
+            red: rgb(0xff5449).into(),
+            red_soft: rgba(0xff544926).into(),
+            neutral_soft: rgba(0x7c859426).into(),
         }
-    }
-    format!("{}…", chars[..lo].iter().collect::<String>())
-}
-
-// ── font + style install ─────────────────────────────────────────────────────
-
-fn push_system_font(fonts: &mut FontDefinitions, name: &str, path: &str, index: u32) {
-    if let Ok(bytes) = std::fs::read(path) {
-        // egui panics on unparsable font data — validate before registering.
-        if ab_glyph::FontVec::try_from_vec_and_index(bytes.clone(), index).is_ok() {
-            let mut data = FontData::from_owned(bytes);
-            data.index = index;
-            fonts.font_data.insert(name.to_owned(), Arc::new(data));
-        }
-    }
-}
-
-pub fn install(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    let add = |fonts: &mut FontDefinitions, name: &str, bytes: &'static [u8]| {
-        fonts
-            .font_data
-            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
-    };
-    add(
-        &mut fonts,
-        "inter",
-        include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-    );
-    add(
-        &mut fonts,
-        "inter-medium",
-        include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-    );
-    add(
-        &mut fonts,
-        "inter-semibold",
-        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-    );
-    add(
-        &mut fonts,
-        "inter-bold",
-        include_bytes!("../assets/fonts/Inter-Bold.ttf"),
-    );
-    add(
-        &mut fonts,
-        "display-semibold",
-        include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf"),
-    );
-    add(
-        &mut fonts,
-        "display-bold",
-        include_bytes!("../assets/fonts/InterDisplay-Bold.ttf"),
-    );
-
-    push_system_font(
-        &mut fonts,
-        "sf-mono",
-        "/System/Library/Fonts/SFNSMono.ttf",
-        0,
-    );
-    // CJK fallback — Inter covers Latin only.
-    push_system_font(&mut fonts, "cjk", "/System/Library/Fonts/PingFang.ttc", 0);
-    push_system_font(
-        &mut fonts,
-        "cjk-alt",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        0,
-    );
-
-    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
-    let mut order = vec!["inter".to_owned()];
-    for extra in ["cjk", "cjk-alt"] {
-        if fonts.font_data.contains_key(extra) {
-            order.push(extra.to_owned());
-        }
-    }
-    order.extend(proportional.iter().cloned());
-    *proportional = order;
-
-    let mono = fonts.families.entry(FontFamily::Monospace).or_default();
-    if fonts.font_data.contains_key("sf-mono") {
-        mono.insert(0, "sf-mono".to_owned());
-    }
-
-    for (alias, list) in [
-        ("text-medium", vec!["inter-medium", "inter"]),
-        ("text-semibold", vec!["inter-semibold", "inter"]),
-        ("text-bold", vec!["inter-bold", "inter-semibold"]),
-        (
-            "display-semibold",
-            vec!["display-semibold", "inter-semibold"],
-        ),
-        ("display-bold", vec!["display-bold", "inter-bold"]),
-    ] {
-        fonts
-            .families
-            .insert(fam(alias), list.into_iter().map(str::to_owned).collect());
-    }
-
-    ctx.set_fonts(fonts);
-}
-
-/// Apply the widget-level style for the current appearance. Re-run when the
-/// system theme flips.
-pub fn apply_style(ctx: &egui::Context, dark: bool) {
-    let t = tokens(dark);
-    let mut style = (*ctx.style()).clone();
-    style.visuals = if dark {
-        egui::Visuals::dark()
     } else {
-        egui::Visuals::light()
-    };
-    let v = &mut style.visuals;
-
-    v.panel_fill = t.window_bg;
-    v.window_fill = t.card_bg;
-    v.extreme_bg_color = t.control_bg;
-    v.faint_bg_color = t.control_bg;
-    v.hyperlink_color = t.accent;
-    v.selection.bg_fill = t.accent;
-    v.selection.stroke = Stroke::new(1.0, t.accent);
-    v.window_corner_radius = CornerRadius::same(12);
-    v.window_stroke = Stroke::new(1.0, t.hairline);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, t.hairline);
-
-    for w in [
-        &mut v.widgets.noninteractive,
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.fg_stroke = Stroke::new(1.0, t.label);
+        ThemeTokens {
+            app_bg: rgb(0xf5f7fa).into(),
+            sidebar_bg: rgb(0xedeff4).into(),
+            chrome_bg: rgb(0xf1f3f7).into(),
+            pane_bg: rgb(0xfafbfd).into(),
+            surface_bg: rgb(0xffffff).into(),
+            terminal_bg: rgb(0x15181e).into(),
+            terminal_fg: rgb(0xe6eaf2).into(),
+            input_bg: rgb(0xffffff).into(),
+            hover_bg: rgba(0x0f172a0b).into(),
+            selected_bg: rgba(0x1967d21c).into(),
+            hairline: rgba(0x0f172a17).into(),
+            border_strong: rgba(0x0f172a29).into(),
+            fg: rgb(0x171c26).into(),
+            fg_muted: rgb(0x525c6e).into(),
+            fg_subtle: rgb(0x7d8799).into(),
+            accent: rgb(0x1967d2).into(),
+            accent_soft: rgba(0x1967d217).into(),
+            green: rgb(0x1e8e3e).into(),
+            green_soft: rgba(0x1e8e3e1a).into(),
+            amber: rgb(0xc26401).into(),
+            amber_soft: rgba(0xc264011a).into(),
+            red: rgb(0xc5221f).into(),
+            red_soft: rgba(0xc5221f1a).into(),
+            neutral_soft: rgba(0x737d8f1a).into(),
+        }
     }
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.label);
-    v.widgets.inactive.weak_bg_fill = t.control_bg;
-    v.widgets.inactive.corner_radius = CornerRadius::same(6);
-    v.widgets.hovered.weak_bg_fill = t.hover_fill;
-    v.widgets.hovered.corner_radius = CornerRadius::same(6);
-    v.widgets.active.weak_bg_fill = t.pressed_fill;
-    v.widgets.active.corner_radius = CornerRadius::same(6);
-
-    let s = &mut style.spacing;
-    s.item_spacing = Vec2::new(8.0, 8.0);
-    s.button_padding = Vec2::new(12.0, 5.0);
-    s.indent = 18.0;
-    s.interact_size = Vec2::new(18.0, 18.0);
-    s.scroll = egui::style::ScrollStyle::thin();
-    s.scroll.floating = true;
-    s.scroll.bar_width = 6.0;
-
-    use egui::TextStyle;
-    style.text_styles.insert(
-        TextStyle::Heading,
-        FontId::new(20.0, fam("display-semibold")),
-    );
-    style.text_styles.insert(TextStyle::Body, Role::Body.font());
-    style
-        .text_styles
-        .insert(TextStyle::Button, Role::Headline.font());
-    style
-        .text_styles
-        .insert(TextStyle::Small, Role::Footnote.font());
-    style
-        .text_styles
-        .insert(TextStyle::Monospace, Role::Mono.font());
-
-    ctx.set_style(style);
 }
 
-// ── primitives ──────────────────────────────────────────────────────────────
-
-pub fn hairline_bottom(ui: &mut Ui, t: &Tokens) {
-    let r = ui.max_rect();
-    ui.painter()
-        .hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, t.hairline));
-}
-
-/// Clickable disclosure triangle (painted — avoids missing-glyph boxes).
-pub fn disclosure(ui: &mut Ui, t: &Tokens, expanded: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::click());
-    let c = rect.center();
-    let pts = if expanded {
-        [
-            Pos2::new(c.x - 4.0, c.y - 3.0),
-            Pos2::new(c.x + 4.0, c.y - 3.0),
-            Pos2::new(c.x, c.y + 4.0),
-        ]
-    } else {
-        [
-            Pos2::new(c.x - 3.0, c.y - 4.0),
-            Pos2::new(c.x - 3.0, c.y + 4.0),
-            Pos2::new(c.x + 4.0, c.y),
-        ]
-    };
-    ui.painter().add(egui::Shape::convex_polygon(
-        pts.to_vec(),
-        t.tertiary_label,
-        Stroke::NONE,
-    ));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+/// Platform-native UI font family (never Inter/Roboto/Arial).
+pub fn ui_font_family() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "PingFang SC"
     }
-    resp
+    #[cfg(target_os = "windows")]
+    {
+        "Microsoft YaHei UI"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Noto Sans CJK SC"
+    }
 }
 
-/// Uppercase micro label above sidebar sections and page groups.
-pub fn section_label(ui: &mut Ui, t: &Tokens, text: &str) {
-    label(ui, text.to_uppercase(), Role::Caption, t.tertiary_label);
+/// Platform-native crisp monospace font family.
+pub fn mono_font_family() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Consolas"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "DejaVu Sans Mono"
+    }
 }
 
-/// Small filled capsule for state — semantic tone + leading dot + soft wash.
-pub fn status_pill(ui: &mut Ui, tone: Color32, text: &str) {
-    let font = Role::Caption.font();
-    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, tone));
-    let size = galley.size() + Vec2::new(20.0, 6.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(size.y as u8 / 2), soft(tone));
-    ui.painter()
-        .circle_filled(Pos2::new(rect.left() + 9.0, rect.center().y), 2.5, tone);
-    ui.painter().galley(
-        Pos2::new(rect.left() + 15.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        tone,
-    );
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+/// Consistent 14px SVG icon token across all surfaces.
+pub fn icon(path: &'static str, color: Hsla) -> gpui::Svg {
+    svg()
+        .path(path)
+        .size(px(14.0))
+        .text_color(color)
+        .flex_shrink_0()
 }
 
-#[derive(Clone, Copy)]
-pub enum Btn {
-    /// Filled accent — the single primary action of a surface.
+/// Single blue section header — never dual gray+black stacked headers.
+pub fn section_title(t: &ThemeTokens, title: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.accent)
+        .child(title.into())
+}
+
+/// Compact form label above an input control.
+pub fn field_label(t: &ThemeTokens, label: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.fg_muted)
+        .child(label.into())
+}
+
+/// Hairline horizontal divider separating logical category groups.
+pub fn divider(t: &ThemeTokens) -> Div {
+    div().w_full().h(px(1.0)).bg(t.hairline).flex_shrink_0()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapsuleTone {
+    Active,
+    Accent,
+    Warn,
+    Danger,
+    Neutral,
+}
+
+/// Non-clickable status capsule (dot + short text, unified 6px radius).
+pub fn status_capsule(t: &ThemeTokens, tone: CapsuleTone, label: impl Into<SharedString>) -> Div {
+    let (fg, bg) = match tone {
+        CapsuleTone::Active => (t.green, t.green_soft),
+        CapsuleTone::Accent => (t.accent, t.accent_soft),
+        CapsuleTone::Warn => (t.amber, t.amber_soft),
+        CapsuleTone::Danger => (t.red, t.red_soft),
+        CapsuleTone::Neutral => (t.fg_muted, t.neutral_soft),
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .flex_shrink_0()
+        .child(div().size(px(5.5)).rounded(px(3.0)).bg(fg))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(label.into()),
+        )
+}
+
+/// Label-free graphical Toggle switch for card bottom-right placement.
+pub fn toggle_switch(id: impl Into<ElementId>, t: &ThemeTokens, enabled: bool) -> Stateful<Div> {
+    let track_bg = if enabled { t.green } else { t.neutral_soft };
+    let border_col = if enabled { t.green } else { t.border_strong };
+    let knob_bg: Hsla = rgb(0xffffff).into();
+    div()
+        .id(id.into())
+        .w(px(32.0))
+        .h(px(18.0))
+        .rounded(px(6.0))
+        .bg(track_bg)
+        .border_1()
+        .border_color(border_col)
+        .px(px(2.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .cursor(CursorStyle::PointingHand)
+        .when(enabled, |d| d.justify_end())
+        .when(!enabled, |d| d.justify_start())
+        .child(div().size(px(12.0)).rounded(px(4.0)).bg(knob_bg))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonVariant {
     Primary,
-    /// Bordered neutral — regular macOS push button.
-    Bordered,
-    /// No chrome until hover — toolbar/secondary actions.
-    Quiet,
+    Secondary,
+    Danger,
 }
 
-/// Hand-painted macOS push button: explicit hover/press/disabled states.
-pub fn button(ui: &mut Ui, t: &Tokens, text: &str, kind: Btn, enabled: bool) -> Response {
-    let font = match kind {
-        Btn::Primary => Role::Headline.font(),
-        _ => Role::BodyMedium.font(),
+pub fn action_button(
+    id: impl Into<ElementId>,
+    t: &ThemeTokens,
+    label: impl Into<SharedString>,
+    icon_path: Option<&'static str>,
+    variant: ButtonVariant,
+    disabled: bool,
+) -> Stateful<Div> {
+    let white: Hsla = rgb(0xffffff).into();
+    let (bg, border_c, fg, hover_bg) = match variant {
+        ButtonVariant::Primary => (t.accent, t.accent, white, t.accent.opacity(0.88)),
+        ButtonVariant::Secondary => (t.surface_bg, t.hairline, t.fg, t.hover_bg),
+        ButtonVariant::Danger => (t.red_soft, t.red.opacity(0.45), t.red, t.red.opacity(0.22)),
     };
-    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, t.label));
-    let desired = Vec2::new(galley.size().x + 28.0, 26.0);
-    let sense = if enabled {
-        Sense::click()
+    let mut el = div()
+        .id(id.into())
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border_c)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .flex_shrink_0()
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg);
+    if disabled {
+        el = el.opacity(0.45).cursor(CursorStyle::Arrow);
     } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+        el = el
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| s.bg(hover_bg));
+    }
+    if let Some(p) = icon_path {
+        el = el.child(icon(p, fg));
+    }
+    el.child(label.into())
+}
 
-    let (mut fill, mut stroke, mut text_color) = match kind {
-        Btn::Primary => (t.accent, Stroke::NONE, Color32::WHITE),
-        Btn::Bordered => (t.card_bg, Stroke::new(1.0, t.hairline), t.label),
-        Btn::Quiet => (Color32::TRANSPARENT, Stroke::NONE, t.secondary_label),
-    };
-    if enabled {
-        if resp.hovered() {
-            fill = match kind {
-                Btn::Primary => shade(t.accent, 0.86),
-                Btn::Quiet => t.hover_fill,
-                _ => shade(t.card_bg, if t.dark { 1.12 } else { 0.97 }),
-            };
-            if matches!(kind, Btn::Quiet) {
-                text_color = t.label;
-            }
-        }
-        if resp.hovered() && ui.input(|i| i.pointer.primary_down()) {
-            fill = match kind {
-                Btn::Primary => shade(t.accent, 0.74),
-                _ => t.pressed_fill,
-            };
-        }
+/// Segmented option button sharing the unified 6px control radius.
+pub fn segmented_option(
+    id: impl Into<ElementId>,
+    t: &ThemeTokens,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    let (bg, border_c, fg) = if selected {
+        (t.accent_soft, t.accent, t.accent)
     } else {
-        fill = Color32::TRANSPARENT;
-        if matches!(kind, Btn::Primary) {
-            fill = t.accent_soft;
-        }
-        text_color = t.tertiary_label;
-        stroke = if matches!(kind, Btn::Quiet) {
-            Stroke::NONE
+        (t.surface_bg, t.hairline, t.fg_muted)
+    };
+    let hover_bg = t.hover_bg;
+    div()
+        .id(id.into())
+        .h(px(26.0))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border_c)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+        .text_size(px(11.5))
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
         } else {
-            Stroke::new(stroke.width, stroke.color.linear_multiply(0.5))
-        };
-    }
-
-    if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-    }
-    if stroke != Stroke::NONE {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(7),
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-    }
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, text_color);
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, text));
-    if enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-// ── icons ───────────────────────────────────────────────────────────────────
-
-/// Small painted glyphs — egui has no icon font, so each is drawn from
-/// strokes at a fixed optical size.
-#[derive(Clone, Copy)]
-pub enum Icon {
-    Endpoint,
-}
-
-fn arc_points(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
-    const N: usize = 18;
-    (0..=N)
-        .map(|i| {
-            let a = a0 + (a1 - a0) * (i as f32 / N as f32);
-            Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+            FontWeight::MEDIUM
         })
-        .collect()
+        .text_color(fg)
+        .child(label.into())
 }
 
-pub fn paint_icon(p: &egui::Painter, kind: Icon, center: Pos2, size: f32, color: Color32) {
-    let s = Stroke::new((size / 9.5).max(1.0), color);
-    let c = center;
-    match kind {
-        Icon::Endpoint => {
-            p.circle_filled(c, size * 0.1, color);
-            for r in [size * 0.28, size * 0.45] {
-                p.add(egui::Shape::line(arc_points(c, r, -0.8, 0.8), s));
-                p.add(egui::Shape::line(
-                    arc_points(c, r, std::f32::consts::PI - 0.8, std::f32::consts::PI + 0.8),
-                    s,
-                ));
-            }
+/// Icon-only chrome button (28x28, 6px radius).
+pub fn chrome_icon_button(
+    id: impl Into<ElementId>,
+    t: &ThemeTokens,
+    icon_path: &'static str,
+    active: bool,
+    danger: bool,
+) -> Stateful<Div> {
+    let fg = if danger {
+        t.red
+    } else if active {
+        t.accent
+    } else {
+        t.fg_muted
+    };
+    let bg: Hsla = if active {
+        t.accent_soft
+    } else {
+        rgba(0x00000000).into()
+    };
+    let hover_bg = t.hover_bg;
+    div()
+        .id(id.into())
+        .size(px(28.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(hover_bg))
+        .child(icon(icon_path, fg))
+}
+
+/// Key-value metadata row inside detail panes.
+pub fn kv_row(
+    t: &ThemeTokens,
+    key: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    mono: bool,
+) -> AnyElement {
+    let mut val = div()
+        .text_size(px(12.0))
+        .text_color(t.fg)
+        .min_w_0()
+        .overflow_hidden()
+        .child(value.into());
+    if mono {
+        val = val.font_family(mono_font_family());
+    }
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .py(px(4.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(t.fg_muted)
+                .flex_shrink_0()
+                .child(key.into()),
+        )
+        .child(val)
+        .into_any_element()
+}
+
+/// Map `entry_core::terminal::TerminalColor` onto ANSI palette colors on dark terminal canvas.
+pub fn terminal_color_to_hsla(color: TerminalColor) -> Option<Hsla> {
+    match color {
+        TerminalColor::Default => None,
+        TerminalColor::Ansi16(idx) | TerminalColor::Indexed(idx) => Some(ansi_256_to_hsla(idx)),
+        TerminalColor::Rgb(r, g, b) => {
+            let packed = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            Some(rgb(packed).into())
         }
     }
 }
 
-// ── grouped surfaces ────────────────────────────────────────────────────────
-
-/// iOS-style group container: solid fill, hairline edge, rows inside use
-/// [`grow`] so separators stay inset.
-pub fn group_frame(t: &Tokens) -> Frame {
-    Frame::new()
-        .fill(t.card_bg)
-        .corner_radius(CornerRadius::same(10))
-        .stroke(Stroke::new(1.0, t.hairline))
-        .inner_margin(Margin::symmetric(0, 2))
-}
-
-/// Render a [`group_frame`] stretched to the available width — a frame sizes
-/// to its content, so groups need an explicit width claim.
-pub fn group(ui: &mut Ui, t: &Tokens, add: impl FnOnce(&mut Ui)) {
-    group_frame(t).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        add(ui);
-    });
-}
-
-/// One row inside a [`group_frame`]: inset hairline above unless `first`,
-/// 14px side margins, vertically centered content.
-pub fn grow(ui: &mut Ui, t: &Tokens, first: bool, add: impl FnOnce(&mut Ui)) {
-    if !first {
-        let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-        ui.painter().hline(
-            rect.left() + 14.0..=rect.right(),
-            rect.center().y,
-            Stroke::new(1.0, t.hairline),
-        );
+fn ansi_256_to_hsla(idx: u8) -> Hsla {
+    const BASE_16: [u32; 16] = [
+        0x1e222a, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xd7dae0, 0x5c6370,
+        0xff7b72, 0x7ee787, 0xf2cc60, 0x79c0ff, 0xd2a8ff, 0x76e3ea, 0xffffff,
+    ];
+    if (idx as usize) < 16 {
+        return rgb(BASE_16[idx as usize]).into();
     }
-    ui.vertical(|ui| {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.add_space(14.0);
-            add(ui);
-        });
-        ui.add_space(8.0);
-    });
-}
-
-/// Rounded text-input frame matching macOS field styling.
-pub fn input_frame(t: &Tokens) -> Frame {
-    Frame::new()
-        .fill(t.control_bg)
-        .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, t.hairline))
-        .inner_margin(Margin::symmetric(10, 8))
+    if idx < 232 {
+        let c = idx - 16;
+        let r = c / 36;
+        let g = (c % 36) / 6;
+        let b = c % 6;
+        let step = |v: u8| if v == 0 { 0u32 } else { 55 + (v as u32) * 40 };
+        return rgb((step(r) << 16) | (step(g) << 8) | step(b)).into();
+    }
+    let gray = 8 + ((idx - 232) as u32) * 10;
+    rgb((gray << 16) | (gray << 8) | gray).into()
 }

@@ -84,6 +84,24 @@ pub enum ManagedEndpointState {
     Revoked,
 }
 
+/// Detached task attestation relayed byte-for-byte from the submitting
+/// authority; verified on the device against the organization policy sheet
+/// and pinned local Ed25519 keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedSignature {
+    pub algorithm: String,
+    pub key_id: String,
+    pub payload: Value,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedSignaturePolicyResponse {
+    pub policy: Option<Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedTaskAssignment {
@@ -100,6 +118,8 @@ pub struct ManagedTaskAssignment {
     pub input: Value,
     pub lease_id: String,
     pub lease_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<ManagedSignature>,
 }
 
 impl ManagedTaskAssignment {
@@ -176,6 +196,8 @@ pub struct ManagedTaskView {
     /// Logical workspace binding echoed from the request; empty when none.
     #[serde(default)]
     pub workspace_id: String,
+    #[serde(default)]
+    pub signature: Option<ManagedSignature>,
     /// Required nullable projection fields — a missing key is malformed,
     /// not an absent value.
     pub result: Value,

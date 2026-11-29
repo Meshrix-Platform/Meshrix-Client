@@ -202,25 +202,23 @@ function sourceDlopenCandidates(metadata, component) {
   }
 
   const candidates = new Set();
-  if (featuresByPackage.has("glutin")) {
+  if (featuresByPackage.get("ash")?.has("loaded")) {
+    candidates.add("libvulkan.so.1");
+  }
+  if (featuresByPackage.get("khronos-egl")?.has("dynamic")) {
     candidates.add("libEGL.so.1");
-    candidates.add("libGL.so.1");
   }
-  if (featuresByPackage.get("glutin")?.has("glx")) candidates.add("libXrender.so.1");
-  if (featuresByPackage.get("wayland-sys")?.has("dlopen")) {
-    candidates.add("libwayland-client.so.0");
-    candidates.add("libwayland-cursor.so.0");
-    candidates.add("libwayland-egl.so.1");
+  const waylandFeatures = featuresByPackage.get("wayland-sys");
+  if (waylandFeatures?.has("dlopen")) {
+    if (waylandFeatures.has("client")) candidates.add("libwayland-client.so.0");
+    if (waylandFeatures.has("cursor")) candidates.add("libwayland-cursor.so.0");
+    if (waylandFeatures.has("egl")) candidates.add("libwayland-egl.so.1");
   }
-  if (featuresByPackage.has("xkbcommon-dl")) {
-    candidates.add("libxkbcommon.so.0");
-    if (featuresByPackage.get("xkbcommon-dl")?.has("x11")) candidates.add("libxkbcommon-x11.so.0");
+  if (featuresByPackage.get("x11rb")?.has("dl-libxcb")) {
+    candidates.add("libxcb.so.1");
   }
-  if (featuresByPackage.get("winit")?.has("x11")) {
-    candidates.add("libX11.so.6");
-    candidates.add("libXcursor.so.1");
-    candidates.add("libXi.so.6");
-    candidates.add("libX11-xcb.so.1");
+  if (featuresByPackage.get("yeslogic-fontconfig-sys")?.has("dlopen")) {
+    candidates.add("libfontconfig.so.1");
   }
   return Object.freeze([...candidates].sort((left, right) => left.localeCompare(right)));
 }
@@ -785,16 +783,6 @@ async function collectCargoLicenseInventory(metadata) {
       }
     }
 
-    // These dependencies keep their original notices outside the crate root.
-    // Use only their known source layout, never an arbitrary ancestor search.
-    if (dependency.name === "epaint_default_fonts") {
-      for (const name of ["Hack-Regular.txt", "emoji-icon-font-mit-license.txt", "OFL.txt", "UFL.txt"]) {
-        candidatePaths.set(path.join(packageDir, "fonts", name), {
-          root: packageDir,
-          name: `fonts/${name}`
-        });
-      }
-    }
 
     const copiedPaths = [];
     const dependencyDirName = `${safeToken(dependency.name, "package_name")}-${safeToken(dependency.version, "package_version")}`;

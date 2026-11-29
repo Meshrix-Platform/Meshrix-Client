@@ -11,13 +11,147 @@ use serde::{Deserialize, Serialize};
 
 use crate::custody::{select_custody_adapter, CustodyAdapter, CustodyOptions, CustodyPreference};
 use crate::error::{entry_error, Result};
+use crate::sandbox::SandboxMode;
 
 use super::schema::{compile_managed_schema, default_object_schema};
+use super::signature::{parse_verifying_key, TrustedSigningKey};
 use super::wire::device_credential_ok;
 
 pub const MANAGED_CONFIG_SCHEMA: &str = "meshrix-managed-config-1";
 pub const MANAGED_DIR_NAME: &str = "managed";
 pub const MANAGED_CREDENTIAL_REF_PREFIX: &str = "meshrix.managed-endpoint.credential";
+pub const DEFAULT_MAILBOX_CAPACITY: usize = 64;
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 30_000;
+pub const MIN_POLL_INTERVAL_MS: u64 = 1_000;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Local permission sovereignty mode for a capability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalMode {
+    /// Routine inside-workspace operations follow normal governance, while
+    /// high-risk or out-of-bounds operations require explicit local device
+    /// operator approval.
+    #[default]
+    SandboxGuarded,
+    /// Every permission prompt requires explicit local operator approval on
+    /// this device and is never satisfied by remote approval alone.
+    StrictLocal,
+    /// Every mutating or shell permission prompt is automatically denied.
+    ReadOnly,
+}
+
+/// Per-capability controlled execution policy configured on this device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionSecurityPolicy {
+    #[serde(default)]
+    pub sandbox_mode: SandboxMode,
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
+    #[serde(default)]
+    pub require_signature: bool,
+    /// Wrap cloud prompts in a randomized untrusted-task nonce boundary.
+    #[serde(default = "default_true")]
+    pub prompt_envelope: bool,
+}
+
+impl Default for ExecutionSecurityPolicy {
+    fn default() -> Self {
+        Self {
+            sandbox_mode: SandboxMode::default(),
+            approval_mode: ApprovalMode::default(),
+            require_signature: false,
+            prompt_envelope: true,
+        }
+    }
+}
+
+/// Local pull-only mailbox retention and polling controls. Cloud eviction
+/// never deletes the device's retained journal copies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailboxSettings {
+    #[serde(default = "default_mailbox_capacity")]
+    pub max_retained_tasks: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub quarantine_suspicious: bool,
+}
+
+fn default_mailbox_capacity() -> usize {
+    DEFAULT_MAILBOX_CAPACITY
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for MailboxSettings {
+    fn default() -> Self {
+        Self {
+            max_retained_tasks: DEFAULT_MAILBOX_CAPACITY,
+            poll_interval_ms: None,
+            quarantine_suspicious: true,
+        }
+    }
+}
+
+impl MailboxSettings {
+    pub fn is_default(&self) -> bool {
+        self.max_retained_tasks == DEFAULT_MAILBOX_CAPACITY
+            && self.poll_interval_ms.is_none()
+            && self.quarantine_suspicious
+    }
+
+    pub fn poll_interval_ms(&self) -> u64 {
+        self.poll_interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS)
+    }
+}
+
+/// Device-level controlled execution and signature settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedSecuritySettings {
+    #[serde(default)]
+    pub require_signature: bool,
+    /// Explicit local opt-in permitting unsigned task execution when no
+    /// organization signature policy has been synced yet (local development
+    /// only). Defaults to `false` (fail closed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unsigned_without_policy: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_keys: Vec<TrustedSigningKey>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub capability_policies: BTreeMap<String, ExecutionSecurityPolicy>,
+    /// Explicit opt-in for cloud organization policy as advisory input. When
+    /// false, this device's policy is the sole execution authority.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_advisory_org_policy: bool,
+    /// Local command-interception policy, editable by the device operator.
+    #[serde(default, skip_serializing_if = "super::defense::CommandDefensePolicy::is_default")]
+    pub command_defense: super::defense::CommandDefensePolicy,
+    /// Absolute local paths hidden from sandboxed task reads, typically
+    /// sibling repositories outside the bound workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shielded_read_paths: Vec<String>,
+}
+
+impl ManagedSecuritySettings {
+    pub fn is_default(&self) -> bool {
+        !self.require_signature
+            && !self.allow_unsigned_without_policy
+            && self.trusted_keys.is_empty()
+            && self.capability_policies.is_empty()
+            && !self.accept_advisory_org_policy
+            && self.command_defense.is_default()
+            && self.shielded_read_paths.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -121,6 +255,36 @@ pub struct ManagedConfig {
     /// Pending-outcome upload retry interval in milliseconds.
     #[serde(default)]
     pub upload_retry_ms: Option<u64>,
+    /// Controlled execution, sandbox, approval and signature pins.
+    #[serde(default, skip_serializing_if = "ManagedSecuritySettings::is_default")]
+    pub security: ManagedSecuritySettings,
+    /// Pull-only mailbox retention, polling and quarantine controls.
+    #[serde(default, skip_serializing_if = "MailboxSettings::is_default")]
+    pub mailbox: MailboxSettings,
+}
+
+impl Default for ManagedConfig {
+    fn default() -> Self {
+        Self {
+            schema: MANAGED_CONFIG_SCHEMA.to_string(),
+            server_origin: String::new(),
+            allow_insecure_loopback_http: false,
+            private_ca_pem: None,
+            credential_ref: None,
+            endpoint_id: None,
+            organization_id: None,
+            tenant_id: None,
+            commands: Vec::new(),
+            agent_profiles: Vec::new(),
+            workspaces: Vec::new(),
+            concurrency: None,
+            poll_wait_ms: None,
+            heartbeat_ms: None,
+            upload_retry_ms: None,
+            security: ManagedSecuritySettings::default(),
+            mailbox: MailboxSettings::default(),
+        }
+    }
 }
 
 impl ManagedConfig {
@@ -135,7 +299,7 @@ impl ManagedConfig {
     }
 
     pub fn poll_wait_ms(&self) -> u64 {
-        self.poll_wait_ms.unwrap_or(30_000)
+        self.poll_wait_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS)
     }
 
     pub fn heartbeat_ms(&self) -> u64 {
@@ -144,6 +308,14 @@ impl ManagedConfig {
 
     pub fn upload_retry_ms(&self) -> u64 {
         self.upload_retry_ms.unwrap_or(5_000)
+    }
+
+    pub fn capability_policy(&self, capability_id: &str) -> ExecutionSecurityPolicy {
+        self.security
+            .capability_policies
+            .get(capability_id)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -340,6 +512,26 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
     if config.heartbeat_ms() == 0 || config.upload_retry_ms() == 0 {
         return Err(invalid("heartbeat/retry intervals must be positive"));
     }
+    if !(1..=4096).contains(&config.mailbox.max_retained_tasks) {
+        return Err(invalid("mailbox maxRetainedTasks must be within 1..=4096"));
+    }
+    if let Some(interval) = config.mailbox.poll_interval_ms {
+        if !(MIN_POLL_INTERVAL_MS..=3_600_000).contains(&interval) {
+            return Err(invalid(
+                "mailbox pollIntervalMs must be within 1000..=3600000",
+            ));
+        }
+    }
+    if config
+        .security
+        .shielded_read_paths
+        .iter()
+        .any(|path| path.is_empty() || path.contains('\0') || !Path::new(path).is_absolute())
+    {
+        return Err(invalid(
+            "shieldedReadPaths must be nonempty absolute paths without NUL",
+        ));
+    }
     if config.commands.len() + config.agent_profiles.len() > 256 {
         return Err(invalid("at most 256 capabilities may be configured"));
     }
@@ -467,6 +659,32 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
             if encoded.len() > 4 * 1024 {
                 return Err(invalid("workspace hints are bounded to 4KiB"));
             }
+        }
+    }
+    if config.security.trusted_keys.len() > 64 {
+        return Err(invalid("at most 64 trusted signing keys may be configured"));
+    }
+    let mut key_ids = std::collections::HashSet::new();
+    for key in &config.security.trusted_keys {
+        if key.key_id.is_empty()
+            || key.key_id.len() > 160
+            || !key
+                .key_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+            || !key_ids.insert(key.key_id.clone())
+        {
+            return Err(invalid(
+                "trusted signing key identifiers must be unique and bounded",
+            ));
+        }
+        parse_verifying_key(&key.public_key)?;
+    }
+    for cap_id in config.security.capability_policies.keys() {
+        if !capability_id_ok(cap_id) {
+            return Err(invalid(
+                "security capability policy keys must be canonical capability ids",
+            ));
         }
     }
     Ok(())

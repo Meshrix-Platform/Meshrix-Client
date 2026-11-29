@@ -3,664 +3,336 @@
 // so tracing output stays visible.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Meshrix Entry — managed-endpoint desktop shell on `entry-core`.
-//!
-//! A background tokio worker owns the single `ManagedService`; while the
-//! device service runs it also owns the single `ManagedRuntime` under the
-//! kernel owner lock — a second UI or daemon can never execute the same
-//! device state. The egui UI is fully message-driven (`Action` → worker,
-//! `Event` → UI) so the render loop never blocks on the network, the
-//! journal or the child executor.
+//! Meshrix Entry — native GPU-accelerated managed-endpoint desktop shell (GPUI).
 
-use std::sync::Arc;
-
-use eframe::egui;
-use meshrix_entry_core::managed::config::{
-    default_data_dir, device_credential, load_managed_config, managed_dir, select_managed_custody,
-    set_server_origin, ManagedConfig, MANAGED_CONFIG_SCHEMA,
-};
-use meshrix_entry_core::managed::journal::ManagedJournalRecord;
-use meshrix_entry_core::managed::runtime::{ManagedOutputChunk, ManagedOutputStream};
-use meshrix_entry_core::managed::service::{ManagedService, ManagedServiceStatus};
-use tokio::sync::mpsc;
-
+mod app;
+mod assets;
+mod text_input;
 mod theme;
-use theme::Role;
+mod views;
+mod worker;
 
-// ── message plumbing ────────────────────────────────────────────────────────
+use std::path::PathBuf;
 
-enum Action {
-    /// Configure the server origin (and the optional loopback development
-    /// flag) behind the owner lock.
-    Init { origin: String, loopback: bool },
-    /// Bind this device to the organization with an enrollment token.
-    Enroll { token: String },
-    /// Start the managed runtime on this device.
-    StartRun,
-    /// Graceful stop — closes admission, drains live work, keeps
-    /// control-only polling until the runtime settles.
-    StopRun,
-    /// Read one output chunk for the selected task.
-    Output {
-        task_id: String,
-        stream: ManagedOutputStream,
-        offset: u64,
-    },
+use anyhow::{bail, Context};
+use gpui::{px, size, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use meshrix_entry_core::managed::config::default_data_dir;
+
+use crate::app::EntryWorkspace;
+use crate::assets::EmbeddedAssets;
+use crate::text_input::bind_text_input_keys;
+use crate::worker::spawn_worker;
+
+const DEFAULT_WINDOW_WIDTH: f32 = 900.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 580.0;
+const MIN_WINDOW_WIDTH: f32 = 760.0;
+const MIN_WINDOW_HEIGHT: f32 = 500.0;
+
+#[derive(Debug, PartialEq, Eq)]
+struct GuiOptions {
+    data_dir: Option<PathBuf>,
+    custody: String,
+    custody_secret: Option<String>,
 }
 
-enum Event {
-    Status(Box<ManagedServiceStatus>),
-    Tasks(Vec<ManagedJournalRecord>),
-    Output {
-        task_id: String,
-        chunk: ManagedOutputChunk,
-    },
-    Log(String),
+#[derive(Debug, PartialEq, Eq)]
+enum EarlyExit {
+    Version,
+    Help,
 }
 
-struct Bridge {
-    action_tx: mpsc::UnboundedSender<Action>,
-    event_rx: mpsc::UnboundedReceiver<Event>,
+fn usage_text() -> &'static str {
+    concat!(
+        "meshrix-entry-gui ",
+        env!("CARGO_PKG_VERSION"),
+        "\nMeshrix Entry GPUI desktop shell\n\n",
+        "USAGE:\n",
+        "    meshrix-entry-gui [OPTIONS]\n\n",
+        "OPTIONS:\n",
+        "    --data-dir <PATH>          Managed state directory (or MESHRIX_ENTRY_DATA_DIR)\n",
+        "    --custody <auto|file>      Custody adapter preference (or MESHRIX_CUSTODY)\n",
+        "    --custody-secret <HEX64>   64-hex wrap key for file custody (or MESHRIX_CUSTODY_SECRET)\n",
+        "    -h, --help                 Print help information\n",
+        "    -V, --version              Print version information\n"
+    )
 }
 
-/// File-custody secret from the environment — mirrors the CLI; absent
-/// means the system custody preference resolves.
-fn wrap_secret() -> Option<[u8; 32]> {
-    let raw = std::env::var("MESHRIX_CUSTODY_SECRET").ok()?;
-    let raw = raw.trim();
+fn parse_cli_args_from<I, S>(
+    args: I,
+    env_data_dir: Option<PathBuf>,
+    env_custody: Option<String>,
+    env_custody_secret: Option<String>,
+) -> anyhow::Result<Result<GuiOptions, EarlyExit>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut data_dir = env_data_dir;
+    let mut custody = env_custody.unwrap_or_else(|| "auto".to_string());
+    let mut custody_secret = env_custody_secret;
+
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_ref() {
+            "-V" | "--version" => return Ok(Err(EarlyExit::Version)),
+            "-h" | "--help" => return Ok(Err(EarlyExit::Help)),
+            "--data-dir" => {
+                let val = iter.next().context("--data-dir requires a path value")?;
+                data_dir = Some(PathBuf::from(val.as_ref()));
+            }
+            "--custody" => {
+                custody = iter
+                    .next()
+                    .context("--custody requires a value")?
+                    .as_ref()
+                    .to_string();
+            }
+            "--custody-secret" => {
+                custody_secret = Some(
+                    iter.next()
+                        .context("--custody-secret requires a hex value")?
+                        .as_ref()
+                        .to_string(),
+                );
+            }
+            // macOS LaunchServices may pass `-psn_0_...` when opening `.app` bundles.
+            other if other.starts_with("-psn_") => {}
+            other => bail!("unexpected argument '{other}'; pass --help for usage"),
+        }
+    }
+
+    Ok(Ok(GuiOptions {
+        data_dir,
+        custody,
+        custody_secret,
+    }))
+}
+
+fn parse_cli_args() -> anyhow::Result<Result<GuiOptions, EarlyExit>> {
+    parse_cli_args_from(
+        std::env::args().skip(1),
+        std::env::var_os("MESHRIX_ENTRY_DATA_DIR").map(PathBuf::from),
+        std::env::var("MESHRIX_CUSTODY").ok(),
+        std::env::var("MESHRIX_CUSTODY_SECRET").ok(),
+    )
+}
+
+fn parse_wrap_secret(custody: &str, secret: Option<&str>) -> anyhow::Result<Option<[u8; 32]>> {
+    match custody.trim() {
+        "auto" => {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                let _ = secret;
+                Ok(None)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                if let Some(raw) = secret.map(str::trim).filter(|s| !s.is_empty()) {
+                    return decode_hex_32(raw).map(Some);
+                }
+                Ok(None)
+            }
+        }
+        "file" => {
+            let raw = secret
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("--custody file requires --custody-secret (64 hex chars)")?;
+            decode_hex_32(raw).map(Some)
+        }
+        other => bail!("unsupported custody mode '{other}'; expected 'auto' or 'file'"),
+    }
+}
+
+fn decode_hex_32(raw: &str) -> anyhow::Result<[u8; 32]> {
     if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+        bail!("custody secret must be exactly 64 hexadecimal characters");
     }
     let bytes: Vec<u8> = (0..64)
         .step_by(2)
         .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).ok())
-        .collect::<Option<_>>()?;
-    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+        .collect::<Option<_>>()
+        .context("invalid hexadecimal custody secret")?;
+    <[u8; 32]>::try_from(bytes.as_slice()).context("custody secret length mismatch")
 }
 
-fn spawn_worker(service: ManagedService) -> (Bridge, std::thread::JoinHandle<()>) {
-    let (action_tx, action_rx) = mpsc::unbounded_channel::<Action>();
-    let (event_tx, event_rx) = mpsc::unbounded_channel::<Event>();
-    // The managed runtime is `Rc`/`LocalSet`-bound — the worker lives on a
-    // dedicated thread driving a current-thread runtime.
-    let handle = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        rt.block_on(worker_loop(service, action_rx, event_tx));
-    });
-    (
-        Bridge {
-            action_tx,
-            event_rx,
-        },
-        handle,
-    )
-}
-
-async fn worker_loop(
-    service: ManagedService,
-    mut action_rx: mpsc::UnboundedReceiver<Action>,
-    event_tx: mpsc::UnboundedSender<Event>,
-) {
-    // The whole worker loop runs inside one LocalSet so the
-    // managed runtime can be spawned and supervised without ever
-    // leaving the single-owner model.
-    tokio::task::LocalSet::new()
-        .run_until(async move {
-                    let push = |event: Event| {
-                        let _ = event_tx.send(event);
-                    };
-                    let refresh = |push: &dyn Fn(Event)| {
-                        match service.status() {
-                            Ok(status) => push(Event::Status(Box::new(status))),
-                            Err(e) => push(Event::Log(format!("status: {e}"))),
-                        }
-                        match service.tasks() {
-                            Ok(tasks) => push(Event::Tasks(tasks)),
-                            Err(e) => push(Event::Log(format!("tasks: {e}"))),
-                        }
-                    };
-                    let mut run_handle: Option<tokio::task::JoinHandle<()>> = None;
-                    let mut run_stop: Option<Arc<std::sync::atomic::AtomicBool>> = None;
-                    refresh(&push);
-                    let mut tick = tokio::time::interval(std::time::Duration::from_millis(1000));
-                    loop {
-                        tokio::select! {
-                            _ = tick.tick() => refresh(&push),
-                            finished = async {
-                                match run_handle.as_mut() {
-                                    Some(handle) => Some(handle.await),
-                                    None => std::future::pending().await,
-                                }
-                            } => {
-                                run_handle = None;
-                                run_stop = None;
-                                match finished {
-                                    Some(Ok(())) => push(Event::Log("service stopped".into())),
-                                    Some(Err(e)) => push(Event::Log(format!("service task ended: {e}"))),
-                                    None => {}
-                                }
-                                refresh(&push);
-                            }
-                            action = action_rx.recv() => {
-                                let Some(action) = action else { break };
-                                match action {
-                                    Action::Init { origin, loopback } => {
-                                        let result = (|| -> anyhow::Result<()> {
-                                            let mut config = service.config()?.unwrap_or(ManagedConfig {
-                                                schema: MANAGED_CONFIG_SCHEMA.to_string(),
-                                                server_origin: String::new(),
-                                                allow_insecure_loopback_http: false,
-                                                private_ca_pem: None,
-                                                credential_ref: None,
-                                                endpoint_id: None,
-                                                organization_id: None,
-                                                tenant_id: None,
-                                                commands: vec![],
-                                                agent_profiles: vec![],
-                                                workspaces: vec![],
-                                                concurrency: None,
-                                                poll_wait_ms: None,
-                                                heartbeat_ms: None,
-                                                upload_retry_ms: None,
-                                            });
-                                            config.allow_insecure_loopback_http = loopback;
-                                            set_server_origin(&mut config, &origin)?;
-                                            service.save_config(&config)?;
-                                            Ok(())
-                                        })();
-                                        match result {
-                                            Ok(()) => push(Event::Log("origin configured".into())),
-                                            Err(e) => push(Event::Log(format!("init: {e}"))),
-                                        }
-                                        refresh(&push);
-                                    }
-                                    Action::Enroll { token } => {
-                                        let result = async {
-                                            let custody = select_managed_custody(
-                                                service.data_dir(),
-                                                wrap_secret(),
-                                            )?;
-                                            service.enroll(custody.as_ref(), &token).await
-                                        }
-                                        .await;
-                                        match result {
-                                            Ok(receipt) => push(Event::Log(format!(
-                                                "enrolled endpoint {} ({:?})",
-                                                receipt.endpoint_id, receipt.state
-                                            ))),
-                                            Err(e) => push(Event::Log(format!("enroll: {e}"))),
-                                        }
-                                        refresh(&push);
-                                    }
-                                    Action::StartRun => {
-                                        if run_handle.is_some() {
-                                            push(Event::Log("service already running".into()));
-                                            continue;
-                                        }
-                                        let built = async {
-                                            let config = service.config()?.ok_or_else(|| {
-                                                anyhow::anyhow!("configure and enroll first")
-                                            })?;
-                                            if !config.configured() {
-                                                anyhow::bail!("the device is not enrolled");
-                                            }
-                                            let custody = select_managed_custody(
-                                                service.data_dir(),
-                                                wrap_secret(),
-                                            )?;
-                                            let credential =
-                                                device_credential(&config, custody.as_ref())?;
-                                            let registry = meshrix_entry_core::agent::registry::FileAgentProfileRegistry::open_explicit(
-                                                managed_dir(service.data_dir()).join("agents.json"),
-                                                std::sync::Arc::new(
-                                                    meshrix_entry_core::agent::secrets::CustodySecretResolver {
-                                                        custody: std::sync::Arc::from(custody),
-                                                    },
-                                                ),
-                                            )?;
-                                            anyhow::Ok(
-                                                service
-                                                    .runtime(&config, &credential)?
-                                                    .with_agent_directory(registry),
-                                            )
-                                        }
-                                        .await;
-                                        match built {
-                                            Ok(managed) => {
-                                                run_stop = Some(managed.stop_handle());
-                                                let log_tx = event_tx.clone();
-                                                run_handle = Some(tokio::task::spawn_local(async move {
-                                                    let ctrl_c = tokio::signal::ctrl_c();
-                                                    let stop = managed.stop_handle();
-                                                    let run = managed.run();
-                                                    tokio::pin!(run);
-                                                    tokio::select! {
-                                                        _ = ctrl_c => {
-                                                            stop.store(
-                                                                true,
-                                                                std::sync::atomic::Ordering::SeqCst,
-                                                            );
-                                                            let _ = log_tx.send(Event::Log(
-                                                                "interrupted — draining".into(),
-                                                            ));
-                                                            let _ = (&mut run).await;
-                                                        }
-                                                        result = &mut run => {
-                                                            if let Err(e) = result {
-                                                                let _ = log_tx.send(Event::Log(
-                                                                    format!("service error: {e}"),
-                                                                ));
-                                                            }
-                                                        }
-                                                    }
-                                                }));
-                                                push(Event::Log("service running".into()));
-                                            }
-                                            Err(e) => push(Event::Log(format!("run: {e}"))),
-                                        }
-                                        refresh(&push);
-                                    }
-                                    Action::StopRun => {
-                                        match &run_stop {
-                                            Some(stop) => {
-                                                stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                                                push(Event::Log("stop requested — draining".into()));
-                                            }
-                                            None => push(Event::Log("service is not running".into())),
-                                        }
-                                    }
-                                    Action::Output { task_id, stream, offset } => {
-                                        match service.task_output(&task_id, stream, offset, 65_536) {
-                                            Ok(chunk) => push(Event::Output { task_id, chunk }),
-                                            Err(e) => push(Event::Log(format!("output: {e}"))),
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-        })
-        .await;
-}
-
-// ── UI ──────────────────────────────────────────────────────────────────────
-
-struct App {
-    bridge: Bridge,
-    _worker: std::thread::JoinHandle<()>,
-    status: Option<ManagedServiceStatus>,
-    tasks: Vec<ManagedJournalRecord>,
-    selected: Option<String>,
-    stream: ManagedOutputStream,
-    output_offset: u64,
-    output_follow: bool,
-    output: Vec<Vec<u8>>,
-    origin: String,
-    loopback: bool,
-    token: String,
-    log: Vec<String>,
-    log_open: bool,
-}
-
-impl App {
-    fn drain_events(&mut self) {
-        while let Ok(event) = self.bridge.event_rx.try_recv() {
-            match event {
-                Event::Status(status) => self.status = Some(*status),
-                Event::Tasks(tasks) => self.tasks = tasks,
-                Event::Output { task_id, chunk } => {
-                    if self.selected.as_deref() == Some(task_id.as_str()) {
-                        if !chunk.bytes.is_empty() {
-                            self.output.push(chunk.bytes);
-                        }
-                        self.output_offset = chunk.next_offset;
-                    }
-                }
-                Event::Log(line) => {
-                    self.log.push(line);
-                    if self.log.len() > 200 {
-                        self.log.drain(..self.log.len() - 200);
-                    }
-                }
-            }
+fn main() -> anyhow::Result<()> {
+    let opts = match parse_cli_args()? {
+        Ok(opts) => opts,
+        Err(EarlyExit::Version) => {
+            println!("meshrix-entry-gui {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
         }
-    }
+        Err(EarlyExit::Help) => {
+            print!("{}", usage_text());
+            return Ok(());
+        }
+    };
 
-    fn select(&mut self, task_id: &str) {
-        self.selected = Some(task_id.to_string());
-        self.output.clear();
-        self.output_offset = 0;
-        self.send(Action::Output {
-            task_id: task_id.to_string(),
-            stream: self.stream,
-            offset: 0,
-        });
-    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
 
-    fn send(&self, action: Action) {
-        let _ = self.bridge.action_tx.send(action);
-    }
-}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        theme::apply_style(ctx, ctx.style().visuals.dark_mode);
-        let t = theme::tokens(ctx.style().visuals.dark_mode);
-
-        egui::TopBottomPanel::top("status")
-            .frame(egui::Frame::default().fill(t.toolbar_bg))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    theme::paint_icon(
-                        ui.painter(),
-                        theme::Icon::Endpoint,
-                        egui::Pos2::new(ui.cursor().min.x + 9.0, ui.cursor().min.y + 9.0),
-                        18.0,
-                        t.accent,
-                    );
-                    ui.add_space(22.0);
-                    theme::label(ui, "Meshrix Entry", Role::Title2, t.label);
-                    ui.separator();
-                    if let Some(status) = &self.status {
-                        let tone = match status.state.as_str() {
-                            "enrolled" => t.green,
-                            "configured" => t.orange,
-                            _ => t.neutral,
-                        };
-                        theme::status_pill(ui, tone, &status.state);
-                        if status.running {
-                            theme::status_pill(ui, t.green, "running");
-                        }
-                        if let Some(id) = &status.endpoint_id {
-                            theme::label(ui, id, Role::MonoSmall, t.secondary_label);
-                        }
-                        if let Some(org) = &status.organization_id {
-                            theme::label(ui, org, Role::MonoSmall, t.secondary_label);
-                        }
-                    }
-                });
-                theme::hairline_bottom(ui, &t);
-            });
-
-        egui::SidePanel::left("setup")
-            .frame(egui::Frame::default().fill(t.sidebar_bg))
-            .min_width(280.0)
-            .show(ctx, |ui| {
-                theme::section_label(ui, &t, "ENROLLMENT");
-                theme::group(ui, &t, |ui| {
-                    theme::grow(ui, &t, true, |ui| {
-                        ui.vertical(|ui| {
-                            theme::label(ui, "Server origin", Role::Callout, t.secondary_label);
-                            theme::input_frame(&t).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.text_edit_singleline(&mut self.origin);
-                            });
-                            ui.checkbox(
-                                &mut self.loopback,
-                                "allow insecure loopback (development)",
-                            );
-                        });
-                    });
-                    theme::grow(ui, &t, false, |ui| {
-                        if theme::button(ui, &t, "Configure", theme::Btn::Primary, true).clicked() {
-                            self.send(Action::Init {
-                                origin: self.origin.trim().to_string(),
-                                loopback: self.loopback,
-                            });
-                        }
-                    });
-                    theme::grow(ui, &t, false, |ui| {
-                        ui.vertical(|ui| {
-                            theme::label(ui, "Enrollment token", Role::Callout, t.secondary_label);
-                            theme::input_frame(&t).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.text_edit_singleline(&mut self.token);
-                            });
-                        });
-                    });
-                    theme::grow(ui, &t, false, |ui| {
-                        if theme::button(ui, &t, "Enroll", theme::Btn::Primary, true).clicked() {
-                            self.send(Action::Enroll {
-                                token: self.token.trim().to_string(),
-                            });
-                        }
-                    });
-                });
-                ui.add_space(12.0);
-                theme::section_label(ui, &t, "SERVICE");
-                theme::group(ui, &t, |ui| {
-                    theme::grow(ui, &t, true, |ui| {
-                        let running = self.status.as_ref().is_some_and(|s| s.running);
-                        if theme::button(ui, &t, "Start", theme::Btn::Bordered, !running).clicked()
-                        {
-                            self.send(Action::StartRun);
-                        }
-                        if theme::button(ui, &t, "Stop", theme::Btn::Bordered, running).clicked() {
-                            self.send(Action::StopRun);
-                        }
-                    });
-                });
-                if let Some(status) = &self.status {
-                    ui.add_space(10.0);
-                    theme::section_label(ui, &t, "PUBLISHED CAPABILITIES");
-                    theme::group(ui, &t, |ui| {
-                        for (i, cap) in status.published_capabilities.iter().enumerate() {
-                            theme::grow(ui, &t, i == 0, |ui| {
-                                theme::label(ui, cap, Role::MonoSmall, t.accent);
-                            });
-                        }
-                    });
-                    ui.add_space(10.0);
-                    theme::label(
-                        ui,
-                        format!(
-                            "tasks — accepted {} launched {} resolved {} uploaded {}",
-                            status.tasks_accepted,
-                            status.tasks_launched,
-                            status.tasks_resolved,
-                            status.tasks_uploaded
-                        ),
-                        Role::Footnote,
-                        t.secondary_label,
-                    );
-                }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if theme::disclosure(ui, &t, self.log_open).clicked() {
-                        self.log_open = !self.log_open;
-                    }
-                    theme::section_label(ui, &t, "LOG");
-                });
-                if self.log_open {
-                    egui::ScrollArea::vertical()
-                        .max_height(160.0)
-                        .show(ui, |ui| {
-                            for line in self.log.iter().rev() {
-                                theme::label(ui, line, Role::MonoSmall, t.secondary_label);
-                            }
-                        });
-                }
-            });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            theme::label(ui, "Managed tasks", Role::Headline, t.label);
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    let mut clicked: Option<String> = None;
-                    egui::Grid::new("tasks").striped(true).show(ui, |ui| {
-                        for record in &self.tasks {
-                            let shown = theme::ellipsize(ui, &record.task_id, Role::Mono, 180.0);
-                            if ui
-                                .selectable_label(
-                                    self.selected.as_deref() == Some(record.task_id.as_str()),
-                                    egui::RichText::new(shown).font(Role::Mono.font()),
-                                )
-                                .clicked()
-                            {
-                                clicked = Some(record.task_id.clone());
-                            }
-                            theme::label(ui, &record.capability_id, Role::Mono, t.secondary_label);
-                            let state_color = match record.state.as_str() {
-                                "accepted" => t.orange,
-                                "launched" => t.accent,
-                                "resolved" => t.green,
-                                _ => t.neutral,
-                            };
-                            theme::label(ui, &record.state, Role::BodyMedium, state_color);
-                            if let Some(outcome) = &record.outcome {
-                                let tone = if matches!(
-                                    outcome.state,
-                                    meshrix_entry_core::managed::wire::ManagedTaskOutcomeState::Failed
-                                        | meshrix_entry_core::managed::wire::ManagedTaskOutcomeState::Cancelled
-                                ) {
-                                    t.red
-                                } else {
-                                    t.tertiary_label
-                                };
-                                theme::label(
-                                    ui,
-                                    format!("{:?}", outcome.state),
-                                    Role::Callout,
-                                    tone,
-                                );
-                            }
-                            ui.end_row();
-                        }
-                    });
-                    if let Some(id) = clicked {
-                        self.select(&id);
-                    }
-                });
-            ui.add_space(8.0);
-            if self.selected.is_some() {
-                let mut picked: Option<ManagedOutputStream> = None;
-                ui.horizontal(|ui| {
-                    theme::label(ui, "Output", Role::Headline, t.label);
-                    for (label, stream) in [
-                        ("stdout", ManagedOutputStream::Stdout),
-                        ("stderr", ManagedOutputStream::Stderr),
-                    ] {
-                        if ui
-                            .selectable_label(self.stream == stream, label)
-                            .clicked()
-                        {
-                            picked = Some(stream);
-                        }
-                    }
-                    if let Some(stream) = picked {
-                        self.stream = stream;
-                        if let Some(id) = self.selected.clone() {
-                            self.select(&id);
-                        }
-                    }
-                    ui.checkbox(&mut self.output_follow, "follow");
-                    if theme::button(ui, &t, "more", theme::Btn::Quiet, true).clicked()
-                        || (self.output_follow && self.tasks_have_live())
-                    {
-                        if let Some(id) = &self.selected {
-                            self.send(Action::Output {
-                                task_id: id.clone(),
-                                stream: self.stream,
-                                offset: self.output_offset,
-                            });
-                        }
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("output")
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for bytes in &self.output {
-                            let text = String::from_utf8_lossy(bytes);
-                            theme::label(ui, text.as_ref(), Role::MonoSmall, t.label);
-                        }
-                    });
-            } else {
-                theme::label(
-                    ui,
-                    "Select a task to inspect its spooled output.",
-                    Role::Callout,
-                    t.tertiary_label,
-                );
-            }
-        });
-    }
-}
-
-impl App {
-    /// Output follow polls while the selected record is not yet in a
-    /// terminal durable state — a settled task never re-fetches.
-    fn tasks_have_live(&self) -> bool {
-        self.selected.as_ref().is_some_and(|id| {
-            self.tasks
-                .iter()
-                .any(|r| &r.task_id == id && r.outcome.is_none())
-        })
-    }
-}
-
-fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt::init();
-    let data_dir = std::env::var_os("MESHRIX_ENTRY_DATA_DIR")
-        .map(std::path::PathBuf::from)
+    let data_dir = opts
+        .data_dir
         .or_else(default_data_dir)
-        .expect("no per-user data directory — set MESHRIX_ENTRY_DATA_DIR");
-    let stored = load_managed_config(&data_dir).ok().flatten();
-    let (bridge, worker) = spawn_worker(ManagedService::open(data_dir));
-    let mut app = App {
-        bridge,
-        _worker: worker,
-        status: None,
-        tasks: Vec::new(),
-        selected: None,
-        stream: ManagedOutputStream::Stdout,
-        output_offset: 0,
-        output_follow: true,
-        output: Vec::new(),
-        origin: String::new(),
-        loopback: false,
-        token: String::new(),
-        log: Vec::new(),
-        log_open: true,
-    };
-    if let Some(config) = stored {
-        app.origin = config.server_origin;
-        app.loopback = config.allow_insecure_loopback_http;
+        .context("no per-user data directory could be resolved; pass --data-dir explicitly")?;
+    let wrap_secret = parse_wrap_secret(&opts.custody, opts.custody_secret.as_deref())?;
+    let bridge = spawn_worker(data_dir.clone(), wrap_secret)?;
+
+    gpui_platform::application()
+        .with_assets(EmbeddedAssets)
+        .run(move |cx: &mut App| {
+            let _ = cx.text_system().add_fonts(crate::assets::embedded_fonts());
+            bind_text_input_keys(cx);
+            cx.activate(true);
+
+            let bounds = Bounds::centered(
+                None,
+                size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                cx,
+            );
+            let window_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Meshrix Entry".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: true,
+                app_id: Some("ai.meshrix.entry".to_string()),
+                ..Default::default()
+            };
+
+            cx.open_window(window_options, |_window, cx| {
+                cx.new(|cx| EntryWorkspace::new(data_dir, bridge, cx))
+            })
+            .expect("open Meshrix Entry GPUI window");
+        });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod gui_cli_tests {
+    use super::*;
+    use gpui::AssetSource;
+    use meshrix_entry_core::terminal::{TerminalColor, TerminalSanitizer};
+
+    #[test]
+    fn cli_version_and_help_exit_before_window() {
+        assert_eq!(
+            parse_cli_args_from(["--version"], None, None, None).unwrap(),
+            Err(EarlyExit::Version)
+        );
+        assert_eq!(
+            parse_cli_args_from(["-V"], None, None, None).unwrap(),
+            Err(EarlyExit::Version)
+        );
+        assert_eq!(
+            parse_cli_args_from(["--help"], None, None, None).unwrap(),
+            Err(EarlyExit::Help)
+        );
+        assert_eq!(
+            parse_cli_args_from(["-h"], None, None, None).unwrap(),
+            Err(EarlyExit::Help)
+        );
     }
 
-    let logo_img =
-        egui_extras::image::load_image_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/logo.png")))
-            .ok();
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_app_id("ai.meshrix.entry")
-        .with_title("Meshrix Entry");
-    if let Some(img) = &logo_img {
-        viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData {
-            rgba: img.as_raw().to_vec(),
-            width: img.width() as u32,
-            height: img.height() as u32,
-        }));
+    #[test]
+    fn cli_ignores_macos_psn_and_parses_explicit_options() {
+        let mut key_bytes = [0u8; 32];
+        rand::TryRngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut key_bytes).unwrap();
+        let hex = key_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let parsed = parse_cli_args_from(
+            [
+                "-psn_0_424242",
+                "--data-dir",
+                "/tmp/meshrix-gui-test",
+                "--custody",
+                "file",
+                "--custody-secret",
+                &hex,
+            ],
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed,
+            GuiOptions {
+                data_dir: Some(PathBuf::from("/tmp/meshrix-gui-test")),
+                custody: "file".to_string(),
+                custody_secret: Some(hex.to_string()),
+            }
+        );
+
+        let key = parse_wrap_secret(&parsed.custody, parsed.custody_secret.as_deref())
+            .unwrap()
+            .expect("file custody decodes 32-byte key");
+        assert_eq!(key, key_bytes);
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    // Dropping the app closes the action channel — the worker exits, the
-    // runtime joins, and the durable journal owns anything still in
-    // flight.
-    eframe::run_native(
-        "meshrix-entry",
-        options,
-        Box::new(move |cc| {
-            theme::install(&cc.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    )
+
+    #[test]
+    fn cli_rejects_unknown_flags_and_invalid_hex_secret() {
+        assert!(parse_cli_args_from(["--bogus"], None, None, None).is_err());
+        assert!(parse_wrap_secret("file", None).is_err());
+        assert!(parse_wrap_secret("file", Some("deadbeef")).is_err());
+        assert!(parse_wrap_secret("unknown", None).is_err());
+    }
+
+    #[test]
+    fn embedded_svg_assets_all_resolve() {
+        let assets = EmbeddedAssets;
+        let listed = assets.list("icons").unwrap();
+        assert!(listed.len() >= 16);
+        for item in listed {
+            let bytes = assets
+                .load(&item)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing icon asset {item}"));
+            let text = std::str::from_utf8(&bytes).expect("svg must be valid utf-8");
+            assert!(text.contains("<svg"), "asset {item} must contain <svg");
+        }
+        let logo = assets
+            .load(crate::assets::icons::BRAND_LOGO)
+            .unwrap()
+            .expect("brand logo png embedded");
+        assert!(logo.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(crate::assets::embedded_fonts().len(), 6);
+    }
+
+    #[test]
+    fn terminal_color_mapping_and_sanitizer_render_cleanly() {
+        let mut san = TerminalSanitizer::new(128);
+        san.push_bytes(
+            b"\x1b]52;c;c2VjcmV0\x07\x1b[32mPASS\x1b[0m \x1b[38;2;255;80;40mWARN\x1b[0m\n",
+        );
+        let lines = san.rendered_lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].plain_text(), "PASS WARN");
+        let c0 = crate::theme::terminal_color_to_hsla(lines[0].spans[0].style.fg);
+        let c2 = crate::theme::terminal_color_to_hsla(TerminalColor::Rgb(255, 80, 40));
+        assert!(c0.is_some());
+        assert!(c2.is_some());
+        assert!(crate::theme::terminal_color_to_hsla(TerminalColor::Default).is_none());
+    }
+
+    #[test]
+    fn default_and_minimum_window_dimensions_stay_compact() {
+        const {
+            assert!(MIN_WINDOW_WIDTH < DEFAULT_WINDOW_WIDTH);
+            assert!(MIN_WINDOW_HEIGHT < DEFAULT_WINDOW_HEIGHT);
+        }
+        assert_eq!(
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+            (900.0, 580.0)
+        );
+        assert_eq!((MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), (760.0, 500.0));
+    }
 }

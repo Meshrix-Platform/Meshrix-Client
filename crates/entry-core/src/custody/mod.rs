@@ -128,7 +128,7 @@ pub fn select_custody_adapter(options: CustodyOptions) -> Result<Box<dyn Custody
                             "Windows DPAPI custody requires a data directory.",
                         )
                     })?;
-                return Ok(Box::new(WindowsDpapiCustodyAdapter::new(dir)));
+                Ok(Box::new(WindowsDpapiCustodyAdapter::new(dir)))
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {

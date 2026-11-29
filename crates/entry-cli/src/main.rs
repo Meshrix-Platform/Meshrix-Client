@@ -87,7 +87,7 @@ fn data_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     (0..s.len())
@@ -120,7 +120,7 @@ mod managed_ops {
     use meshrix_entry_core::custody::lock::KernelFileLock;
     use meshrix_entry_core::managed::config::{
         device_credential, load_managed_config, managed_dir, save_managed_config,
-        select_managed_custody, set_server_origin, ManagedConfig, MANAGED_CONFIG_SCHEMA,
+        select_managed_custody, set_server_origin, ManagedConfig,
     };
     use meshrix_entry_core::managed::runtime::{published_capabilities, ManagedRuntime};
     use meshrix_entry_core::managed::transport::ManagedTransport;
@@ -212,23 +212,7 @@ mod managed_ops {
                                 "managed_runtime_busy: a managed runtime owns this device state"
                             )
                         })?;
-                let mut config = load_managed_config(data_dir)?.unwrap_or(ManagedConfig {
-                    schema: MANAGED_CONFIG_SCHEMA.to_string(),
-                    server_origin: String::new(),
-                    allow_insecure_loopback_http: false,
-                    private_ca_pem: None,
-                    credential_ref: None,
-                    endpoint_id: None,
-                    organization_id: None,
-                    tenant_id: None,
-                    commands: vec![],
-                    agent_profiles: vec![],
-                    workspaces: vec![],
-                    concurrency: None,
-                    poll_wait_ms: None,
-                    heartbeat_ms: None,
-                    upload_retry_ms: None,
-                });
+                let mut config = load_managed_config(data_dir)?.unwrap_or_default();
                 config.allow_insecure_loopback_http = *allow_loopback_http;
                 // An existing configured origin cannot be changed in place.
                 set_server_origin(&mut config, origin)?;

@@ -6,10 +6,12 @@
 //! unconfigured.
 
 pub mod config;
+pub mod defense;
 pub mod journal;
 pub mod runtime;
 pub mod schema;
 pub mod service;
+pub mod signature;
 pub mod transport;
 pub mod wire;
 

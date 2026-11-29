@@ -10,12 +10,20 @@ ENV CARGO_HOME=/opt/cargo \
     RUSTUP_HOME=/opt/rustup \
     PATH=/opt/cargo/bin:/opt/python/cp313-cp313/bin:${PATH}
 
+# The host dnf.conf ships tsflags=nodocs and --setopt=tsflags=... appends
+# rather than replaces, so nodocs must be removed before any package or sysroot
+# transaction or every %doc/%license file (including the license texts
+# packaging collects) is stripped.
+RUN sed -i '/^tsflags=nodocs$/d' /etc/dnf/dnf.conf
+
 RUN dnf -y --setopt=install_weak_deps=False install \
       cmake \
       git \
       binutils \
       protobuf-compiler \
       pkgconf-pkg-config \
+      fontconfig-devel \
+      freetype-devel \
       wayland-devel \
       libxkbcommon-devel \
       libX11-devel \
@@ -40,12 +48,6 @@ RUN rustup target add \
     && python3.13 -m pip install --no-cache-dir ziglang==0.15.2 \
     && chmod -R a+rX /opt/cargo /opt/rustup
 
-# The host dnf.conf ships tsflags=nodocs and --setopt=tsflags=... appends
-# rather than replaces, so nodocs must be removed before any sysroot
-# transaction or every %doc file (including the license texts packaging
-# collects) is stripped from the installroot.
-RUN sed -i '/^tsflags=nodocs$/d' /etc/dnf/dnf.conf
-
 # `filesystem` must land first: its /lib64 entry is a symlink and rpm cannot
 # replace a real directory created by an earlier package in one transaction.
 RUN dnf -y --installroot=/opt/meshrix-sysroot-${CROSS_ARCH} \
@@ -61,6 +63,9 @@ RUN dnf -y --installroot=/opt/meshrix-sysroot-${CROSS_ARCH} \
       --setopt=tsflags=noscripts \
       install \
         glibc-devel \
+        libstdc++-devel \
+        fontconfig-devel \
+        freetype-devel \
         wayland-devel \
         libxkbcommon-devel \
         libX11-devel \
@@ -79,6 +84,13 @@ RUN ln -s /opt/python/cp313-cp313/lib/python3.13/site-packages/ziglang/zig /usr/
 # The manylinux base excludes documentation by default. Restore only the
 # installed GUI runtime packages so packaging can select their license texts.
 RUN dnf -y --setopt=tsflags= reinstall \
+      fontconfig \
+      freetype \
+      expat \
+      libuuid \
+      libpng \
+      zlib \
+      bzip2-libs \
       libX11 \
       libX11-xcb \
       libXrender \
@@ -103,6 +115,13 @@ RUN dnf -y --setopt=tsflags= reinstall \
       --setopt=install_weak_deps=False \
       --setopt=tsflags=noscripts \
       reinstall \
+      fontconfig \
+      freetype \
+      expat \
+      libuuid \
+      libpng \
+      zlib \
+      bzip2-libs \
       libX11 \
       libX11-xcb \
       libXrender \
@@ -134,8 +153,9 @@ RUN rpm -q libX11-common libxcb libxcb-devel libxkbcommon \
       libX11-common libxcb libxcb-devel libxkbcommon \
     && dnf -y --setopt=tsflags= reinstall \
       $(rpm -q libX11-common libxcb) \
-    && dnf -y --setopt=tsflags= install \
+    && dnf -y --enablerepo=powertools --setopt=tsflags= install \
       $(rpm -q libxkbcommon | sed 's/^libxkbcommon-/libxkbcommon-x11-/') \
+      $(rpm -q libxkbcommon | sed 's/^libxkbcommon-/libxkbcommon-x11-devel-/') \
     && dnf -y --setopt=tsflags= reinstall \
       $(rpm -q libxcb-devel) \
     && dnf -y --installroot=/opt/meshrix-sysroot-${CROSS_ARCH} \
@@ -148,11 +168,14 @@ RUN rpm -q libX11-common libxcb libxcb-devel libxkbcommon \
     && dnf -y --installroot=/opt/meshrix-sysroot-${CROSS_ARCH} \
       --forcearch=${CROSS_ARCH} \
       --releasever=8 \
+      --enablerepo=powertools \
       --setopt=install_weak_deps=False \
       --setopt=tsflags=noscripts \
       install \
       $(rpm --root=/opt/meshrix-sysroot-${CROSS_ARCH} -q libxkbcommon \
         | sed 's/^libxkbcommon-/libxkbcommon-x11-/') \
+      $(rpm --root=/opt/meshrix-sysroot-${CROSS_ARCH} -q libxkbcommon \
+        | sed 's/^libxkbcommon-/libxkbcommon-x11-devel-/') \
     && dnf -y --installroot=/opt/meshrix-sysroot-${CROSS_ARCH} \
       --forcearch=${CROSS_ARCH} \
       --releasever=8 \

@@ -214,6 +214,41 @@ impl ManagedService {
         }
     }
 
+    /// Current host OS sandbox capability and protected self-escalation paths.
+    pub fn sandbox_posture(&self) -> crate::sandbox::SandboxPostureReport {
+        crate::sandbox::probe_sandbox_posture()
+    }
+
+    /// Cached organization signature policy sheet stored on this device.
+    pub fn signature_policy(&self) -> Result<Option<serde_json::Value>> {
+        super::signature::load_signature_policy(&self.data_dir)
+    }
+
+    /// Fetch the organization's `signaturePolicy` sheet using the device
+    /// credential and persist it atomically under `managed/signature-policy.json`.
+    pub async fn sync_signature_policy(
+        &self,
+        custody: &dyn CustodyAdapter,
+    ) -> Result<Option<serde_json::Value>> {
+        let config = self.config()?.ok_or_else(|| {
+            entry_error(
+                "managed_not_configured",
+                "The managed origin must be configured before syncing policy.",
+            )
+        })?;
+        if !config.configured() {
+            return Err(entry_error(
+                "managed_not_enrolled",
+                "The managed device must be enrolled before syncing policy.",
+            ));
+        }
+        let credential = device_credential(&config, custody)?;
+        let transport = self.transport(&config, Some(&credential))?;
+        let response = transport.signature_policy().await?;
+        super::signature::save_signature_policy(&self.data_dir, response.policy.as_ref())?;
+        Ok(response.policy)
+    }
+
     /// Configuration/registration mutation serializes under the same
     /// runtime owner identity — a held lock refuses mutation rather than
     /// waiting behind a running service.

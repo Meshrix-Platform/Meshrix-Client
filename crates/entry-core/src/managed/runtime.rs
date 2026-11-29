@@ -17,15 +17,18 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::agent::execution::{
-    AgentDirectory, AgentExecutor, ExecutionHandlers, ExecutionPermissionPrompt,
-    ExecutionPermissionResolution, ExecutionProgressKind,
+    AgentDirectory, AgentExecutionSecurity, AgentExecutor, ExecutionHandlers,
+    ExecutionPermissionPrompt, ExecutionPermissionResolution, ExecutionProgressKind,
 };
 use crate::b64::b64u_encode;
 use crate::error::{entry_error, EntryError, Result};
+use crate::sandbox::{SandboxMode, SandboxPlan};
 
-use super::config::{ManagedAgentSpec, ManagedCommandSpec, ManagedConfig};
+use super::config::{ApprovalMode, ManagedAgentSpec, ManagedCommandSpec, ManagedConfig, ManagedSecuritySettings};
+use super::defense::{self, CommandDefensePolicy};
 use super::journal::{self, ManagedJournalRecord};
 use super::schema::{compile_managed_schema, CompiledManagedSchema};
+use super::signature;
 use super::transport::ManagedTransport;
 use super::wire::{
     ManagedCapability, ManagedCapabilityKind, ManagedCompletionResponse, ManagedPollControl,
@@ -89,6 +92,14 @@ pub(super) fn workspace_dir(
                 "The referenced workspace is not declared on this device.",
             )
         })
+}
+
+fn shielded_read_paths(security: &ManagedSecuritySettings) -> Vec<PathBuf> {
+    security
+        .shielded_read_paths
+        .iter()
+        .map(PathBuf::from)
+        .collect()
 }
 
 enum CapabilityTarget {
@@ -168,6 +179,391 @@ fn text_prefix(value: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &value[..end]
+}
+
+/// Live permission prompt surfaced to the local GPUI operator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LivePermissionRequest {
+    pub task_id: String,
+    pub capability_id: String,
+    pub workspace_id: Option<String>,
+    pub permission_id: String,
+    pub prompt: ExecutionPermissionPrompt,
+    pub requires_local_approval: bool,
+    pub risk_reasons: Vec<String>,
+}
+
+/// Real-time runtime telemetry broadcast to attached local UI surfaces.
+#[derive(Debug, Clone)]
+pub enum ManagedRuntimeEvent {
+    TaskStarted {
+        task_id: String,
+        capability_id: String,
+        workspace_id: Option<String>,
+        signature_status: String,
+    },
+    TaskProgress {
+        task_id: String,
+        kind: String,
+        text: String,
+    },
+    TaskFinished {
+        task_id: String,
+        state: ManagedTaskOutcomeState,
+    },
+    TaskQuarantined {
+        task_id: String,
+        capability_id: String,
+        reasons: Vec<String>,
+    },
+    PermissionPending(Box<LivePermissionRequest>),
+    PermissionResolved {
+        task_id: String,
+        permission_id: String,
+    },
+    PolicySynced {
+        has_policy: bool,
+    },
+}
+
+struct PendingLocalPermission {
+    request: LivePermissionRequest,
+    enqueue_server_ack: bool,
+    sender: Option<tokio::sync::oneshot::Sender<ExecutionPermissionResolution>>,
+}
+
+/// Thread-safe handle allowing the local GPUI shell to observe live tasks,
+/// resolve sovereignty-guarded permission prompts, and trigger an immediate
+/// process-tree Kill-Switch without waiting on long-poll network I/O.
+#[derive(Clone)]
+pub struct ManagedRuntimeControl {
+    data_dir: PathBuf,
+    live_cancels: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    local_permissions: Arc<std::sync::Mutex<HashMap<String, PendingLocalPermission>>>,
+    events: tokio::sync::broadcast::Sender<ManagedRuntimeEvent>,
+    ui_attached: Arc<AtomicBool>,
+}
+
+impl ManagedRuntimeControl {
+    fn new(data_dir: PathBuf) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(512);
+        Self {
+            data_dir,
+            live_cancels: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            local_permissions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            events,
+            ui_attached: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Subscribe to live runtime events and mark a local operator UI as attached.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ManagedRuntimeEvent> {
+        self.ui_attached.store(true, Ordering::SeqCst);
+        self.events.subscribe()
+    }
+
+    /// Explicitly mark whether an interactive local operator UI is attached.
+    pub fn set_ui_attached(&self, attached: bool) {
+        self.ui_attached.store(attached, Ordering::SeqCst);
+    }
+
+    pub fn is_ui_attached(&self) -> bool {
+        self.ui_attached.load(Ordering::SeqCst) && self.events.receiver_count() > 0
+    }
+
+    pub fn active_task_ids(&self) -> Vec<String> {
+        self.live_cancels
+            .lock()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn pending_permissions(&self) -> Vec<LivePermissionRequest> {
+        self.local_permissions
+            .lock()
+            .map(|map| map.values().map(|slot| slot.request.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Immediate Kill-Switch: cancels the live task and terminates its entire
+    /// supervised process group / Agent session without waiting on network poll.
+    pub fn kill_task(&self, task_id: &str) -> bool {
+        let cancel = self
+            .live_cancels
+            .lock()
+            .ok()
+            .and_then(|map| map.get(task_id).cloned());
+        if let Some(tx) = cancel {
+            tx.send_replace(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolve a pending permission prompt from the local operator.
+    pub fn resolve_permission(
+        &self,
+        permission_id: &str,
+        resolution: ExecutionPermissionResolution,
+    ) -> Result<bool> {
+        let entry = {
+            let mut guard = self.local_permissions.lock().map_err(|_| {
+                entry_error(
+                    "managed_runtime_lock_poisoned",
+                    "Runtime state lock poisoned.",
+                )
+            })?;
+            guard.remove(permission_id)
+        };
+        let Some(mut slot) = entry else {
+            return Ok(false);
+        };
+        if let ExecutionPermissionResolution::Selected { ref option_id } = resolution {
+            let valid = slot
+                .request
+                .prompt
+                .options
+                .iter()
+                .any(|opt| &opt.option_id == option_id);
+            if !valid {
+                return Err(entry_error(
+                    "managed_permission_invalid",
+                    "The selected permission option does not belong to the prompt.",
+                ));
+            }
+            let value = json!({ "selectedOptionId": option_id });
+            journal::record_local_permission_resolution(
+                &self.data_dir,
+                &slot.request.task_id,
+                permission_id,
+                &value,
+                slot.enqueue_server_ack,
+            )?;
+        }
+        if let Some(tx) = slot.sender.take() {
+            let _ = tx.send(resolution);
+        }
+        let _ = self.events.send(ManagedRuntimeEvent::PermissionResolved {
+            task_id: slot.request.task_id,
+            permission_id: permission_id.to_string(),
+        });
+        Ok(true)
+    }
+
+    fn emit(&self, event: ManagedRuntimeEvent) {
+        let _ = self.events.send(event);
+    }
+}
+
+struct LiveCancelGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    task_id: String,
+}
+
+impl Drop for LiveCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.task_id);
+        }
+    }
+}
+
+struct LocalPermissionGuard {
+    control: ManagedRuntimeControl,
+    task_id: String,
+    permission_id: String,
+}
+
+impl Drop for LocalPermissionGuard {
+    fn drop(&mut self) {
+        let removed = self
+            .control
+            .local_permissions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&self.permission_id))
+            .is_some();
+        if removed {
+            self.control.emit(ManagedRuntimeEvent::PermissionResolved {
+                task_id: self.task_id.clone(),
+                permission_id: self.permission_id.clone(),
+            });
+        }
+    }
+}
+
+/// Evaluate whether a tool permission prompt crosses workspace, self-escalation,
+/// credential, or destructive-command boundaries.
+pub fn assess_permission_risk(
+    prompt: &ExecutionPermissionPrompt,
+    workspace_root: Option<&Path>,
+    data_dir: &Path,
+) -> (bool, Vec<String>) {
+    let mut reasons = BTreeSet::new();
+    let mut candidate_paths: Vec<String> = prompt
+        .tool_call
+        .locations
+        .iter()
+        .map(|loc| loc.path.clone())
+        .collect();
+    if let Some(raw) = &prompt.tool_call.raw_input {
+        collect_json_paths_and_commands(raw, &mut candidate_paths, &mut reasons);
+    }
+    check_command_string(&prompt.tool_call.title, &mut reasons);
+
+    let managed = super::config::managed_dir(data_dir);
+    let managed_canon = std::fs::canonicalize(&managed).unwrap_or(managed);
+    let ws_canon =
+        workspace_root.map(|ws| std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf()));
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+
+    for raw_path in &candidate_paths {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            reasons.insert("path_traversal".to_string());
+        }
+        let normalized = trimmed.replace('\\', "/");
+        for seg in normalized.split('/').filter(|s| !s.is_empty()) {
+            let lower = seg.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                ".codex"
+                    | ".claude"
+                    | ".opencode"
+                    | ".agents"
+                    | ".factory"
+                    | ".cursor"
+                    | ".husky"
+                    | ".mcp.json"
+            ) || lower == ".env"
+                || lower.starts_with(".env.")
+            {
+                reasons.insert("protected_path".to_string());
+            }
+        }
+        let lower_norm = normalized.to_ascii_lowercase();
+        if lower_norm.contains(".git/hooks")
+            || lower_norm.ends_with(".git/config")
+            || lower_norm.contains(".git/config/")
+            || lower_norm.contains(".git/modules")
+        {
+            reasons.insert("protected_path".to_string());
+        }
+        if path.is_absolute() {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if resolved.starts_with(&managed_canon) {
+                reasons.insert("credential_boundary".to_string());
+            }
+            if let Some(ref home_dir) = home {
+                for rel in [
+                    ".ssh",
+                    ".aws",
+                    ".gnupg",
+                    ".kube",
+                    ".azure",
+                    ".config/gh",
+                    ".config/gcloud",
+                    ".netrc",
+                    ".npmrc",
+                    ".pypirc",
+                ] {
+                    let target = home_dir.join(rel);
+                    let target_canon = std::fs::canonicalize(&target).unwrap_or(target);
+                    if resolved.starts_with(&target_canon) {
+                        reasons.insert("credential_boundary".to_string());
+                    }
+                }
+            }
+            match &ws_canon {
+                Some(ws) if resolved.starts_with(ws) => {}
+                _ => {
+                    reasons.insert("outside_workspace".to_string());
+                }
+            }
+        }
+    }
+
+    let list: Vec<String> = reasons.into_iter().collect();
+    (!list.is_empty(), list)
+}
+
+fn collect_json_paths_and_commands(
+    value: &Value,
+    paths: &mut Vec<String>,
+    reasons: &mut BTreeSet<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key = k.to_ascii_lowercase();
+                if matches!(
+                    key.as_str(),
+                    "path"
+                        | "filepath"
+                        | "file_path"
+                        | "file"
+                        | "cwd"
+                        | "workdir"
+                        | "target"
+                        | "destination"
+                ) {
+                    if let Some(s) = v.as_str() {
+                        paths.push(s.to_string());
+                    }
+                } else if matches!(key.as_str(), "command" | "cmd" | "script" | "shell") {
+                    if let Some(s) = v.as_str() {
+                        check_command_string(s, reasons);
+                    } else if let Some(arr) = v.as_array() {
+                        let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                        check_command_string(&joined.join(" "), reasons);
+                    }
+                } else {
+                    collect_json_paths_and_commands(v, paths, reasons);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_paths_and_commands(item, paths, reasons);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_command_string(raw: &str, reasons: &mut BTreeSet<String>) {
+    let lower = raw.to_ascii_lowercase();
+    for needle in [
+        "sudo ",
+        "doas ",
+        "su -",
+        "chmod +s",
+        "chmod u+s",
+        "launchctl",
+        "crontab",
+        "osascript",
+        "security find-",
+        "rm -rf /",
+        "| sh",
+        "| bash",
+        "| zsh",
+        "sandbox-exec",
+    ] {
+        if lower.contains(needle) {
+            reasons.insert("high_risk_command".to_string());
+            break;
+        }
+    }
 }
 
 type PermissionWaiters =
@@ -411,6 +807,7 @@ struct Lane {
     agents: Option<Rc<dyn AgentDirectory>>,
     permission_waiters: PermissionWaiters,
     uploader: Rc<Uploader>,
+    control: ManagedRuntimeControl,
     /// Configured capabilities with schemas compiled once per runtime —
     /// never recompiled per task.
     targets: Rc<HashMap<String, CapabilityTarget>>,
@@ -492,6 +889,13 @@ impl Lane {
     ) -> Result<()> {
         let targets = &self.targets;
         check_assignment_identity(&self.config, targets, assignment)?;
+        if let Ok(mut guard) = self.control.live_cancels.lock() {
+            guard.insert(assignment.task_id.clone(), cancel.clone());
+        }
+        let _live_cancel_guard = LiveCancelGuard {
+            map: self.control.live_cancels.clone(),
+            task_id: assignment.task_id.clone(),
+        };
         let data_dir = self.data_dir.clone();
         let for_journal = assignment.clone();
         let record = self
@@ -522,6 +926,99 @@ impl Lane {
             )
             .await?;
             return Ok(());
+        }
+
+        // Pull-time local inbox interception runs before signature policy,
+        // start authorization, process spawn or Agent session creation.
+        let defense_reasons = defense::evaluate_json(
+            &self.config.security.command_defense,
+            &assignment.input,
+        );
+        if !defense_reasons.is_empty() {
+            if self.config.mailbox.quarantine_suspicious {
+                let dd = self.data_dir.clone();
+                let for_quarantine = assignment.clone();
+                let reasons = defense_reasons.clone();
+                self.blocking(move || {
+                    journal::quarantine(&dd, &for_quarantine, "unevaluated", reasons)
+                })
+                .await?;
+                self.control.emit(ManagedRuntimeEvent::TaskQuarantined {
+                    task_id: assignment.task_id.clone(),
+                    capability_id: assignment.capability_id.clone(),
+                    reasons: defense_reasons,
+                });
+                self.uploader.notify(&assignment.task_id);
+            } else {
+                self.persist_outcome(
+                    assignment,
+                    ManagedTaskOutcome {
+                        task_id: assignment.task_id.clone(),
+                        lease_id: assignment.lease_id.clone(),
+                        lease_seq: assignment.lease_seq,
+                        state: ManagedTaskOutcomeState::Failed,
+                        result: json!({
+                            "error": "The managed task was denied by local device command policy.",
+                            "quarantineReasons": defense_reasons,
+                        }),
+                        error_code: Some("managed_task_quarantined".to_string()),
+                    },
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+
+        // Verify detached Ed25519 signature policy BEFORE start_gate or spawn
+        // so rejected assignments never consume server start or local effects.
+        let cap_policy = self.config.capability_policy(&assignment.capability_id);
+        let policy_dir = self.data_dir.clone();
+        let policy_state = self
+            .blocking(move || signature::load_signature_policy_state(&policy_dir))
+            .await?;
+        match signature::verify_assignment_signature(
+            assignment,
+            &policy_state,
+            &self.config.security,
+            cap_policy.require_signature,
+            cap_policy.sandbox_mode != SandboxMode::ReadOnly,
+        ) {
+            Ok(sig_status) => {
+                let status_label = sig_status.code_label();
+                let dd = self.data_dir.clone();
+                let tid = assignment.task_id.clone();
+                let sl = status_label.clone();
+                let _ = self
+                    .blocking(move || journal::record_signature_status(&dd, &tid, &sl))
+                    .await;
+                self.control.emit(ManagedRuntimeEvent::TaskStarted {
+                    task_id: assignment.task_id.clone(),
+                    capability_id: assignment.capability_id.clone(),
+                    workspace_id: assignment.workspace_id.clone(),
+                    signature_status: status_label,
+                });
+            }
+            Err(sig_error) => {
+                let dd = self.data_dir.clone();
+                let tid = assignment.task_id.clone();
+                let sl = format!("rejected:{}", sig_error.code);
+                let _ = self
+                    .blocking(move || journal::record_signature_status(&dd, &tid, &sl))
+                    .await;
+                self.persist_outcome(
+                    assignment,
+                    ManagedTaskOutcome {
+                        task_id: assignment.task_id.clone(),
+                        lease_id: assignment.lease_id.clone(),
+                        lease_seq: assignment.lease_seq,
+                        state: ManagedTaskOutcomeState::Failed,
+                        result: json!({ "error": sig_error.message }),
+                        error_code: Some(sig_error.code),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
         }
 
         if let Err(error) = self.start_gate(assignment, cancel).await {
@@ -606,6 +1103,10 @@ impl Lane {
             }
         }
         self.uploader.notify(&assignment.task_id);
+        self.control.emit(ManagedRuntimeEvent::TaskFinished {
+            task_id: assignment.task_id.clone(),
+            state: outcome.state,
+        });
         Ok(())
     }
 
@@ -776,23 +1277,45 @@ impl Lane {
             })
             .await?;
         }
-        let mut command = tokio::process::Command::new(executable);
-        command
-            .args(&spec.argv)
-            .env_clear()
-            .envs(&spec.env)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
         // A referenced `workspaceId` selects the declared workspace over
         // the configured working directory; `None` resolves to the
         // task-owned private workspace — never the ambient process cwd.
         let workspace = workspace_dir(&self.config, assignment)?;
-        match (&workspace, &spec.working_dir) {
-            (Some(path), _) => command.current_dir(path),
-            (None, Some(cwd)) => command.current_dir(cwd),
-            (None, None) => command.current_dir(&spool_dir),
+        let cap_policy = self.config.capability_policy(&assignment.capability_id);
+        let configured_cwd = spec.working_dir.as_ref().map(PathBuf::from);
+        let writable_root =
+            workspace
+                .clone()
+                .or_else(|| configured_cwd.clone())
+                .filter(|candidate| {
+                    let managed = super::config::managed_dir(&self.data_dir);
+                    let cand =
+                        std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone());
+                    let mgd = std::fs::canonicalize(&managed).unwrap_or(managed);
+                    !cand.starts_with(&mgd)
+                });
+        let sandbox_plan = SandboxPlan {
+            mode: cap_policy.sandbox_mode,
+            data_dir: self.data_dir.clone(),
+            spool_dir: spool_dir.clone(),
+            writable_root,
+            allow_agent_session_dirs: false,
+            shielded_read_paths: shielded_read_paths(&self.config.security),
         };
+        let prepared_sandbox = self
+            .blocking(move || crate::sandbox::prepare_sandbox(&sandbox_plan))
+            .await?;
+        let effective_cwd = match (&workspace, &configured_cwd) {
+            (Some(path), _) => path.clone(),
+            (None, Some(cwd)) => cwd.clone(),
+            (None, None) => prepared_sandbox.work_dir().to_path_buf(),
+        };
+        let mut command =
+            prepared_sandbox.build_tokio_command(executable, &spec.argv, &effective_cwd, &spec.env);
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         // A cancellation racing in after spool preparation but before the
         // spawn prevents the effect entirely — the child never starts.
         #[cfg(test)]
@@ -1067,6 +1590,14 @@ impl Lane {
                 }
             })
         };
+        let cap_policy = self.config.capability_policy(&assignment.capability_id);
+        let agent_spool = spool_dir(&self.data_dir, &assignment.task_id);
+        {
+            let spool = agent_spool.clone();
+            let dd = self.data_dir.clone();
+            self.blocking(move || crate::private_fs::ensure_owned_dir(&dd, &spool))
+                .await?;
+        }
         let handlers = ExecutionHandlers {
             // Every actual prompt boundary re-runs the exact start gate —
             // revocation during preparation prevents the prompt.
@@ -1087,8 +1618,12 @@ impl Lane {
                 // a withheld progress reply never blocks the turn, the
                 // result channel or cancellation.
                 let latest_tx = progress_tx.clone();
+                let control = self.control.clone();
+                let progress_task_id = assignment_c.task_id.clone();
                 Box::new(move |kind: ExecutionProgressKind, text: String| {
                     let latest_tx = latest_tx.clone();
+                    let control = control.clone();
+                    let progress_task_id = progress_task_id.clone();
                     Box::pin(async move {
                         let kind = match kind {
                             ExecutionProgressKind::State => "state",
@@ -1096,6 +1631,11 @@ impl Lane {
                             ExecutionProgressKind::Tool => "tool",
                             ExecutionProgressKind::Plan => "plan",
                         };
+                        control.emit(ManagedRuntimeEvent::TaskProgress {
+                            task_id: progress_task_id,
+                            kind: kind.to_string(),
+                            text: text.clone(),
+                        });
                         // Bounded/coalesced: superseded projections may be
                         // dropped; the durable final text/outcome is never
                         // carried by the event timeline.
@@ -1112,22 +1652,57 @@ impl Lane {
                 let waiters = waiters.clone();
                 let assignment = assignment_c.clone();
                 let transport = transport.clone();
+                let control = self.control.clone();
+                let workspace_for_perm = workspace.clone();
+                let approval_mode = cap_policy.approval_mode;
+                let defense_policy = self.config.security.command_defense.clone();
                 Box::new(move |prompt: ExecutionPermissionPrompt| {
                     let data_dir = data_dir.clone();
                     let waiters = waiters.clone();
                     let assignment = assignment.clone();
                     let transport = transport.clone();
                     let cancel = cancel_lane.clone();
+                    let control = control.clone();
+                    let ws = workspace_for_perm.clone();
+                    let defense_policy = defense_policy.clone();
                     Box::pin(async move {
-                        request_permission_lane(
-                            data_dir, waiters, transport, assignment, prompt, cancel, retry_ms,
+                        request_permission_lane_with_policy(
+                            data_dir,
+                            waiters,
+                            transport,
+                            assignment,
+                            prompt,
+                            cancel,
+                            retry_ms,
+                            approval_mode,
+                            ws,
+                            Some(control),
+                            defense_policy,
                         )
                         .await
                     })
                 })
             },
+            security: AgentExecutionSecurity {
+                sandbox_plan: Some(SandboxPlan {
+                    mode: cap_policy.sandbox_mode,
+                    data_dir: self.data_dir.clone(),
+                    spool_dir: agent_spool,
+                    writable_root: workspace.clone(),
+                    allow_agent_session_dirs: true,
+                    shielded_read_paths: shielded_read_paths(&self.config.security),
+                }),
+                prompt_envelope: cap_policy.prompt_envelope,
+            },
         };
-        let execution = executor.start(&assignment.task_id, &prompt, model, effort, workspace, handlers);
+        let execution = executor.start(
+            &assignment.task_id,
+            &prompt,
+            model,
+            effort,
+            workspace,
+            handlers,
+        );
         let mut result_rx = execution.result;
         let cancel_exec = execution.cancel;
         // `result` is a one-shot channel — flatten the receive layer so a
@@ -1292,6 +1867,7 @@ fn stored_resolution(
 /// explicit cancellation returns `Cancelled`; persistence/definitive
 /// authority failures propagate as `Err`. Transient failures retry the same
 /// idempotent prompt at the configured retry interval — never Agent replay.
+#[cfg(test)]
 pub(super) async fn request_permission_lane(
     data_dir: PathBuf,
     waiters: PermissionWaiters,
@@ -1301,6 +1877,50 @@ pub(super) async fn request_permission_lane(
     cancel: tokio::sync::watch::Sender<bool>,
     retry_ms: u64,
 ) -> Result<ExecutionPermissionResolution> {
+    request_permission_lane_with_policy(
+        data_dir,
+        waiters,
+        transport,
+        assignment,
+        prompt,
+        cancel,
+        retry_ms,
+        ApprovalMode::SandboxGuarded,
+        None,
+        None,
+        CommandDefensePolicy::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_permission_lane_with_policy(
+    data_dir: PathBuf,
+    waiters: PermissionWaiters,
+    transport: ManagedTransport,
+    assignment: ManagedTaskAssignment,
+    prompt: ExecutionPermissionPrompt,
+    cancel: tokio::sync::watch::Sender<bool>,
+    retry_ms: u64,
+    approval_mode: ApprovalMode,
+    workspace_root: Option<PathBuf>,
+    control: Option<ManagedRuntimeControl>,
+    defense_policy: CommandDefensePolicy,
+) -> Result<ExecutionPermissionResolution> {
+    if approval_mode == ApprovalMode::ReadOnly {
+        return Ok(ExecutionPermissionResolution::Cancelled);
+    }
+    let blocked_reasons = defense::evaluate_permission(
+        &defense_policy,
+        &prompt.tool_call.title,
+        prompt.tool_call.raw_input.as_ref(),
+    );
+    if !blocked_reasons.is_empty() {
+        return Ok(ExecutionPermissionResolution::Cancelled);
+    }
+    let (high_risk, risk_reasons) =
+        assess_permission_risk(&prompt, workspace_root.as_deref(), &data_dir);
+    let requires_local_approval = approval_mode == ApprovalMode::StrictLocal || high_risk;
     let dd = data_dir.clone();
     let tid = assignment.task_id.clone();
     let permission_id = tokio::task::spawn_blocking(move || journal::next_permission_id(&dd, &tid))
@@ -1328,12 +1948,94 @@ pub(super) async fn request_permission_lane(
             entry_error("managed_io_failed", "The managed local operation failed.").caused_by(e)
         })??;
     }
+    // High-risk / StrictLocal operations require explicit local device
+    // sovereignty: remote cloud resolutions cannot satisfy them, and headless
+    // runs without an attached local UI fail closed immediately.
+    if requires_local_approval {
+        let Some(control) = control else {
+            return Ok(ExecutionPermissionResolution::Cancelled);
+        };
+        if !control.is_ui_attached() {
+            return Ok(ExecutionPermissionResolution::Cancelled);
+        }
+        let (local_tx, mut local_rx) = tokio::sync::oneshot::channel();
+        let req = LivePermissionRequest {
+            task_id: assignment.task_id.clone(),
+            capability_id: assignment.capability_id.clone(),
+            workspace_id: assignment.workspace_id.clone(),
+            permission_id: permission_id.clone(),
+            prompt: prompt.clone(),
+            requires_local_approval: true,
+            risk_reasons,
+        };
+        if let Ok(mut guard) = control.local_permissions.lock() {
+            guard.insert(
+                permission_id.clone(),
+                PendingLocalPermission {
+                    request: req.clone(),
+                    enqueue_server_ack: false,
+                    sender: Some(local_tx),
+                },
+            );
+        }
+        let _local_guard = LocalPermissionGuard {
+            control: control.clone(),
+            task_id: assignment.task_id.clone(),
+            permission_id: permission_id.clone(),
+        };
+        control.emit(ManagedRuntimeEvent::PermissionPending(Box::new(req)));
+        let mut cancel_rx = cancel.subscribe();
+        if *cancel_rx.borrow() {
+            return Ok(ExecutionPermissionResolution::Cancelled);
+        }
+        let decision = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                ExecutionPermissionResolution::Cancelled
+            }
+            res = &mut local_rx => res.unwrap_or(ExecutionPermissionResolution::Cancelled),
+        };
+        return Ok(decision);
+    }
+
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     waiters.borrow_mut().insert(permission_id.clone(), tx);
     let _waiter = PermissionWaiter {
         waiters,
         permission_id: permission_id.clone(),
     };
+    let (local_tx, mut local_rx) = tokio::sync::oneshot::channel();
+    let _local_guard = if let Some(ref ctrl) = control {
+        let req = LivePermissionRequest {
+            task_id: assignment.task_id.clone(),
+            capability_id: assignment.capability_id.clone(),
+            workspace_id: assignment.workspace_id.clone(),
+            permission_id: permission_id.clone(),
+            prompt: prompt.clone(),
+            requires_local_approval: false,
+            risk_reasons,
+        };
+        if let Ok(mut guard) = ctrl.local_permissions.lock() {
+            guard.insert(
+                permission_id.clone(),
+                PendingLocalPermission {
+                    request: req.clone(),
+                    enqueue_server_ack: true,
+                    sender: Some(local_tx),
+                },
+            );
+        }
+        ctrl.emit(ManagedRuntimeEvent::PermissionPending(Box::new(req)));
+        Some(LocalPermissionGuard {
+            control: ctrl.clone(),
+            task_id: assignment.task_id.clone(),
+            permission_id: permission_id.clone(),
+        })
+    } else {
+        drop(local_tx);
+        None
+    };
+    let mut local_open = _local_guard.is_some();
     let mut cancel_rx = cancel.subscribe();
     let resolution = loop {
         if *cancel_rx.borrow() {
@@ -1371,6 +2073,15 @@ pub(super) async fn request_permission_lane(
             biased;
             _ = cancel_rx.wait_for(|cancelled| *cancelled) => Step::Cancelled,
             resolution = &mut rx => Step::Resolved(resolution.map_err(permission_waiter_lost)?),
+            local_res = &mut local_rx, if local_open => {
+                match local_res {
+                    Ok(decision) => Step::Resolved(decision),
+                    Err(_) => {
+                        local_open = false;
+                        continue;
+                    }
+                }
+            }
             response = &mut request => Step::Requested(response),
         };
         match step {
@@ -1395,15 +2106,26 @@ pub(super) async fn request_permission_lane(
                 // definitive failure, not a resolution.
                 let permission = &created.permission;
                 validate_permission_reply(permission, &assignment, &permission_id, &prompt_value)?;
-                // The request landed; now await the organization
-                // resolution — no timeout, no auto-grant.
-                tokio::select! {
-                    biased;
-                    _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                        return Ok(ExecutionPermissionResolution::Cancelled);
+                // The request landed; now await either organization or local
+                // operator resolution — no timeout, no auto-grant.
+                let resolved = loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                            return Ok(ExecutionPermissionResolution::Cancelled);
+                        }
+                        resolution = &mut rx => break resolution.map_err(permission_waiter_lost)?,
+                        local_res = &mut local_rx, if local_open => {
+                            match local_res {
+                                Ok(decision) => break decision,
+                                Err(_) => {
+                                    local_open = false;
+                                }
+                            }
+                        }
                     }
-                    resolution = &mut rx => break resolution.map_err(permission_waiter_lost)?,
-                }
+                };
+                break resolved;
             }
         }
     };
@@ -1748,6 +2470,7 @@ pub struct ManagedRuntime {
     agents: Option<Rc<dyn AgentDirectory>>,
     permission_waiters: PermissionWaiters,
     uploader: Rc<Uploader>,
+    control: ManagedRuntimeControl,
     stop: Arc<AtomicBool>,
     /// Kernel-held exclusive ownership of this managed data root — no
     /// second runtime can ever own the same state, and the lock is
@@ -1829,6 +2552,7 @@ impl ManagedRuntime {
             agents: None,
             permission_waiters: Rc::new(RefCell::new(HashMap::new())),
             uploader,
+            control: ManagedRuntimeControl::new(data_dir.to_path_buf()),
             stop: Arc::new(AtomicBool::new(false)),
             owner: Arc::new(owner),
         })
@@ -1843,6 +2567,10 @@ impl ManagedRuntime {
         self.stop.clone()
     }
 
+    pub fn control_handle(&self) -> ManagedRuntimeControl {
+        self.control.clone()
+    }
+
     fn lane(&self, targets: Rc<HashMap<String, CapabilityTarget>>) -> Lane {
         Lane {
             data_dir: self.data_dir.clone(),
@@ -1851,6 +2579,7 @@ impl ManagedRuntime {
             agents: self.agents.clone(),
             permission_waiters: self.permission_waiters.clone(),
             uploader: self.uploader.clone(),
+            control: self.control.clone(),
             targets,
         }
     }
@@ -1900,6 +2629,31 @@ impl ManagedRuntime {
         local.run_until(self.run_inner()).await
     }
 
+    /// Fetch and atomically persist the organization's signature policy sheet.
+    /// Emits `ManagedRuntimeEvent::PolicySynced` ONLY after atomic persistence
+    /// succeeds. Fetch or save errors are returned cleanly without claiming
+    /// synced so task admission fails closed if no authenticated policy exists.
+    pub(crate) async fn sync_signature_policy(&self) -> Result<bool> {
+        let resp = self.transport.signature_policy().await?;
+        let has_policy = resp.policy.is_some();
+        let dd = self.data_dir.clone();
+        let pol = resp.policy;
+        let saved = tokio::task::spawn_blocking(move || {
+            signature::save_signature_policy(&dd, pol.as_ref())
+        })
+        .await
+        .map_err(|e| {
+            entry_error(
+                "managed_signature_policy_write_failed",
+                format!("Signature policy persistence worker failed: {e}"),
+            )
+        })?;
+        saved?;
+        self.control
+            .emit(ManagedRuntimeEvent::PolicySynced { has_policy });
+        Ok(has_policy)
+    }
+
     async fn run_inner(&self) -> Result<()> {
         self.transport
             .publish_catalog(
@@ -1907,6 +2661,17 @@ impl ManagedRuntime {
                 &published_workspaces(&self.config),
             )
             .await?;
+
+        if let Err(error) = self.sync_signature_policy().await {
+            if is_revocation(&error) {
+                return Err(error);
+            }
+            tracing::warn!(
+                code = %error.code,
+                message = %error.message,
+                "managed signature policy sync failed; refusing unsigned tasks until synced"
+            );
+        }
 
         let live: Rc<RefCell<HashMap<String, LiveTask>>> = Rc::new(RefCell::new(HashMap::new()));
         let mut settling: HashMap<(String, String, u64), ControlSettlement> = HashMap::new();
@@ -2062,6 +2827,13 @@ impl ManagedRuntime {
                 }
                 Err(_) => (0, Vec::new()),
             };
+            {
+                let data_dir = self.data_dir.clone();
+                let max_retained = self.config.mailbox.max_retained_tasks;
+                let _ = lane
+                    .blocking(move || journal::prune_mailbox(&data_dir, max_retained))
+                    .await;
+            }
             let request = ManagedPollRequest {
                 batch_size,
                 wait_ms: self.config.poll_wait_ms(),
@@ -2281,6 +3053,10 @@ impl ManagedRuntime {
                         settlement_error: None,
                     },
                 );
+            }
+
+            if let Some(interval_ms) = self.config.mailbox.poll_interval_ms {
+                tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
             }
         }
 

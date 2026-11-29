@@ -175,6 +175,18 @@ pub enum AgentModelCatalog {
     CliArgs { args: Vec<String> },
 }
 
+/// One callable or alternate lane configured for an enrolled Agent entry.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLaneSummary {
+    pub index: usize,
+    pub transport: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub pty: bool,
+    pub is_primary: bool,
+}
+
 impl FileAgentProfileRegistry {
     /// `file_path` is the former `<agent-root>/agents.json`; successful v1
     /// conversion atomically replaces its contents with the AwP-backed form.
@@ -463,6 +475,110 @@ impl FileAgentProfileRegistry {
                 .registry
                 .bindings
                 .retain(|_, binding| binding.profile() != id);
+            Ok((next_state, true))
+        })
+        .await
+    }
+
+    /// Inspect the primary and alternate lanes (PTY/CLI, ACP, RPC, Serve)
+    /// stored for an enrolled Agent entry.
+    pub fn agent_lanes(&self, agent_id: &str) -> Result<Vec<AgentLaneSummary>> {
+        self.refresh_state()?;
+        let guard = self.state.borrow();
+        let Some(state) = guard.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let Some(entry) = state.registry.agents.get(agent_id) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(1 + entry.alternates.len());
+        let push_spec = |idx: usize, spec: &AgentSpec, is_primary: bool| AgentLaneSummary {
+            index: idx,
+            transport: agent_transport(spec),
+            program: spec.command.program.clone(),
+            args: spec.command.args.clone(),
+            pty: matches!(
+                &spec.lane,
+                LaneSpec::Cli(cli) if cli.stream == a4aa::StreamMode::Pty
+            ),
+            is_primary,
+        };
+        out.push(push_spec(0, &entry.spec, true));
+        for (idx, alt) in entry.alternates.iter().enumerate() {
+            out.push(push_spec(idx + 1, alt, false));
+        }
+        Ok(out)
+    }
+
+    /// Promote one of an Agent entry's lanes (`0` = current primary, `1..` =
+    /// alternate) to primary and validate all profiles bound to that Agent.
+    pub async fn select_primary_lane(
+        &self,
+        agent_id: &str,
+        lane_index: usize,
+    ) -> Result<AgentSpec> {
+        self.mutate(|state, _registry| {
+            let mut next_state = state.clone();
+            let chosen = {
+                let entry = next_state
+                    .registry
+                    .agents
+                    .get_mut(agent_id)
+                    .ok_or_else(agent_error)?;
+                if lane_index == 0 {
+                    entry.spec.clone()
+                } else {
+                    let alt_idx = lane_index - 1;
+                    if alt_idx >= entry.alternates.len() {
+                        return Err(agent_error());
+                    }
+                    std::mem::swap(&mut entry.spec, &mut entry.alternates[alt_idx]);
+                    entry.spec.clone()
+                }
+            };
+            if lane_index > 0 {
+                let _ = build_awp_registry(&next_state)?;
+            }
+            Ok((next_state, chosen))
+        })
+        .await
+    }
+
+    /// Read full profile record together with enabled/description metadata.
+    pub fn profile_details(&self, id: &str) -> Result<Option<(Profile, bool, Option<String>)>> {
+        self.refresh_state()?;
+        let registry = self.awp_registry();
+        let Some(profile) = registry.profile(id).cloned() else {
+            return Ok(None);
+        };
+        let state = self.state.borrow();
+        let meta = state.as_ref().and_then(|s| s.metadata.profiles.get(id));
+        let enabled = meta.is_none_or(|m| m.enabled);
+        let description = meta.and_then(|m| m.description.clone());
+        Ok(Some((profile, enabled, description)))
+    }
+
+    pub async fn set_profile_description(
+        &self,
+        id: &str,
+        description: Option<String>,
+    ) -> Result<bool> {
+        if description.as_ref().is_some_and(|d| d.len() > 2048) {
+            return Err(profile_error());
+        }
+        self.mutate(|state, registry| {
+            if registry.profile(id).is_none() {
+                return Ok((state.clone(), false));
+            }
+            let mut next_state = state.clone();
+            next_state
+                .metadata
+                .profiles
+                .entry(id.to_owned())
+                .or_default()
+                .description = description
+                .map(|d| d.trim().to_owned())
+                .filter(|d| !d.is_empty());
             Ok((next_state, true))
         })
         .await
@@ -1606,7 +1722,7 @@ mod tests {
                     description: None,
                     command: "x".to_owned(),
                     args: vec![],
-                    cwd: PathBuf::from("/tmp"),
+                    cwd: std::env::temp_dir(),
                     environment: BTreeMap::from([(
                         "APP_LABEL".to_owned(),
                         fixture_ref.clone().into(),

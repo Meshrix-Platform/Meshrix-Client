@@ -25,13 +25,31 @@ pub struct ManagedJournalRecord {
     pub organization_id: String,
     pub capability_id: String,
     pub capability_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<super::wire::ManagedSignature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<String>,
+    /// Local quarantine evidence. This classification survives the terminal
+    /// upload transition so cloud acknowledgement never erases local intent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantine_reasons: Vec<String>,
+    /// Device-local receipt time used for independent mailbox retention.
+    #[serde(default)]
+    pub received_at_epoch_secs: u64,
     /// `accepted` → intent durable, not yet launched. `launched` → process
     /// was started; outcome unknown across restart. `resolved` → durable
     /// result recorded before upload. `uploaded` → server acknowledged.
+    /// `quarantined` → locally intercepted before any execution.
     pub state: String,
     #[serde(default)]
     pub outcome: Option<ManagedTaskOutcome>,
+    /// Durable upload acknowledgement independent of the visible lifecycle
+    /// state, so quarantine classification survives cloud acknowledgement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upload_complete: bool,
     /// Monotonic sequence for device-created permission prompt ids so they
     /// stay stable across prompt replays on the same task.
     #[serde(default)]
@@ -238,7 +256,9 @@ fn identity_matches(record: &ManagedJournalRecord, assignment: &ManagedTaskAssig
         && record.organization_id == assignment.organization_id
         && record.capability_id == assignment.capability_id
         && record.capability_revision == assignment.capability_revision
+        && record.workspace_id == assignment.workspace_id
         && record.input == assignment.input
+        && record.signature == assignment.signature
 }
 
 fn outcome_matches(record: &ManagedJournalRecord, outcome: &ManagedTaskOutcome) -> bool {
@@ -276,7 +296,11 @@ pub(super) fn load_assignment(
 /// assignment returns the existing record — work is never launched twice;
 /// any divergence in the immutable identity is a conflict.
 pub fn accept(data_dir: &Path, assignment: &ManagedTaskAssignment) -> Result<ManagedJournalRecord> {
-    with_journal_lock(data_dir, || {
+    with_journal_lock(data_dir, || accept_inner(data_dir, assignment))
+}
+
+fn accept_inner(data_dir: &Path, assignment: &ManagedTaskAssignment) -> Result<ManagedJournalRecord> {
+    {
         if let Some(existing) = load_assignment(data_dir, assignment)? {
             return Ok(existing);
         }
@@ -289,9 +313,18 @@ pub fn accept(data_dir: &Path, assignment: &ManagedTaskAssignment) -> Result<Man
             organization_id: assignment.organization_id.clone(),
             capability_id: assignment.capability_id.clone(),
             capability_revision: assignment.capability_revision,
+            workspace_id: assignment.workspace_id.clone(),
             input: assignment.input.clone(),
+            signature: assignment.signature.clone(),
+            signature_status: None,
+            quarantine_reasons: Vec::new(),
+            received_at_epoch_secs: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
             state: "accepted".to_string(),
             outcome: None,
+            upload_complete: false,
             permission_seq: 0,
             resolved_permissions: std::collections::BTreeMap::new(),
             permission_prompts: std::collections::BTreeMap::new(),
@@ -309,6 +342,128 @@ pub fn accept(data_dir: &Path, assignment: &ManagedTaskAssignment) -> Result<Man
         write_record(data_dir, &record)
             .map_err(|error| error.with_effect(crate::error::effect_outcome::NOT_ATTEMPTED))?;
         Ok(record)
+    }
+}
+
+/// Durably quarantine an assignment before any execution. The failure
+/// outcome is written with the record so the cloud receives a clean negative
+/// result while the local mailbox preserves the interception evidence.
+pub fn quarantine(
+    data_dir: &Path,
+    assignment: &ManagedTaskAssignment,
+    signature_status: &str,
+    reasons: Vec<String>,
+) -> Result<ManagedJournalRecord> {
+    with_journal_lock(data_dir, || {
+        let mut record = match load_assignment(data_dir, assignment)? {
+            Some(record) => record,
+            None => accept_inner(data_dir, assignment)?,
+        };
+        if matches!(record.state.as_str(), "launched" | "resolved" | "uploaded") {
+            return Err(entry_error(
+                "managed_journal_conflict",
+                "The managed task already progressed beyond quarantine.",
+            ));
+        }
+        record.state = "quarantined".to_string();
+        record.signature_status = Some(signature_status.to_string());
+        record.quarantine_reasons = reasons;
+        if record.received_at_epoch_secs == 0 {
+            record.received_at_epoch_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+        }
+        if record.outcome.is_none() {
+            record.outcome = Some(ManagedTaskOutcome {
+                task_id: assignment.task_id.clone(),
+                lease_id: assignment.lease_id.clone(),
+                lease_seq: assignment.lease_seq,
+                state: ManagedTaskOutcomeState::Failed,
+                result: serde_json::json!({
+                    "error": "The managed task was quarantined by local device policy.",
+                    "quarantineReasons": record.quarantine_reasons.clone(),
+                }),
+                error_code: Some("managed_task_quarantined".to_string()),
+            });
+        }
+        write_record(data_dir, &record)?;
+        Ok(record)
+    })
+}
+
+/// Every locally retained mailbox record, independent of cloud eviction.
+pub fn list_mailbox(data_dir: &Path) -> Result<Vec<ManagedJournalRecord>> {
+    all_records(data_dir)
+}
+
+/// Records intercepted by local policy. Classification is evidence-based so
+/// it remains visible after the failure outcome is acknowledged by cloud.
+pub fn list_quarantined(data_dir: &Path) -> Result<Vec<ManagedJournalRecord>> {
+    Ok(all_records(data_dir)?
+        .into_iter()
+        .filter(|record| !record.quarantine_reasons.is_empty())
+        .collect())
+}
+
+/// Remove a quarantined mailbox item at the local operator's explicit request.
+/// Active work is never removed through this surface.
+pub fn dismiss_quarantined(data_dir: &Path, task_id: &str) -> Result<bool> {
+    with_journal_lock(data_dir, || {
+        let Some(record) = load_record(data_dir, task_id)? else {
+            return Ok(false);
+        };
+        if record.quarantine_reasons.is_empty()
+            || matches!(record.state.as_str(), "accepted" | "launched" | "resolved")
+        {
+            return Ok(false);
+        }
+        std::fs::remove_file(record_path(data_dir, task_id)).map_err(|e| {
+            entry_error(
+                "managed_journal_write_failed",
+                "The managed journal record could not be removed.",
+            )
+            .caused_by(e)
+        })?;
+        Ok(true)
+    })
+}
+
+/// Enforce the local mailbox retention quota. Only terminal uploaded or
+/// quarantined records are eligible; accepted, launched and resolved active
+/// or upload-pending records are never pruned.
+pub fn prune_mailbox(data_dir: &Path, max_retained: usize) -> Result<usize> {
+    with_journal_lock(data_dir, || {
+        let records = all_records(data_dir)?;
+        if records.len() <= max_retained {
+            return Ok(0);
+        }
+        let mut excess = records.len() - max_retained;
+        let mut terminal: Vec<ManagedJournalRecord> = records
+            .into_iter()
+            .filter(|record| matches!(record.state.as_str(), "uploaded" | "quarantined"))
+            .collect();
+        terminal.sort_by(|a, b| {
+            a.received_at_epoch_secs
+                .cmp(&b.received_at_epoch_secs)
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
+        let mut removed = 0usize;
+        for record in terminal {
+            if excess == 0 {
+                break;
+            }
+            std::fs::remove_file(record_path(data_dir, &record.task_id)).map_err(|e| {
+                entry_error(
+                    "managed_journal_write_failed",
+                    "The managed journal record could not be pruned.",
+                )
+                .caused_by(e)
+            })?;
+            removed += 1;
+            excess -= 1;
+        }
+        Ok(removed)
     })
 }
 
@@ -419,6 +574,59 @@ pub fn record_permission_resolution(
     })
 }
 
+/// Persist the verified/unsigned signature status on a journaled task.
+pub fn record_signature_status(data_dir: &Path, task_id: &str, status: &str) -> Result<()> {
+    with_journal_lock(data_dir, || {
+        let mut record = load_record(data_dir, task_id)?.ok_or_else(|| {
+            entry_error(
+                "managed_journal_missing",
+                "The managed task journal record does not exist.",
+            )
+        })?;
+        if record.signature_status.as_deref() == Some(status) {
+            return Ok(());
+        }
+        record.signature_status = Some(status.to_string());
+        write_record(data_dir, &record)
+    })
+}
+
+/// Durably record a local operator permission decision. When `enqueue_server_ack`
+/// is true (prompt was also registered with the server), queues the permission
+/// id for poll acknowledgement; local-only sovereignty prompts skip server ACK.
+pub fn record_local_permission_resolution(
+    data_dir: &Path,
+    task_id: &str,
+    permission_id: &str,
+    resolution: &Value,
+    enqueue_server_ack: bool,
+) -> Result<()> {
+    if enqueue_server_ack {
+        return record_permission_resolution(data_dir, task_id, permission_id, resolution);
+    }
+    with_journal_lock(data_dir, || {
+        let mut record = load_record(data_dir, task_id)?.ok_or_else(|| {
+            entry_error(
+                "managed_journal_missing",
+                "The managed task journal record does not exist.",
+            )
+        })?;
+        match record.resolved_permissions.get(permission_id) {
+            Some(existing) if existing == resolution => Ok(()),
+            Some(_) => Err(entry_error(
+                "managed_journal_conflict",
+                "The permission resolution conflicts with its recorded value.",
+            )),
+            None => {
+                record
+                    .resolved_permissions
+                    .insert(permission_id.to_string(), resolution.clone());
+                write_record(data_dir, &record)
+            }
+        }
+    })
+}
+
 /// Durable result recorded before upload. Identical replay is idempotent;
 /// any divergence from the recorded outcome is a conflict.
 pub fn record_outcome(
@@ -482,7 +690,10 @@ pub fn mark_uploaded(data_dir: &Path, task_id: &str) -> Result<()> {
                 "The managed task journal record does not exist.",
             )
         })?;
-        record.state = "uploaded".to_string();
+        record.upload_complete = true;
+        if record.state != "quarantined" {
+            record.state = "uploaded".to_string();
+        }
         write_record(data_dir, &record)
     })
 }
@@ -491,7 +702,7 @@ pub fn mark_uploaded(data_dir: &Path, task_id: &str) -> Result<()> {
 /// durable record proves a terminal result.
 pub fn restart_state(record: &ManagedJournalRecord) -> ManagedTaskOutcomeState {
     match record.state.as_str() {
-        "resolved" | "uploaded" => record
+        "resolved" | "uploaded" | "quarantined" => record
             .outcome
             .as_ref()
             .map(|outcome| outcome.state)
@@ -558,7 +769,10 @@ fn all_records(data_dir: &Path) -> Result<Vec<ManagedJournalRecord>> {
 pub fn pending_uploads(data_dir: &Path) -> Result<Vec<ManagedJournalRecord>> {
     Ok(all_records(data_dir)?
         .into_iter()
-        .filter(|record| record.state == "resolved")
+        .filter(|record| {
+            record.state == "resolved"
+                || (record.state == "quarantined" && !record.upload_complete)
+        })
         .collect())
 }
 

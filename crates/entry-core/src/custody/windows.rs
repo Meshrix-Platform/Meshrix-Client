@@ -30,12 +30,12 @@ impl WindowsDpapiCustodyAdapter {
 
     fn protect(secret: &[u8]) -> Result<Vec<u8>> {
         unsafe {
-            let mut input = CRYPT_INTEGER_BLOB {
+            let input = CRYPT_INTEGER_BLOB {
                 cbData: secret.len() as u32,
                 pbData: secret.as_ptr() as *mut u8,
             };
             let mut output = CRYPT_INTEGER_BLOB::default();
-            CryptProtectData(&mut input, None, None, None, None, 0, &mut output).map_err(|e| {
+            CryptProtectData(&input, None, None, None, None, 0, &mut output).map_err(|e| {
                 entry_error(
                     "custody_unavailable",
                     format!("CryptProtectData failed: {e}"),
@@ -51,19 +51,17 @@ impl WindowsDpapiCustodyAdapter {
 
     fn unprotect(blob: &[u8]) -> Result<Vec<u8>> {
         unsafe {
-            let mut input = CRYPT_INTEGER_BLOB {
+            let input = CRYPT_INTEGER_BLOB {
                 cbData: blob.len() as u32,
                 pbData: blob.as_ptr() as *mut u8,
             };
             let mut output = CRYPT_INTEGER_BLOB::default();
-            CryptUnprotectData(&mut input, None, None, None, None, 0, &mut output).map_err(
-                |_| {
-                    entry_error(
-                        "custody_payload_invalid",
-                        "The DPAPI blob could not be unprotected on this account.",
-                    )
-                },
-            )?;
+            CryptUnprotectData(&input, None, None, None, None, 0, &mut output).map_err(|_| {
+                entry_error(
+                    "custody_payload_invalid",
+                    "The DPAPI blob could not be unprotected on this account.",
+                )
+            })?;
             let secret = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
             let _ = windows::Win32::Foundation::LocalFree(Some(
                 windows::Win32::Foundation::HLOCAL(output.pbData as *mut core::ffi::c_void),

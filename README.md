@@ -209,16 +209,18 @@ meshrix-entry managed output --task-id <id> [--stream stderr] [--offset N]
 concurrent launch, CLI or GUI, refuses to start a competing owner. `init`
 and `enroll` serialize under the same owner identity.
 
-## Sign-in modes
+## Account portal sign-in
 
-`managed login` prints a one-time device code and an account URL for use on
-another computer. The desktop Endpoint pane instead opens GitHub OAuth in the
-system browser. Both use the same local custody, polling and durable enrollment
-implementation. The registered HTTPS callback remains on the account service;
-provider tokens never enter the app. Only the browser session established by that
-callback can confirm the named organization device, and only the initiating
-device can recover its registration. The desktop updates when confirmation is
-recorded. This browser flow requires a current hosted account service.
+Both clients create the same device-code request. The CLI displays the account
+portal link and code; Desktop opens that same HTTPS link in the system
+browser. The portal owns the choice of sign-in provider, the return to the
+original request, and explicit approval of the device and operation.
+The original client detects completion automatically. If that fails, the
+portal displays a second, one-use completion code. Enter it on the original
+device with `managed finish` (stdin) or the Desktop completion field.
+Completion requires that device's private credential. Neither code is a
+device session credential. The return flow requires a current hosted account
+service. Old enrollment tokens remain available for existing integrations.
 
 ## GUI
 

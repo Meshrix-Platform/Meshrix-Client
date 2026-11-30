@@ -5322,14 +5322,15 @@ async fn acp_permission_command_defense_auto_denies_without_remote_request() {
 }
 
 #[tokio::test]
-async fn browser_oauth_opens_the_trusted_authorization_route_and_persists_the_result() {
-    use super::service::{LoginMode, LoginPrompt, ManagedService};
+async fn both_clients_receive_the_account_page_and_persist_the_same_enrollment() {
+    use super::service::ManagedService;
     let endpoint = "ep_01020304-0506-4708-890a-0b0c0d0e0f10";
     let org = "org_test";
     let server = FakeServer::start(Arc::new(move |path, body| {
         assert_eq!(path, "/api/endpoints/enroll");
         match body["action"].as_str() {
-            Some("startDesktopOAuth") => (200, json!({"state":"authorize","requestId":endpoint})),
+            Some("startDeviceCode") => (200, json!({"state":"pending","requestId":endpoint,"userCode":"ABCD-EFGH"})),
+            Some("ackDeviceLogin") => (200, json!({"acknowledged":true})),
             Some("pollDeviceCode") if body["requestId"] == endpoint => (
                 200,
                 json!({"state":"enrolled","endpointId":endpoint,"organizationId":org,"tenantId":format!("organization:{org}")}),
@@ -5350,21 +5351,11 @@ async fn browser_oauth_opens_the_trusted_authorization_route_and_persists_the_re
     let result = service
         .login(
             custody.as_ref(),
-            LoginMode::BrowserOAuth,
             org,
             "notes.check",
             "Desktop",
             |prompt| {
-                let LoginPrompt::Browser { url } = prompt else {
-                    panic!("expected a browser redirect");
-                };
-                assert_eq!(
-                    url,
-                    format!(
-                        "{}/api/account/oauth/github/start?entry={endpoint}",
-                        server.origin
-                    )
-                );
+                assert_eq!(prompt.url,format!("{}/account#entry={}",server.origin,prompt.code));
                 opened = true;
             },
         )

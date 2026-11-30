@@ -67,6 +67,8 @@ enum ManagedCommand {
         #[arg(long)]
         label: String,
     },
+    /// Recover a confirmed registration using the one-time completion code from the website (stdin).
+    Finish,
     /// Enroll this device with an organization enrollment token. The token
     /// is read from MESHRIX_MANAGED_ENROLLMENT_TOKEN or stdin — never argv.
     Enroll,
@@ -243,20 +245,33 @@ mod managed_ops {
                 capability,
                 label,
             } => {
-                use meshrix_entry_core::managed::service::{
-                    LoginMode, LoginPrompt, ManagedService,
-                };
+                use meshrix_entry_core::managed::service::ManagedService;
                 let service = ManagedService::open(data_dir.to_path_buf());
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
-                let result = service.login(custody.as_ref(),LoginMode::DeviceCode,organization,capability,label,|prompt| {
-                    if let LoginPrompt::Code{url,code}=prompt {
-                        eprintln!("Open {url} in your own browser.\nOne-time device code: {code}\nConfirm the device, organization and operation. Waiting for approval...");
-                    }
+                let result = service.login(custody.as_ref(),organization,capability,label,|prompt| {
+                    eprintln!("Open {} in your own browser.\nOne-time device code: {}\nConfirm the device, organization and operation. Waiting for approval...",prompt.url,prompt.code);
                 }).await?;
                 println!(
                     "{}",
                     serde_json::to_string(
                         &json!({"state":"enrolled","organizationId":result.organization_id,"endpointId":result.endpoint_id})
+                    )?
+                );
+                Ok(())
+            }
+            ManagedCommand::Finish => {
+                let service = meshrix_entry_core::managed::service::ManagedService::open(
+                    data_dir.to_path_buf(),
+                );
+                let custody = select_managed_custody(data_dir, wrap_secret)?;
+                eprintln!("Enter the completion code shown on the account website:");
+                let mut code = String::new();
+                std::io::stdin().read_line(&mut code)?;
+                let receipt = service.finish_login(custody.as_ref(), code.trim()).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &json!({"state":"enrolled","organizationId":receipt.organization_id,"endpointId":receipt.endpoint_id})
                     )?
                 );
                 Ok(())

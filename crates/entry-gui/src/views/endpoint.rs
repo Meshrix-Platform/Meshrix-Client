@@ -429,19 +429,38 @@ fn render_origin_enroll_detail(
         .child(ws.inputs.login_cap.clone())
         .child(
             action_button(
-                "desktop-oauth-login",
+                "desktop-web-login",
                 t,
-                "使用 GitHub 登录",
+                "在浏览器中登录 Meshrix",
                 Some(icons::KEY),
                 ButtonVariant::Primary,
                 false,
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.send_cmd(WorkerCommand::DesktopOAuth {
+                this.send_cmd(WorkerCommand::PortalLogin {
                     organization: this.inputs.login_org.read(cx).text(),
                     capability: this.inputs.login_cap.read(cx).text(),
                     label: this.inputs.login_label.read(cx).text(),
                 });
+            })),
+        )
+        .child(field_label(t, "未自动返回？输入网页完成码"))
+        .child(ws.inputs.completion_code.clone())
+        .child(
+            action_button(
+                "manual-login-completion",
+                t,
+                "用完成码返回",
+                None,
+                ButtonVariant::Secondary,
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                let code = this.inputs.completion_code.read(cx).text();
+                this.inputs
+                    .completion_code
+                    .update(cx, |input, cx| input.set_text("", cx));
+                this.send_cmd(WorkerCommand::FinishLogin { code });
             })),
         )
         .child(divider(t))

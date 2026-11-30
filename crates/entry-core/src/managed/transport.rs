@@ -26,9 +26,6 @@ use super::wire::{
     deny_unknown_fields
 )]
 pub enum DeviceCodeState {
-    Authorize {
-        request_id: String,
-    },
     Pending {
         request_id: Option<String>,
         user_code: Option<String>,
@@ -189,12 +186,35 @@ impl ManagedTransport {
         organization: &str,
         capability: &str,
         label: &str,
-        desktop_oauth: bool,
     ) -> Result<DeviceCodeState> {
         self.send("/api/endpoints/enroll", json!({
-            "action":if desktop_oauth {"startDesktopOAuth"} else {"startDeviceCode"}, "deviceCredential":credential, "organizationId":organization,
+            "action":"startDeviceCode", "deviceCredential":credential, "organizationId":organization,
             "capabilityId":capability, "label":label
         })).await
+    }
+
+    pub async fn redeem_completion(&self, credential: &str, code: &str) -> Result<DeviceCodeState> {
+        self.send("/api/endpoints/enroll",json!({"action":"finishDeviceLogin","deviceCredential":credential,"completionCode":code})).await
+    }
+
+    pub async fn acknowledge_login(&self, credential: &str, id: &str) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Ack {
+            acknowledged: bool,
+        }
+        let result: Ack = self
+            .send(
+                "/api/endpoints/enroll",
+                json!({"action":"ackDeviceLogin","deviceCredential":credential,"requestId":id}),
+            )
+            .await?;
+        if !result.acknowledged {
+            return Err(entry_error(
+                "managed_ack_invalid",
+                "Invalid enrollment acknowledgement",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn poll_device_login(

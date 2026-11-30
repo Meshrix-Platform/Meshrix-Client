@@ -50,15 +50,9 @@ pub struct ManagedEnrollReceipt {
     pub state: super::wire::ManagedEndpointState,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LoginMode {
-    DeviceCode,
-    BrowserOAuth,
-}
-
-pub enum LoginPrompt {
-    Code { url: String, code: String },
-    Browser { url: String },
+pub struct LoginPrompt {
+    pub url: String,
+    pub code: String,
 }
 
 pub struct ManagedService {
@@ -166,7 +160,6 @@ impl ManagedService {
     pub async fn login(
         &self,
         custody: &dyn CustodyAdapter,
-        mode: LoginMode,
         organization: &str,
         capability: &str,
         label: &str,
@@ -210,49 +203,25 @@ impl ManagedService {
         let credential = device_credential(&config, custody)?;
         let transport = self.transport(&config, None)?;
         let first = transport
-            .begin_device_login(
-                &credential,
-                organization,
-                capability,
-                label,
-                mode == LoginMode::BrowserOAuth,
-            )
+            .begin_device_login(&credential, organization, capability, label)
             .await?;
         let mut state = first;
         let mut pending_id = None;
         if !matches!(state, DeviceCodeState::Enrolled { .. }) {
-            let (id, notification) = match (state, mode) {
-                (DeviceCodeState::Authorize { request_id }, LoginMode::BrowserOAuth)
-                    if valid_endpoint(&request_id) =>
-                {
-                    let url = format!("{portal}/api/account/oauth/github/start?entry={request_id}");
-                    (request_id, LoginPrompt::Browser { url })
-                }
-                (
-                    DeviceCodeState::Pending {
-                        request_id: Some(id),
-                        user_code: Some(code),
-                    },
-                    LoginMode::DeviceCode,
-                ) if valid_endpoint(&id)
-                    && code.len() == 9
-                    && code.as_bytes()[4] == b'-'
-                    && code
-                        .bytes()
-                        .enumerate()
-                        .all(|(i, b)| i == 4 || b.is_ascii_uppercase() || b.is_ascii_digit()) =>
-                {
-                    (
-                        id,
-                        LoginPrompt::Code {
-                            url: format!("{portal}/account#entry={code}"),
-                            code,
-                        },
-                    )
-                }
-                _ => return Err(invalid()),
+            let DeviceCodeState::Pending {
+                request_id: Some(id),
+                user_code: Some(code),
+            } = state
+            else {
+                return Err(invalid());
             };
-            prompt(notification);
+            if !valid_endpoint(&id) || !valid_short_code(&code) {
+                return Err(invalid());
+            }
+            prompt(LoginPrompt {
+                url: format!("{portal}/account#entry={code}"),
+                code,
+            });
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 match transport.poll_device_login(&credential, &id).await {
@@ -276,24 +245,79 @@ impl ManagedService {
             }
             pending_id = Some(id);
         }
-        let DeviceCodeState::Enrolled {
+        let receipt =
+            self.persist_enrollment(config, state, Some(organization), pending_id.as_deref())?;
+        // Persist first. If the acknowledgement is lost, only this device can
+        // redeem the remaining proof, and it expires at the service.
+        let _ = transport
+            .acknowledge_login(&credential, &receipt.endpoint_id)
+            .await;
+        Ok(receipt)
+    }
+
+    pub async fn finish_login(
+        &self,
+        custody: &dyn CustodyAdapter,
+        code: &str,
+    ) -> Result<ManagedEnrollReceipt> {
+        let _owner = self.config_lock()?;
+        let config = self.config()?.ok_or_else(|| {
+            entry_error(
+                "managed_login_missing",
+                "Use the profile that initiated the login.",
+            )
+        })?;
+        let normalized = code.trim().to_ascii_uppercase();
+        if !valid_short_code(&normalized) {
+            return Err(entry_error(
+                "managed_completion_invalid",
+                "Expected a completion code in XXXX-XXXX form.",
+            ));
+        }
+        let credential = device_credential(&config, custody)?;
+        let state = self
+            .transport(&config, None)?
+            .redeem_completion(&credential, &normalized)
+            .await?;
+        self.persist_enrollment(config, state, None, None)
+    }
+
+    fn persist_enrollment(
+        &self,
+        mut config: ManagedConfig,
+        state: super::transport::DeviceCodeState,
+        organization: Option<&str>,
+        pending_id: Option<&str>,
+    ) -> Result<ManagedEnrollReceipt> {
+        let super::transport::DeviceCodeState::Enrolled {
             endpoint_id,
             organization_id,
             tenant_id,
         } = state
         else {
-            return Err(invalid());
+            return Err(entry_error(
+                "managed_response_invalid",
+                "Enrollment was not confirmed.",
+            ));
         };
         if !valid_endpoint(&endpoint_id)
-            || organization_id != organization
-            || tenant_id != format!("organization:{organization}")
-            || pending_id.as_ref().is_some_and(|id| id != &endpoint_id)
+            || !organization_id.starts_with("org_")
+            || organization.is_some_and(|org| org != organization_id)
+            || tenant_id != format!("organization:{organization_id}")
+            || pending_id.is_some_and(|id| id != endpoint_id)
             || config
                 .endpoint_id
                 .as_ref()
                 .is_some_and(|id| id != &endpoint_id)
+            || config
+                .organization_id
+                .as_ref()
+                .is_some_and(|org| org != &organization_id)
         {
-            return Err(invalid());
+            return Err(entry_error(
+                "managed_response_invalid",
+                "Unexpected organization or endpoint identity.",
+            ));
         }
         config.endpoint_id = Some(endpoint_id.clone());
         config.organization_id = Some(organization_id.clone());
@@ -431,4 +455,15 @@ fn valid_endpoint(id: &str) -> bool {
                 }
             })
     })
+}
+
+fn valid_short_code(code: &str) -> bool {
+    code.len() == 9
+        && code.bytes().enumerate().all(|(i, b)| {
+            if i == 4 {
+                b == b'-'
+            } else {
+                b.is_ascii_uppercase() || b.is_ascii_digit()
+            }
+        })
 }

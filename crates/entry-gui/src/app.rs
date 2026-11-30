@@ -128,6 +128,7 @@ pub struct WorkspaceInputs {
     pub origin_url: Entity<TextInput>,
     pub private_ca_path: Entity<TextInput>,
     pub enroll_token: Entity<TextInput>,
+    pub completion_code: Entity<TextInput>,
     pub login_org: Entity<TextInput>,
     pub login_cap: Entity<TextInput>,
     pub login_label: Entity<TextInput>,
@@ -176,6 +177,7 @@ impl WorkspaceInputs {
 
             origin_url: TextInput::new(cx, "", "https://meshrix.example.org", true, false),
             private_ca_path: TextInput::new(cx, "", "/optional/path/to/ca.pem", true, false),
+            completion_code: TextInput::new(cx, "", "XXXX-XXXX", true, true),
             login_org: TextInput::new(cx, "", "org_…", true, false),
             login_cap: TextInput::new(cx, "", "例如 org.example.review", true, false),
             login_label: TextInput::new(cx, "", "此设备的显示名称", false, false),
@@ -220,6 +222,7 @@ impl WorkspaceInputs {
             &self.origin_url,
             &self.private_ca_path,
             &self.enroll_token,
+            &self.completion_code,
             &self.login_org,
             &self.login_cap,
             &self.login_label,
@@ -679,11 +682,11 @@ impl EntryWorkspace {
 
     fn apply_worker_event(&mut self, ev: WorkerEvent, cx: &mut Context<Self>) {
         match ev {
-            WorkerEvent::OpenOAuthBrowser(url) => {
+            WorkerEvent::OpenAccountPortal(url) => {
                 cx.open_url(&url);
                 self.notice = Some((
                     NoticeTone::Info,
-                    "请在系统浏览器中使用 GitHub 登录并确认设备；完成后返回此窗口。".into(),
+                    "请在 Meshrix 网页登录并确认设备，本窗口会自动更新。".into(),
                 ));
             }
             WorkerEvent::Snapshot(snap) => {

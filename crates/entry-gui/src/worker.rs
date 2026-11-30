@@ -101,7 +101,10 @@ pub struct BackendSnapshot {
 }
 
 pub enum WorkerCommand {
-    DesktopOAuth {
+    FinishLogin {
+        code: String,
+    },
+    PortalLogin {
         organization: String,
         capability: String,
         label: String,
@@ -222,7 +225,7 @@ pub enum NoticeTone {
 
 #[derive(Clone, Debug)]
 pub enum WorkerEvent {
-    OpenOAuthBrowser(String),
+    OpenAccountPortal(String),
     Snapshot(Box<BackendSnapshot>),
     TaskOutput {
         task_id: String,
@@ -529,7 +532,7 @@ async fn handle_command(
     let mut need_snapshot = true;
 
     match cmd {
-        WorkerCommand::DesktopOAuth {
+        WorkerCommand::PortalLogin {
             organization,
             capability,
             label,
@@ -552,7 +555,6 @@ async fn handle_command(
                     "请填写组织 ID、设备名称和允许的操作 ID。",
                 );
             } else {
-                use meshrix_entry_core::managed::service::{LoginMode, LoginPrompt};
                 let service = ManagedService::open(service.data_dir().to_owned());
                 let custody = custody_handle.clone();
                 let tx = event_tx.clone();
@@ -560,17 +562,31 @@ async fn handle_command(
                     service
                         .login(
                             custody.as_ref(),
-                            LoginMode::BrowserOAuth,
                             organization.trim(),
                             capability.trim(),
                             label.trim(),
                             |prompt| {
-                                if let LoginPrompt::Browser { url } = prompt {
-                                    let _ = tx.send(WorkerEvent::OpenOAuthBrowser(url));
-                                }
+                                let _ = tx.send(WorkerEvent::OpenAccountPortal(prompt.url));
                             },
                         )
                         .await
+                }));
+            }
+        }
+        WorkerCommand::FinishLogin { code } => {
+            // Explicit handoff from polling to manual recovery. Only the
+            // device holding the original credential can consume this code.
+            if runtime_slot.is_some() {
+                send_notice(event_tx, NoticeTone::Warn, "请先核对正在运行的设备。");
+            } else {
+                if let Some(job) = login.take() {
+                    job.abort();
+                    let _ = job.await;
+                }
+                let service = ManagedService::open(service.data_dir().to_owned());
+                let custody = custody_handle.clone();
+                *login = Some(tokio::task::spawn_local(async move {
+                    service.finish_login(custody.as_ref(), &code).await
                 }));
             }
         }

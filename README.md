@@ -209,6 +209,17 @@ meshrix-entry managed output --task-id <id> [--stream stderr] [--offset N]
 concurrent launch, CLI or GUI, refuses to start a competing owner. `init`
 and `enroll` serialize under the same owner identity.
 
+## Sign-in modes
+
+`managed login` prints a one-time device code and an account URL for use on
+another computer. The desktop Endpoint pane instead opens GitHub OAuth in the
+system browser. Both use the same local custody, polling and durable enrollment
+implementation. The registered HTTPS callback remains on the account service;
+provider tokens never enter the app. Only the browser session established by that
+callback can confirm the named organization device, and only the initiating
+device can recover its registration. The desktop updates when confirmation is
+recorded. This browser flow requires a current hosted account service.
+
 ## GUI
 
 `meshrix-entry-gui` opens a single GPUI desktop window with four primary

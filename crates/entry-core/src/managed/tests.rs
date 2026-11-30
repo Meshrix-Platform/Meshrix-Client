@@ -5320,3 +5320,57 @@ async fn acp_permission_command_defense_auto_denies_without_remote_request() {
         "auto-denied destructive permission must never reach remote approval"
     );
 }
+
+#[tokio::test]
+async fn browser_oauth_opens_the_trusted_authorization_route_and_persists_the_result() {
+    use super::service::{LoginMode, LoginPrompt, ManagedService};
+    let endpoint = "ep_01020304-0506-4708-890a-0b0c0d0e0f10";
+    let org = "org_test";
+    let server = FakeServer::start(Arc::new(move |path, body| {
+        assert_eq!(path, "/api/endpoints/enroll");
+        match body["action"].as_str() {
+            Some("startDesktopOAuth") => (200, json!({"state":"authorize","requestId":endpoint})),
+            Some("pollDeviceCode") if body["requestId"] == endpoint => (
+                200,
+                json!({"state":"enrolled","endpointId":endpoint,"organizationId":org,"tenantId":format!("organization:{org}")}),
+            ),
+            _ => (400, json!({})),
+        }
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let service = ManagedService::open(dir.path().to_owned());
+    let mut config = ManagedConfig {
+        allow_insecure_loopback_http: true,
+        ..Default::default()
+    };
+    super::config::set_server_origin(&mut config, &server.origin).unwrap();
+    service.save_config(&config).unwrap();
+    let custody = super::config::select_managed_custody(dir.path(), Some(rand::random())).unwrap();
+    let mut opened = false;
+    let result = service
+        .login(
+            custody.as_ref(),
+            LoginMode::BrowserOAuth,
+            org,
+            "notes.check",
+            "Desktop",
+            |prompt| {
+                let LoginPrompt::Browser { url } = prompt else {
+                    panic!("expected a browser redirect");
+                };
+                assert_eq!(
+                    url,
+                    format!(
+                        "{}/api/account/oauth/github/start?entry={endpoint}",
+                        server.origin
+                    )
+                );
+                opened = true;
+            },
+        )
+        .await
+        .unwrap();
+    assert!(opened);
+    assert_eq!(result.endpoint_id, endpoint);
+    assert_eq!(service.status().unwrap().state, "enrolled");
+}

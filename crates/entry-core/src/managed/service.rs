@@ -50,6 +50,17 @@ pub struct ManagedEnrollReceipt {
     pub state: super::wire::ManagedEndpointState,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoginMode {
+    DeviceCode,
+    BrowserOAuth,
+}
+
+pub enum LoginPrompt {
+    Code { url: String, code: String },
+    Browser { url: String },
+}
+
 pub struct ManagedService {
     data_dir: PathBuf,
 }
@@ -148,6 +159,150 @@ impl ManagedService {
             endpoint_id: response.endpoint.endpoint_id,
             organization_id: response.endpoint.organization_id,
             state: response.endpoint.state,
+        })
+    }
+
+    /// Shared custody, single owner, result polling and durable identity for both user interfaces.
+    pub async fn login(
+        &self,
+        custody: &dyn CustodyAdapter,
+        mode: LoginMode,
+        organization: &str,
+        capability: &str,
+        label: &str,
+        prompt: impl FnOnce(LoginPrompt),
+    ) -> Result<ManagedEnrollReceipt> {
+        use super::transport::DeviceCodeState;
+        let invalid = || {
+            entry_error(
+                "managed_response_invalid",
+                "Unexpected enrollment response.",
+            )
+        };
+        let _owner = self.config_lock()?;
+        let mut config = self.config()?.unwrap_or_default();
+        if config.server_origin.is_empty() {
+            super::config::set_server_origin(&mut config, "https://device.meshrix.io")?;
+            save_managed_config(&self.data_dir, &config)?;
+        }
+        let portal = if config.server_origin == "https://device.meshrix.io" {
+            "https://account.meshrix.io"
+        } else if config.allow_insecure_loopback_http && config.server_origin.starts_with("http://")
+        {
+            super::config::validate_origin(&config.server_origin, true)?;
+            config.server_origin.as_str()
+        } else {
+            return Err(entry_error(
+                "managed_origin_invalid",
+                "Use a separate data directory for the hosted device service.",
+            ));
+        };
+        if config
+            .organization_id
+            .as_deref()
+            .is_some_and(|id| id != organization)
+        {
+            return Err(entry_error(
+                "managed_organization_mismatch",
+                "This device belongs to another organization.",
+            ));
+        }
+        let credential = device_credential(&config, custody)?;
+        let transport = self.transport(&config, None)?;
+        let first = transport
+            .begin_device_login(
+                &credential,
+                organization,
+                capability,
+                label,
+                mode == LoginMode::BrowserOAuth,
+            )
+            .await?;
+        let mut state = first;
+        let mut pending_id = None;
+        if !matches!(state, DeviceCodeState::Enrolled { .. }) {
+            let (id, notification) = match (state, mode) {
+                (DeviceCodeState::Authorize { request_id }, LoginMode::BrowserOAuth)
+                    if valid_endpoint(&request_id) =>
+                {
+                    let url = format!("{portal}/api/account/oauth/github/start?entry={request_id}");
+                    (request_id, LoginPrompt::Browser { url })
+                }
+                (
+                    DeviceCodeState::Pending {
+                        request_id: Some(id),
+                        user_code: Some(code),
+                    },
+                    LoginMode::DeviceCode,
+                ) if valid_endpoint(&id)
+                    && code.len() == 9
+                    && code.as_bytes()[4] == b'-'
+                    && code
+                        .bytes()
+                        .enumerate()
+                        .all(|(i, b)| i == 4 || b.is_ascii_uppercase() || b.is_ascii_digit()) =>
+                {
+                    (
+                        id,
+                        LoginPrompt::Code {
+                            url: format!("{portal}/account#entry={code}"),
+                            code,
+                        },
+                    )
+                }
+                _ => return Err(invalid()),
+            };
+            prompt(notification);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                match transport.poll_device_login(&credential, &id).await {
+                    Ok(DeviceCodeState::Expired) => {
+                        return Err(entry_error(
+                            "managed_login_expired",
+                            "The login expired or was replaced. Start again.",
+                        ))
+                    }
+                    Ok(DeviceCodeState::Pending {
+                        request_id: None,
+                        user_code: None,
+                    }) => continue,
+                    Ok(result) => {
+                        state = result;
+                        break;
+                    }
+                    Err(e) if e.code == "managed_transport_unavailable" => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            pending_id = Some(id);
+        }
+        let DeviceCodeState::Enrolled {
+            endpoint_id,
+            organization_id,
+            tenant_id,
+        } = state
+        else {
+            return Err(invalid());
+        };
+        if !valid_endpoint(&endpoint_id)
+            || organization_id != organization
+            || tenant_id != format!("organization:{organization}")
+            || pending_id.as_ref().is_some_and(|id| id != &endpoint_id)
+            || config
+                .endpoint_id
+                .as_ref()
+                .is_some_and(|id| id != &endpoint_id)
+        {
+            return Err(invalid());
+        }
+        config.endpoint_id = Some(endpoint_id.clone());
+        config.organization_id = Some(organization_id.clone());
+        config.tenant_id = Some(tenant_id);
+        save_managed_config(&self.data_dir, &config)?;
+        Ok(ManagedEnrollReceipt {
+            endpoint_id,
+            organization_id,
+            state: super::wire::ManagedEndpointState::Active,
         })
     }
 
@@ -263,4 +418,17 @@ impl ManagedService {
             },
         )
     }
+}
+
+fn valid_endpoint(id: &str) -> bool {
+    id.strip_prefix("ep_").is_some_and(|v| {
+        v.len() == 36
+            && v.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+                }
+            })
+    })
 }

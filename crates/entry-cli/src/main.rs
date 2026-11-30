@@ -243,106 +243,22 @@ mod managed_ops {
                 capability,
                 label,
             } => {
-                use meshrix_entry_core::managed::transport::DeviceCodeState;
-                let _owner =
-                    KernelFileLock::try_acquire(&managed_dir(data_dir), "runtime.owner.lock")?
-                        .context("managed_runtime_busy: a runtime owns this configuration")?;
-                let mut config = load_managed_config(data_dir)?.unwrap_or_default();
-                if config.server_origin.is_empty() {
-                    set_server_origin(&mut config, "https://device.meshrix.io")?;
-                    save_managed_config(data_dir, &config)?;
-                }
-                let portal = if config.server_origin == "https://device.meshrix.io" {
-                    "https://account.meshrix.io".to_owned()
-                } else if config.allow_insecure_loopback_http
-                    && config.server_origin.starts_with("http://")
-                {
-                    meshrix_entry_core::managed::config::validate_origin(
-                        &config.server_origin,
-                        true,
-                    )?;
-                    config.server_origin.clone()
-                } else {
-                    bail!("This login command pairs with the hosted Meshrix device service; use a separate data directory.");
+                use meshrix_entry_core::managed::service::{
+                    LoginMode, LoginPrompt, ManagedService,
                 };
-                if config
-                    .organization_id
-                    .as_ref()
-                    .is_some_and(|org| org != organization)
-                {
-                    bail!("This data directory belongs to another organization.");
-                }
+                let service = ManagedService::open(data_dir.to_path_buf());
                 let custody = select_managed_custody(data_dir, wrap_secret)?;
-                let credential = device_credential(&config, custody.as_ref())?;
-                let transport = transport_for(&config, None)?;
-                let mut state = transport
-                    .begin_device_login(&credential, organization, capability, label)
-                    .await?;
-                let mut pending_id = None;
-                loop {
-                    match state {
-                        DeviceCodeState::Enrolled {
-                            endpoint_id,
-                            organization_id,
-                            tenant_id,
-                        } => {
-                            if organization_id != *organization
-                                || tenant_id != format!("organization:{organization}")
-                                || pending_id.as_ref().is_some_and(|id| id != &endpoint_id)
-                            {
-                                bail!("Device enrollment identity mismatch.");
-                            }
-                            config.endpoint_id = Some(endpoint_id);
-                            config.organization_id = Some(organization_id);
-                            config.tenant_id = Some(tenant_id);
-                            save_managed_config(data_dir, &config)?;
-                            println!(
-                                "{}",
-                                serde_json::to_string(
-                                    &json!({"state":"enrolled","organizationId":config.organization_id,"endpointId":config.endpoint_id})
-                                )?
-                            );
-                            break;
-                        }
-                        DeviceCodeState::Expired => {
-                            bail!("Pairing code expired or was replaced. Run managed login again.")
-                        }
-                        DeviceCodeState::Pending {
-                            request_id,
-                            user_code,
-                        } => {
-                            if pending_id.is_none() {
-                                let code = user_code.context("Pairing response missing code")?;
-                                if code.len() != 9
-                                    || code.as_bytes()[4] != b'-'
-                                    || !code.bytes().enumerate().all(|(i, b)| {
-                                        i == 4 || b.is_ascii_uppercase() || b.is_ascii_digit()
-                                    })
-                                {
-                                    bail!("Invalid device code response");
-                                }
-                                let id =
-                                    request_id.context("Pairing response missing request ID")?;
-                                eprintln!("Open {portal}/account#entry={code} in your own browser.\nOne-time device code: {code}\nConfirm the device, organization and operation. Waiting for approval...");
-                                pending_id = Some(id);
-                            }
-                        }
+                let result = service.login(custody.as_ref(),LoginMode::DeviceCode,organization,capability,label,|prompt| {
+                    if let LoginPrompt::Code{url,code}=prompt {
+                        eprintln!("Open {url} in your own browser.\nOne-time device code: {code}\nConfirm the device, organization and operation. Waiting for approval...");
                     }
-                    let id = pending_id
-                        .as_deref()
-                        .context("Pairing request is unavailable")?;
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                        match transport.poll_device_login(&credential, id).await {
-                            Ok(next) => {
-                                state = next;
-                                break;
-                            }
-                            Err(error) if error.code == "managed_transport_unavailable" => continue,
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                }
+                }).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &json!({"state":"enrolled","organizationId":result.organization_id,"endpointId":result.endpoint_id})
+                    )?
+                );
                 Ok(())
             }
             ManagedCommand::Enroll => {

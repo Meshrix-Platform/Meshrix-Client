@@ -101,6 +101,11 @@ pub struct BackendSnapshot {
 }
 
 pub enum WorkerCommand {
+    DesktopOAuth {
+        organization: String,
+        capability: String,
+        label: String,
+    },
     RefreshAll,
     DiscoverAgents,
     InitOrigin {
@@ -209,6 +214,7 @@ pub enum WorkerCommand {
 
 #[derive(Clone, Debug)]
 pub enum NoticeTone {
+    Info,
     Success,
     Warn,
     Error,
@@ -216,6 +222,7 @@ pub enum NoticeTone {
 
 #[derive(Clone, Debug)]
 pub enum WorkerEvent {
+    OpenOAuthBrowser(String),
     Snapshot(Box<BackendSnapshot>),
     TaskOutput {
         task_id: String,
@@ -315,6 +322,7 @@ async fn worker_main(
                 .unwrap_or_default();
             let mut runtime_slot: Option<ActiveRuntimeSlot> = None;
             let mut watched: Option<WatchedStream> = None;
+            let mut login: Option<DesktopLoginTask> = None;
 
             let emit_snapshot = |runtime_slot: &Option<ActiveRuntimeSlot>,
                                  discovered_cards: &[AgentCardAvailability]| {
@@ -353,6 +361,23 @@ async fn worker_main(
                             emit_snapshot(&runtime_slot, &discovered_cards);
                         }
                     }
+                    result = async {
+                        match login.as_mut() {
+                            Some(job) => job.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        login = None;
+                        match result {
+                            Ok(Ok(receipt)) => {
+                                let _ = service.sync_signature_policy(custody.as_ref()).await;
+                                send_notice(&event_tx, NoticeTone::Success, format!("登录成功，设备已登记：{}",receipt.endpoint_id));
+                            }
+                            Ok(Err(e)) => send_notice(&event_tx, NoticeTone::Error, format!("桌面登录失败：{e}")),
+                            Err(_) => send_notice(&event_tx, NoticeTone::Error, "桌面登录任务中断"),
+                        }
+                        emit_snapshot(&runtime_slot,&discovered_cards);
+                    }
                     finished = async {
                         match runtime_slot.as_mut() {
                             Some(slot) => Some((&mut slot.handle).await),
@@ -386,7 +411,8 @@ async fn worker_main(
                         handle_command(
                             cmd,
                             &service,
-                            custody.as_ref(),
+                            &custody,
+                            &mut login,
                             &registry,
                             &mut discovered_cards,
                             &mut runtime_slot,
@@ -483,20 +509,71 @@ async fn mutate_managed_config(
     }
 }
 
+type DesktopLoginTask = tokio::task::JoinHandle<
+    meshrix_entry_core::Result<meshrix_entry_core::managed::service::ManagedEnrollReceipt>,
+>;
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_command(
     cmd: WorkerCommand,
     service: &ManagedService,
-    custody: &dyn CustodyAdapter,
+    custody_handle: &Arc<dyn CustodyAdapter>,
+    login: &mut Option<DesktopLoginTask>,
     registry: &Rc<FileAgentProfileRegistry>,
     discovered_cards: &mut Vec<AgentCardAvailability>,
     runtime_slot: &mut Option<ActiveRuntimeSlot>,
     watched: &mut Option<WatchedStream>,
     event_tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) {
+    let custody = custody_handle.as_ref();
     let mut need_snapshot = true;
 
     match cmd {
+        WorkerCommand::DesktopOAuth {
+            organization,
+            capability,
+            label,
+        } => {
+            if login.is_some() {
+                send_notice(event_tx, NoticeTone::Warn, "请完成已打开的浏览器登录。");
+            } else if runtime_slot.is_some() {
+                send_notice(
+                    event_tx,
+                    NoticeTone::Warn,
+                    "设备运行中，请先核对当前登记状态。",
+                );
+            } else if organization.trim().is_empty()
+                || capability.trim().is_empty()
+                || label.trim().is_empty()
+            {
+                send_notice(
+                    event_tx,
+                    NoticeTone::Warn,
+                    "请填写组织 ID、设备名称和允许的操作 ID。",
+                );
+            } else {
+                use meshrix_entry_core::managed::service::{LoginMode, LoginPrompt};
+                let service = ManagedService::open(service.data_dir().to_owned());
+                let custody = custody_handle.clone();
+                let tx = event_tx.clone();
+                *login = Some(tokio::task::spawn_local(async move {
+                    service
+                        .login(
+                            custody.as_ref(),
+                            LoginMode::BrowserOAuth,
+                            organization.trim(),
+                            capability.trim(),
+                            label.trim(),
+                            |prompt| {
+                                if let LoginPrompt::Browser { url } = prompt {
+                                    let _ = tx.send(WorkerEvent::OpenOAuthBrowser(url));
+                                }
+                            },
+                        )
+                        .await
+                }));
+            }
+        }
         WorkerCommand::RefreshAll => {
             if let Some(w) = watched.as_mut() {
                 drain_spool_into_ui(service, w, event_tx);

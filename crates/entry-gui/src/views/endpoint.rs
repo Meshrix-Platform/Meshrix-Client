@@ -420,6 +420,31 @@ fn render_origin_enroll_detail(
             ),
         )
         .child(divider(t))
+        .child(section_title(t, "登录并登记组织设备"))
+        .child(field_label(t, "组织 ID"))
+        .child(ws.inputs.login_org.clone())
+        .child(field_label(t, "设备名称"))
+        .child(ws.inputs.login_label.clone())
+        .child(field_label(t, "允许的操作 ID"))
+        .child(ws.inputs.login_cap.clone())
+        .child(
+            action_button(
+                "desktop-oauth-login",
+                t,
+                "使用 GitHub 登录",
+                Some(icons::KEY),
+                ButtonVariant::Primary,
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.send_cmd(WorkerCommand::DesktopOAuth {
+                    organization: this.inputs.login_org.read(cx).text(),
+                    capability: this.inputs.login_cap.read(cx).text(),
+                    label: this.inputs.login_label.read(cx).text(),
+                });
+            })),
+        )
+        .child(divider(t))
         .child(section_title(
             t,
             "组织设备注册（Token 仅单次换取本机托管凭据）",

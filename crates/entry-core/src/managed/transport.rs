@@ -26,6 +26,9 @@ use super::wire::{
     deny_unknown_fields
 )]
 pub enum DeviceCodeState {
+    Authorize {
+        request_id: String,
+    },
     Pending {
         request_id: Option<String>,
         user_code: Option<String>,
@@ -186,9 +189,10 @@ impl ManagedTransport {
         organization: &str,
         capability: &str,
         label: &str,
+        desktop_oauth: bool,
     ) -> Result<DeviceCodeState> {
         self.send("/api/endpoints/enroll", json!({
-            "action":"startDeviceCode", "deviceCredential":credential, "organizationId":organization,
+            "action":if desktop_oauth {"startDesktopOAuth"} else {"startDeviceCode"}, "deviceCredential":credential, "organizationId":organization,
             "capabilityId":capability, "label":label
         })).await
     }

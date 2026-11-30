@@ -128,6 +128,9 @@ pub struct WorkspaceInputs {
     pub origin_url: Entity<TextInput>,
     pub private_ca_path: Entity<TextInput>,
     pub enroll_token: Entity<TextInput>,
+    pub login_org: Entity<TextInput>,
+    pub login_cap: Entity<TextInput>,
+    pub login_label: Entity<TextInput>,
 
     pub key_id: Entity<TextInput>,
     pub key_pub: Entity<TextInput>,
@@ -173,6 +176,9 @@ impl WorkspaceInputs {
 
             origin_url: TextInput::new(cx, "", "https://meshrix.example.org", true, false),
             private_ca_path: TextInput::new(cx, "", "/optional/path/to/ca.pem", true, false),
+            login_org: TextInput::new(cx, "", "org_…", true, false),
+            login_cap: TextInput::new(cx, "", "例如 org.example.review", true, false),
+            login_label: TextInput::new(cx, "", "此设备的显示名称", false, false),
             enroll_token: TextInput::new(cx, "", "met_...", true, true),
 
             key_id: TextInput::new(cx, "", "例如 org.signing.2026", true, false),
@@ -214,6 +220,9 @@ impl WorkspaceInputs {
             &self.origin_url,
             &self.private_ca_path,
             &self.enroll_token,
+            &self.login_org,
+            &self.login_cap,
+            &self.login_label,
             &self.key_id,
             &self.key_pub,
             &self.key_label,
@@ -670,6 +679,13 @@ impl EntryWorkspace {
 
     fn apply_worker_event(&mut self, ev: WorkerEvent, cx: &mut Context<Self>) {
         match ev {
+            WorkerEvent::OpenOAuthBrowser(url) => {
+                cx.open_url(&url);
+                self.notice = Some((
+                    NoticeTone::Info,
+                    "请在系统浏览器中使用 GitHub 登录并确认设备；完成后返回此窗口。".into(),
+                ));
+            }
             WorkerEvent::Snapshot(snap) => {
                 let first_sync = !self.synced_initial_forms;
                 self.synced_initial_forms = true;
@@ -1050,6 +1066,7 @@ impl EntryWorkspace {
     fn render_notice_bar(&self, t: &ThemeTokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (tone, msg) = self.notice.as_ref()?;
         let (fg, bg, border) = match tone {
+            NoticeTone::Info => (t.accent, t.accent_soft, t.accent.opacity(0.45)),
             NoticeTone::Success => (t.green, t.green_soft, t.green.opacity(0.45)),
             NoticeTone::Warn => (t.amber, t.amber_soft, t.amber.opacity(0.45)),
             NoticeTone::Error => (t.red, t.red_soft, t.red.opacity(0.45)),

@@ -682,6 +682,7 @@ impl EntryWorkspace {
 
     fn apply_worker_event(&mut self, ev: WorkerEvent, cx: &mut Context<Self>) {
         match ev {
+            WorkerEvent::EnrollmentConfirmed => cx.activate(true),
             WorkerEvent::OpenAccountPortal(url) => {
                 cx.open_url(&url);
                 self.notice = Some((

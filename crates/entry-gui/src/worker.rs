@@ -226,6 +226,7 @@ pub enum NoticeTone {
 #[derive(Clone, Debug)]
 pub enum WorkerEvent {
     OpenAccountPortal(String),
+    EnrollmentConfirmed,
     Snapshot(Box<BackendSnapshot>),
     TaskOutput {
         task_id: String,
@@ -373,6 +374,7 @@ async fn worker_main(
                         login = None;
                         match result {
                             Ok(Ok(receipt)) => {
+                                let _ = event_tx.send(WorkerEvent::EnrollmentConfirmed);
                                 let _ = service.sync_signature_policy(custody.as_ref()).await;
                                 send_notice(&event_tx, NoticeTone::Success, format!("登录成功，设备已登记：{}",receipt.endpoint_id));
                             }

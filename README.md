@@ -196,6 +196,9 @@ selected adapter.
 meshrix-entry managed status                                # configuration + enrollment state (JSON)
 meshrix-entry managed init --origin https://meshrix.example # set the server origin (immutable once set)
 meshrix-entry managed init --origin http://localhost:8080 --allow-loopback-http   # development loopback
+meshrix-entry managed login --organization <org_id> --capability <operation_id> --label <device_name>
+# Open the displayed account link on another device and confirm the named organization, device and operation.
+# The 8-character code expires after 5 minutes and is consumed atomically on confirmation.
 meshrix-entry managed enroll                                # enroll with MESHRIX_MANAGED_ENROLLMENT_TOKEN
 meshrix-entry managed run                                   # canonical managed runtime (single owner)
 meshrix-entry managed tasks                                 # durable task journal (JSON)

@@ -18,6 +18,26 @@ use super::wire::{
     DEVICE_CREDENTIAL_HEADER,
 };
 
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DeviceCodeState {
+    Pending {
+        request_id: Option<String>,
+        user_code: Option<String>,
+    },
+    Enrolled {
+        endpoint_id: String,
+        organization_id: String,
+        tenant_id: String,
+    },
+    Expired,
+}
+
 #[derive(Clone)]
 pub struct ManagedTransport {
     origin: String,
@@ -158,6 +178,33 @@ impl ManagedTransport {
             )
             .caused_by(e)
         })
+    }
+
+    pub async fn begin_device_login(
+        &self,
+        credential: &str,
+        organization: &str,
+        capability: &str,
+        label: &str,
+    ) -> Result<DeviceCodeState> {
+        self.send("/api/endpoints/enroll", json!({
+            "action":"startDeviceCode", "deviceCredential":credential, "organizationId":organization,
+            "capabilityId":capability, "label":label
+        })).await
+    }
+
+    pub async fn poll_device_login(
+        &self,
+        credential: &str,
+        request_id: &str,
+    ) -> Result<DeviceCodeState> {
+        self.send(
+            "/api/endpoints/enroll",
+            json!({
+                "action":"pollDeviceCode", "deviceCredential":credential, "requestId":request_id
+            }),
+        )
+        .await
     }
 
     pub async fn enroll(

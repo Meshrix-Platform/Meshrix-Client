@@ -3760,7 +3760,7 @@ dependencies = [
 
 [[package]]
 name = "meshrix-entry-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "meshrix-entry-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "a4aa",
  "a4aa-dialects",
@@ -3803,7 +3803,7 @@ dependencies = [
 
 [[package]]
 name = "meshrix-entry-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "a4aa",
  "agents-with-profiles",

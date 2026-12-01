@@ -24,7 +24,9 @@ use crate::b64::b64u_encode;
 use crate::error::{entry_error, EntryError, Result};
 use crate::sandbox::{SandboxMode, SandboxPlan};
 
-use super::config::{ApprovalMode, ManagedAgentSpec, ManagedCommandSpec, ManagedConfig, ManagedSecuritySettings};
+use super::config::{
+    ApprovalMode, ManagedAgentSpec, ManagedCommandSpec, ManagedConfig, ManagedSecuritySettings,
+};
 use super::defense::{self, CommandDefensePolicy};
 use super::journal::{self, ManagedJournalRecord};
 use super::schema::{compile_managed_schema, CompiledManagedSchema};
@@ -400,6 +402,15 @@ pub fn assess_permission_risk(
     workspace_root: Option<&Path>,
     data_dir: &Path,
 ) -> (bool, Vec<String>) {
+    assess_permission_risk_with_scratch(prompt, workspace_root, None, data_dir)
+}
+
+pub(super) fn assess_permission_risk_with_scratch(
+    prompt: &ExecutionPermissionPrompt,
+    workspace_root: Option<&Path>,
+    task_scratch: Option<&Path>,
+    data_dir: &Path,
+) -> (bool, Vec<String>) {
     let mut reasons = BTreeSet::new();
     let mut candidate_paths: Vec<String> = prompt
         .tool_call
@@ -414,8 +425,18 @@ pub fn assess_permission_risk(
 
     let managed = super::config::managed_dir(data_dir);
     let managed_canon = std::fs::canonicalize(&managed).unwrap_or(managed);
+    // Only the current task's existing work directory may be exempt from
+    // the managed-state boundary. Resolution must not follow it off that path.
+    let scratch_canon = task_scratch.and_then(|scratch| {
+        let relative = scratch
+            .strip_prefix(super::config::managed_dir(data_dir))
+            .ok()?;
+        let resolved = std::fs::canonicalize(scratch).ok()?;
+        (resolved == managed_canon.join(relative)).then_some(resolved)
+    });
     let ws_canon =
         workspace_root.map(|ws| std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf()));
+    let ws_canon = ws_canon.as_ref().or(scratch_canon.as_ref());
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -459,9 +480,21 @@ pub fn assess_permission_risk(
         {
             reasons.insert("protected_path".to_string());
         }
-        if path.is_absolute() {
-            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            if resolved.starts_with(&managed_canon) {
+        let candidate = if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            scratch_canon.as_ref().map(|scratch| scratch.join(path))
+        };
+        if let Some(candidate) = candidate {
+            let Some(resolved) = resolve_permission_path(&candidate) else {
+                reasons.insert("outside_workspace".to_string());
+                continue;
+            };
+            if resolved.starts_with(&managed_canon)
+                && !scratch_canon
+                    .as_ref()
+                    .is_some_and(|scratch| resolved.starts_with(scratch))
+            {
                 reasons.insert("credential_boundary".to_string());
             }
             if let Some(ref home_dir) = home {
@@ -484,7 +517,7 @@ pub fn assess_permission_risk(
                     }
                 }
             }
-            match &ws_canon {
+            match ws_canon {
                 Some(ws) if resolved.starts_with(ws) => {}
                 _ => {
                     reasons.insert("outside_workspace".to_string());
@@ -495,6 +528,23 @@ pub fn assess_permission_risk(
 
     let list: Vec<String> = reasons.into_iter().collect();
     (!list.is_empty(), list)
+}
+
+// Resolve a not-yet-created target through its nearest existing ancestor.
+// This preserves the symlink checks for writes that create a new file.
+fn resolve_permission_path(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+            Ok(_) => {
+                let resolved = std::fs::canonicalize(ancestor).ok()?;
+                let suffix = path.strip_prefix(ancestor).ok()?;
+                return Some(resolved.join(suffix));
+            }
+        }
+    }
+    None
 }
 
 fn collect_json_paths_and_commands(
@@ -930,10 +980,8 @@ impl Lane {
 
         // Pull-time local inbox interception runs before signature policy,
         // start authorization, process spawn or Agent session creation.
-        let defense_reasons = defense::evaluate_json(
-            &self.config.security.command_defense,
-            &assignment.input,
-        );
+        let defense_reasons =
+            defense::evaluate_json(&self.config.security.command_defense, &assignment.input);
         if !defense_reasons.is_empty() {
             if self.config.mailbox.quarantine_suspicious {
                 let dd = self.data_dir.clone();
@@ -1592,6 +1640,14 @@ impl Lane {
         };
         let cap_policy = self.config.capability_policy(&assignment.capability_id);
         let agent_spool = spool_dir(&self.data_dir, &assignment.task_id);
+        let sandbox_plan = SandboxPlan {
+            mode: cap_policy.sandbox_mode,
+            data_dir: self.data_dir.clone(),
+            spool_dir: agent_spool.clone(),
+            writable_root: workspace.clone(),
+            allow_agent_session_dirs: true,
+            shielded_read_paths: shielded_read_paths(&self.config.security),
+        };
         {
             let spool = agent_spool.clone();
             let dd = self.data_dir.clone();
@@ -1654,6 +1710,7 @@ impl Lane {
                 let transport = transport.clone();
                 let control = self.control.clone();
                 let workspace_for_perm = workspace.clone();
+                let scratch_for_perm = workspace.is_none().then(|| sandbox_plan.scratch_work_dir());
                 let approval_mode = cap_policy.approval_mode;
                 let defense_policy = self.config.security.command_defense.clone();
                 Box::new(move |prompt: ExecutionPermissionPrompt| {
@@ -1664,6 +1721,7 @@ impl Lane {
                     let cancel = cancel_lane.clone();
                     let control = control.clone();
                     let ws = workspace_for_perm.clone();
+                    let scratch = scratch_for_perm.clone();
                     let defense_policy = defense_policy.clone();
                     Box::pin(async move {
                         request_permission_lane_with_policy(
@@ -1676,6 +1734,7 @@ impl Lane {
                             retry_ms,
                             approval_mode,
                             ws,
+                            scratch,
                             Some(control),
                             defense_policy,
                         )
@@ -1684,14 +1743,7 @@ impl Lane {
                 })
             },
             security: AgentExecutionSecurity {
-                sandbox_plan: Some(SandboxPlan {
-                    mode: cap_policy.sandbox_mode,
-                    data_dir: self.data_dir.clone(),
-                    spool_dir: agent_spool,
-                    writable_root: workspace.clone(),
-                    allow_agent_session_dirs: true,
-                    shielded_read_paths: shielded_read_paths(&self.config.security),
-                }),
+                sandbox_plan: Some(sandbox_plan),
                 prompt_envelope: cap_policy.prompt_envelope,
             },
         };
@@ -1888,6 +1940,7 @@ pub(super) async fn request_permission_lane(
         ApprovalMode::SandboxGuarded,
         None,
         None,
+        None,
         CommandDefensePolicy::default(),
     )
     .await
@@ -1904,6 +1957,7 @@ async fn request_permission_lane_with_policy(
     retry_ms: u64,
     approval_mode: ApprovalMode,
     workspace_root: Option<PathBuf>,
+    task_scratch: Option<PathBuf>,
     control: Option<ManagedRuntimeControl>,
     defense_policy: CommandDefensePolicy,
 ) -> Result<ExecutionPermissionResolution> {
@@ -1918,8 +1972,12 @@ async fn request_permission_lane_with_policy(
     if !blocked_reasons.is_empty() {
         return Ok(ExecutionPermissionResolution::Cancelled);
     }
-    let (high_risk, risk_reasons) =
-        assess_permission_risk(&prompt, workspace_root.as_deref(), &data_dir);
+    let (high_risk, risk_reasons) = assess_permission_risk_with_scratch(
+        &prompt,
+        workspace_root.as_deref(),
+        task_scratch.as_deref(),
+        &data_dir,
+    );
     let requires_local_approval = approval_mode == ApprovalMode::StrictLocal || high_risk;
     let dd = data_dir.clone();
     let tid = assignment.task_id.clone();

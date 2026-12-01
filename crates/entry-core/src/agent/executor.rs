@@ -223,7 +223,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
                 let agent = registry.resolve(&profile_id).map_err(execution_error)?;
                 validate_request_selectors(&agent, model.as_deref(), effort.as_deref())?;
                 let prompt = harden_turn_prompt(&prompt, &agent, &security);
-                let agent = harden_virtual_agent(agent, &security, cwd.as_deref())?;
+                let (agent, cwd) = harden_virtual_agent(agent, &security, cwd)?;
                 let is_acp = matches!(&agent.spec().lane, a4aa::LaneSpec::Acp { .. });
                 let agent = agent
                     .secrets(secret_resolver)
@@ -237,8 +237,6 @@ impl AgentExecutor for ProfiledAgentExecutor {
                 let session = agent
                     .open_session(
                         a4aa::SessionRequest {
-                            // A managed workspace overrides the profile cwd;
-                            // `None` keeps the spec's configured directory.
                             cwd,
                             ..Default::default()
                         },
@@ -438,36 +436,21 @@ fn harden_serve_config(spec: &mut a4aa::AgentSpec, mode: SandboxMode) {
     }
 }
 
-fn overlaps_managed_state(candidate: &std::path::Path, data_dir: &std::path::Path) -> bool {
-    let managed = crate::managed::config::managed_dir(data_dir);
-    let cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    let mgd = std::fs::canonicalize(&managed).unwrap_or(managed);
-    cand.starts_with(&mgd)
-}
-
 fn harden_virtual_agent(
     agent: awp::VirtualAgent,
     security: &AgentExecutionSecurity,
-    cwd_override: Option<&std::path::Path>,
-) -> Result<awp::VirtualAgent> {
+    mut cwd: Option<PathBuf>,
+) -> Result<(awp::VirtualAgent, Option<PathBuf>)> {
     let mut profile = agent.profile().clone();
     let mut specs = agent.lane_specs().to_vec();
     for spec in &mut specs {
         harden_cli_argv(spec);
     }
-    if let Some(mut plan) = security.sandbox_plan.clone() {
-        if plan.writable_root.is_none() {
-            if let Some(cwd) = cwd_override {
-                if !overlaps_managed_state(cwd, &plan.data_dir) {
-                    plan.writable_root = Some(cwd.to_path_buf());
-                }
-            } else if let Some(spec_cwd) = agent.spec().command.cwd.as_ref() {
-                if !overlaps_managed_state(spec_cwd, &plan.data_dir) {
-                    plan.writable_root = Some(spec_cwd.clone());
-                }
-            }
-        }
-        let prepared = crate::sandbox::prepare_sandbox(&plan)?;
+    if let Some(plan) = &security.sandbox_plan {
+        let prepared = crate::sandbox::prepare_sandbox(plan)?;
+        // A managed sandbox owns the session directory. An unbound task must
+        // not inherit any local directory from its Agent profile.
+        cwd = Some(prepared.effective_cwd().to_path_buf());
         let has_serve = specs
             .iter()
             .any(|spec| matches!(&spec.lane, a4aa::LaneSpec::Serve { .. }));
@@ -483,9 +466,8 @@ fn harden_virtual_agent(
             prepared.wrap_a4aa_spec(spec);
         }
     }
-    Ok(awp::VirtualAgent::new(profile, specs))
+    Ok((awp::VirtualAgent::new(profile, specs), cwd))
 }
-
 
 fn prompt_envelope_text(raw_prompt: &str) -> String {
     use rand::RngCore;
@@ -735,6 +717,14 @@ mod tests {
         let expected = std::env::var("MESHRIX_A4AA_AWP_FIXTURE_EXPECTED")
             .unwrap_or_else(|_| "Profile instructions\n\nuser task".to_string());
         assert_eq!(request["prompt"], expected);
+        if std::env::var_os("MESHRIX_FIXTURE_EXPECT_SCRATCH").is_some() {
+            let temp = PathBuf::from(std::env::var_os("TMPDIR").unwrap());
+            assert_eq!(
+                std::env::current_dir().unwrap(),
+                temp.with_file_name("work")
+            );
+            std::fs::write("fixture-output.txt", b"scratch write").unwrap();
+        }
         println!(
             "profiled-a4aa-fixture:{}:{}",
             request["model"]

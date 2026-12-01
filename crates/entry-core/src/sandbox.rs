@@ -244,6 +244,12 @@ pub struct SandboxPlan {
     pub shielded_read_paths: Vec<PathBuf>,
 }
 
+impl SandboxPlan {
+    pub(crate) fn scratch_work_dir(&self) -> PathBuf {
+        self.spool_dir.join("work")
+    }
+}
+
 /// Materialized per-task sandbox ready to wrap a command or A4AA `AgentSpec`.
 #[derive(Debug, Clone)]
 pub struct PreparedSandbox {
@@ -430,7 +436,7 @@ pub fn prepare_sandbox(plan: &SandboxPlan) -> Result<PreparedSandbox> {
     }
 
     crate::private_fs::ensure_owned_dir(&plan.data_dir, &plan.spool_dir)?;
-    let work_dir = plan.spool_dir.join("work");
+    let work_dir = plan.scratch_work_dir();
     let tmp_dir = plan.spool_dir.join("tmp");
     crate::private_fs::ensure_owned_dir(&plan.data_dir, &work_dir)?;
     crate::private_fs::ensure_owned_dir(&plan.data_dir, &tmp_dir)?;
@@ -1364,9 +1370,7 @@ mod tests {
             false,
             std::slice::from_ref(&shielded),
         );
-        assert!(profile.contains(
-            "(deny file-read* (subpath \"/tmp/meshrix-shielded-sibling\"))"
-        ));
+        assert!(profile.contains("(deny file-read* (subpath \"/tmp/meshrix-shielded-sibling\"))"));
 
         let args = build_bwrap_args_with_shielded(
             SandboxMode::WorkspaceWrite,

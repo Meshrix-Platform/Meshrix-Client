@@ -104,6 +104,11 @@ const PROTECTED_HOME_AGENT_SUBPATHS: &[&str] = &[
     ".claude/agents",
     ".claude/plugins",
     ".config/opencode",
+    ".config/devin",
+    ".local/share/devin/cli/plugins",
+    ".local/share/devin/cli/_versions",
+    ".dsh/profiles",
+    ".dsh/tools",
     ".factory/hooks",
     ".factory/skills",
     ".factory/droids",
@@ -117,14 +122,18 @@ const PROTECTED_HOME_AGENT_LITERALS: &[&str] = &[
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".claude/CLAUDE.md",
+    ".local/share/devin/credentials.toml",
+    ".local/share/devin/cli/trusted_workspaces.json",
+    ".dsh/.credentials.yaml",
     ".factory/settings.json",
     ".factory/AGENTS.md",
     ".factory/mcp.json",
 ];
 
 /// Narrow Agent session/log directories under `$HOME` allowed only for A4AA
-/// Agent processes so local runtimes (`codex app-server`, `claude`, `opencode`)
-/// can persist session transcripts without touching config or hooks.
+/// Agent processes so local runtimes (`codex app-server`, `claude`, `opencode`,
+/// `devin`, `dsh`) can persist session transcripts without touching config,
+/// credentials, plugins, or hooks.
 const AGENT_SESSION_HOME_SUBPATHS: &[&str] = &[
     ".codex/sessions",
     ".codex/log",
@@ -136,6 +145,10 @@ const AGENT_SESSION_HOME_SUBPATHS: &[&str] = &[
     ".claude/shell-snapshots",
     ".local/share/opencode",
     ".local/state/opencode",
+    ".local/share/devin/cli",
+    ".dsh/sessions",
+    ".dsh/logs",
+    ".dsh/cache",
     ".factory/sessions",
     ".factory/logs",
 ];
@@ -999,6 +1012,44 @@ mod tests {
         assert!(hooks_deny > ws_allow);
         assert!(codex_deny > ws_allow);
         assert!(claude_deny > ws_allow);
+    }
+
+    #[test]
+    fn seatbelt_profile_allows_devin_and_dsh_sessions_while_locking_config_and_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("managed");
+        let work = managed.join("spool/t1/work");
+        let tmp = managed.join("spool/t1/tmp");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let profile = build_seatbelt_profile(
+            SandboxMode::WorkspaceWrite,
+            &canonical_or_lexical(&managed),
+            &canonical_or_lexical(&work),
+            &canonical_or_lexical(&tmp),
+            None,
+            true,
+        );
+
+        let devin_allow = profile
+            .find(".local/share/devin/cli\")")
+            .expect("devin session dir allow rule");
+        let dsh_allow = profile
+            .find(".dsh/sessions\")")
+            .expect("dsh session dir allow rule");
+        let devin_plugins_deny = profile
+            .rfind(".local/share/devin/cli/plugins\")")
+            .expect("devin plugins deny rule");
+        let devin_creds_deny = profile
+            .rfind(".local/share/devin/credentials.toml\")")
+            .expect("devin credentials deny rule");
+        let dsh_creds_deny = profile
+            .rfind(".dsh/.credentials.yaml\")")
+            .expect("dsh credentials deny rule");
+        assert!(devin_plugins_deny > devin_allow);
+        assert!(devin_creds_deny > devin_allow);
+        assert!(dsh_creds_deny > dsh_allow);
     }
 
     #[test]

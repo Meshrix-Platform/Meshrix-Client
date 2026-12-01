@@ -1088,6 +1088,20 @@ fn render_profile_detail(
                                 )
                                 .child(
                                     segmented_option(
+                                        "app-auto",
+                                        t,
+                                        "沙箱内自动放行",
+                                        app_mode == ApprovalMode::SandboxAuto,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.cap_approval_mode = ApprovalMode::SandboxAuto;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    segmented_option(
                                         "app-strict",
                                         t,
                                         "全部本机审批",

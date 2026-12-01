@@ -5432,3 +5432,285 @@ async fn both_clients_receive_the_account_page_and_persist_the_same_enrollment()
     assert_eq!(result.endpoint_id, endpoint);
     assert_eq!(service.status().unwrap().state, "enrolled");
 }
+
+#[test]
+fn sandbox_auto_option_prefers_session_then_once_and_never_escalates() {
+    let devin_options = vec![
+        ExecutionPermissionOption {
+            option_id: "allow_once".to_string(),
+            name: "Allow".to_string(),
+            kind: "allow_once".to_string(),
+        },
+        ExecutionPermissionOption {
+            option_id: "allow_session".to_string(),
+            name: "Yes, allow `git clone` commands (this session)".to_string(),
+            kind: "allow_always".to_string(),
+        },
+        ExecutionPermissionOption {
+            option_id: "allow_always".to_string(),
+            name: "Yes, always allow `git clone` commands in `work`".to_string(),
+            kind: "allow_always".to_string(),
+        },
+        ExecutionPermissionOption {
+            option_id: "allow_always_global".to_string(),
+            name: "Yes, always allow `git clone` commands in all projects".to_string(),
+            kind: "allow_always".to_string(),
+        },
+        ExecutionPermissionOption {
+            option_id: "switch_bypass".to_string(),
+            name: "Yes, switch to bypass mode".to_string(),
+            kind: "allow_always".to_string(),
+        },
+        ExecutionPermissionOption {
+            option_id: "reject_once".to_string(),
+            name: "Reject".to_string(),
+            kind: "reject_once".to_string(),
+        },
+    ];
+    assert_eq!(
+        super::runtime::select_sandbox_auto_option(&devin_options),
+        ExecutionPermissionResolution::Selected {
+            option_id: "allow_session".to_string(),
+        }
+    );
+
+    let once_only = vec![
+        ExecutionPermissionOption {
+            option_id: "allow_always".to_string(),
+            name: "Always allow".to_string(),
+            kind: "allow_always".to_string(),
+        },
+        ExecutionPermissionOption {
+            option_id: "allow_once".to_string(),
+            name: "Allow once".to_string(),
+            kind: "allow_once".to_string(),
+        },
+        ExecutionPermissionOption {
+            option_id: "reject_once".to_string(),
+            name: "Reject".to_string(),
+            kind: "reject_once".to_string(),
+        },
+    ];
+    assert_eq!(
+        super::runtime::select_sandbox_auto_option(&once_only),
+        ExecutionPermissionResolution::Selected {
+            option_id: "allow_once".to_string(),
+        }
+    );
+
+    let escalate_only = vec![
+        ExecutionPermissionOption {
+            option_id: "allow_always".to_string(),
+            name: "Always".to_string(),
+            kind: "allow_always".to_string(),
+        },
+        ExecutionPermissionOption {
+            option_id: "switch_bypass".to_string(),
+            name: "Bypass".to_string(),
+            kind: "allow_always".to_string(),
+        },
+        ExecutionPermissionOption {
+            option_id: "reject_once".to_string(),
+            name: "Reject".to_string(),
+            kind: "reject_once".to_string(),
+        },
+    ];
+    assert_eq!(
+        super::runtime::select_sandbox_auto_option(&escalate_only),
+        ExecutionPermissionResolution::Selected {
+            option_id: "reject_once".to_string(),
+        }
+    );
+
+    let bypass_only = vec![ExecutionPermissionOption {
+        option_id: "switch_bypass".to_string(),
+        name: "Bypass".to_string(),
+        kind: "allow_always".to_string(),
+    }];
+    assert_eq!(
+        super::runtime::select_sandbox_auto_option(&bypass_only),
+        ExecutionPermissionResolution::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn sandbox_auto_resolves_routine_prompt_locally_and_still_fails_closed_on_high_risk() {
+    use super::config::ApprovalMode;
+    use super::defense::CommandDefensePolicy;
+
+    let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let requests_h = requests.clone();
+    let server = FakeServer::start(Arc::new(move |path: &str, body: &Value| {
+        requests_h
+            .lock()
+            .unwrap()
+            .push((path.to_string(), body.clone()));
+        (403, json!({"ok": false, "error": "device_request_failed"}))
+    }));
+    let transport = super::transport::ManagedTransport::new_development(
+        &server.origin,
+        Some("mdc_sandbox_auto_fixture"),
+        None,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let task = assignment(json!({"prompt": "clone repo"}));
+    super::journal::accept(dir.path(), &task).unwrap();
+    super::journal::mark_launched(dir.path(), &task.task_id).unwrap();
+
+    let waiters = Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+    let (cancel, _rx) = tokio::sync::watch::channel(false);
+
+    let routine_prompt = ExecutionPermissionPrompt {
+        session_id: "a4aa-1".to_string(),
+        tool_call: crate::agent::execution::ExecutionPermissionToolCall {
+            tool_call_id: "call_1".to_string(),
+            title: "Agent action".to_string(),
+            name: None,
+            kind: None,
+            status: None,
+            content: vec![],
+            raw_input: None,
+            locations: vec![],
+        },
+        options: vec![
+            ExecutionPermissionOption {
+                option_id: "allow_once".to_string(),
+                name: "Allow".to_string(),
+                kind: "allow_once".to_string(),
+            },
+            ExecutionPermissionOption {
+                option_id: "allow_session".to_string(),
+                name: "Yes, allow `git clone` commands (this session)".to_string(),
+                kind: "allow_always".to_string(),
+            },
+            ExecutionPermissionOption {
+                option_id: "switch_bypass".to_string(),
+                name: "Yes, switch to bypass mode".to_string(),
+                kind: "allow_always".to_string(),
+            },
+            ExecutionPermissionOption {
+                option_id: "reject_once".to_string(),
+                name: "Reject".to_string(),
+                kind: "reject_once".to_string(),
+            },
+        ],
+    };
+
+    let resolution = super::runtime::request_permission_lane_with_policy(
+        dir.path().to_path_buf(),
+        waiters.clone(),
+        transport.clone(),
+        task.clone(),
+        routine_prompt,
+        cancel.clone(),
+        1,
+        ApprovalMode::SandboxAuto,
+        None,
+        None,
+        None,
+        CommandDefensePolicy::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resolution,
+        ExecutionPermissionResolution::Selected {
+            option_id: "allow_session".to_string(),
+        }
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "SandboxAuto must resolve routine prompts locally without hitting remote /permission"
+    );
+    assert!(super::journal::pending_ack_batch(dir.path())
+        .unwrap()
+        .is_empty());
+    let record = super::journal::load_record(dir.path(), &task.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.resolved_permissions.len(), 1);
+    assert_eq!(
+        record.resolved_permissions.values().next().unwrap()["selectedOptionId"],
+        json!("allow_session")
+    );
+
+    // High-risk prompt (e.g., option label naming sudo or outside-workspace path)
+    // must still require local approval and fail closed when headless.
+    let high_risk_prompt = ExecutionPermissionPrompt {
+        session_id: "a4aa-1".to_string(),
+        tool_call: crate::agent::execution::ExecutionPermissionToolCall {
+            tool_call_id: "call_2".to_string(),
+            title: "Agent action".to_string(),
+            name: None,
+            kind: None,
+            status: None,
+            content: vec![],
+            raw_input: Some(json!({"path": "/etc/passwd"})),
+            locations: vec![],
+        },
+        options: vec![ExecutionPermissionOption {
+            option_id: "allow_once".to_string(),
+            name: "Allow".to_string(),
+            kind: "allow_once".to_string(),
+        }],
+    };
+    let high_risk_resolution = super::runtime::request_permission_lane_with_policy(
+        dir.path().to_path_buf(),
+        waiters.clone(),
+        transport.clone(),
+        task.clone(),
+        high_risk_prompt,
+        cancel.clone(),
+        1,
+        ApprovalMode::SandboxAuto,
+        None,
+        None,
+        None,
+        CommandDefensePolicy::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        high_risk_resolution,
+        ExecutionPermissionResolution::Cancelled
+    );
+
+    // Option name containing a dangerous command must also fail closed when headless.
+    let sudo_option_prompt = ExecutionPermissionPrompt {
+        session_id: "a4aa-1".to_string(),
+        tool_call: crate::agent::execution::ExecutionPermissionToolCall {
+            tool_call_id: "call_3".to_string(),
+            title: "Agent action".to_string(),
+            name: None,
+            kind: None,
+            status: None,
+            content: vec![],
+            raw_input: None,
+            locations: vec![],
+        },
+        options: vec![ExecutionPermissionOption {
+            option_id: "allow_session".to_string(),
+            name: "Yes, allow `sudo rm` commands (this session)".to_string(),
+            kind: "allow_always".to_string(),
+        }],
+    };
+    let sudo_resolution = super::runtime::request_permission_lane_with_policy(
+        dir.path().to_path_buf(),
+        waiters,
+        transport,
+        task,
+        sudo_option_prompt,
+        cancel,
+        1,
+        ApprovalMode::SandboxAuto,
+        None,
+        None,
+        None,
+        CommandDefensePolicy::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sudo_resolution, ExecutionPermissionResolution::Cancelled);
+    assert!(requests.lock().unwrap().is_empty());
+}

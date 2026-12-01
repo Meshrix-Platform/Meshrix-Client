@@ -37,6 +37,13 @@ pub enum ApprovalMode {
     /// operator approval.
     #[default]
     SandboxGuarded,
+    /// Unattended sandbox-confined execution: routine low-risk in-sandbox
+    /// permission prompts that pass command defense and risk checks are
+    /// resolved locally with the least-escalating session-scoped option
+    /// (never always/global/bypass), without requesting remote approval.
+    /// High-risk or out-of-bounds operations still require explicit local
+    /// operator approval (failing closed when headless).
+    SandboxAuto,
     /// Every permission prompt requires explicit local operator approval on
     /// this device and is never satisfied by remote approval alone.
     StrictLocal,
@@ -133,7 +140,10 @@ pub struct ManagedSecuritySettings {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accept_advisory_org_policy: bool,
     /// Local command-interception policy, editable by the device operator.
-    #[serde(default, skip_serializing_if = "super::defense::CommandDefensePolicy::is_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "super::defense::CommandDefensePolicy::is_default"
+    )]
     pub command_defense: super::defense::CommandDefensePolicy,
     /// Absolute local paths hidden from sandboxed task reads, typically
     /// sibling repositories outside the bound workspace.

@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 
 use crate::agent::execution::{
     AgentDirectory, AgentExecutionSecurity, AgentExecutor, ExecutionHandlers,
-    ExecutionPermissionPrompt, ExecutionPermissionResolution, ExecutionProgressKind,
+    ExecutionPermissionOption, ExecutionPermissionPrompt, ExecutionPermissionResolution,
+    ExecutionProgressKind,
 };
 use crate::b64::b64u_encode;
 use crate::error::{entry_error, EntryError, Result};
@@ -422,6 +423,12 @@ pub(super) fn assess_permission_risk_with_scratch(
         collect_json_paths_and_commands(raw, &mut candidate_paths, &mut reasons);
     }
     check_command_string(&prompt.tool_call.title, &mut reasons);
+    for option in &prompt.options {
+        check_command_string(&option.name, &mut reasons);
+        if !defense::evaluate_command_text(&option.name).is_empty() {
+            reasons.insert("high_risk_command".to_string());
+        }
+    }
 
     let managed = super::config::managed_dir(data_dir);
     let managed_canon = std::fs::canonicalize(&managed).unwrap_or(managed);
@@ -1946,8 +1953,51 @@ pub(super) async fn request_permission_lane(
     .await
 }
 
+/// Pick the least-escalating permission option for unattended `SandboxAuto`
+/// execution: prefer a session-scoped grant, then allow-once, then reject,
+/// and never select always/global/bypass escalations.
+pub(super) fn select_sandbox_auto_option(
+    options: &[ExecutionPermissionOption],
+) -> ExecutionPermissionResolution {
+    let mut allow_once: Option<&str> = None;
+    let mut deny: Option<&str> = None;
+    for option in options {
+        let id_lower = option.option_id.to_ascii_lowercase();
+        let kind_lower = option.kind.to_ascii_lowercase();
+        if id_lower.contains("always") || id_lower.contains("global") || id_lower.contains("bypass")
+        {
+            continue;
+        }
+        if kind_lower == "reject_once" || kind_lower == "reject_always" {
+            if deny.is_none() {
+                deny = Some(option.option_id.as_str());
+            }
+            continue;
+        }
+        if id_lower.contains("session") || kind_lower == "allow_session" {
+            return ExecutionPermissionResolution::Selected {
+                option_id: option.option_id.clone(),
+            };
+        }
+        if (kind_lower == "allow_once" || id_lower == "allow_once") && allow_once.is_none() {
+            allow_once = Some(option.option_id.as_str());
+        }
+    }
+    if let Some(option_id) = allow_once {
+        return ExecutionPermissionResolution::Selected {
+            option_id: option_id.to_string(),
+        };
+    }
+    if let Some(option_id) = deny {
+        return ExecutionPermissionResolution::Selected {
+            option_id: option_id.to_string(),
+        };
+    }
+    ExecutionPermissionResolution::Cancelled
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn request_permission_lane_with_policy(
+pub(super) async fn request_permission_lane_with_policy(
     data_dir: PathBuf,
     waiters: PermissionWaiters,
     transport: ManagedTransport,
@@ -2053,6 +2103,32 @@ async fn request_permission_lane_with_policy(
             }
             res = &mut local_rx => res.unwrap_or(ExecutionPermissionResolution::Cancelled),
         };
+        return Ok(decision);
+    }
+
+    if approval_mode == ApprovalMode::SandboxAuto {
+        if *cancel.borrow() {
+            return Ok(ExecutionPermissionResolution::Cancelled);
+        }
+        let decision = select_sandbox_auto_option(&prompt.options);
+        let resolution_value = match &decision {
+            ExecutionPermissionResolution::Selected { option_id } => {
+                json!({ "selectedOptionId": option_id, "auto": "sandbox-auto" })
+            }
+            ExecutionPermissionResolution::Cancelled => {
+                json!({ "cancelled": true, "auto": "sandbox-auto" })
+            }
+        };
+        let dd = data_dir.clone();
+        let tid = assignment.task_id.clone();
+        let pid = permission_id.clone();
+        tokio::task::spawn_blocking(move || {
+            journal::record_local_permission_resolution(&dd, &tid, &pid, &resolution_value, false)
+        })
+        .await
+        .map_err(|e| {
+            entry_error("managed_io_failed", "The managed local operation failed.").caused_by(e)
+        })??;
         return Ok(decision);
     }
 

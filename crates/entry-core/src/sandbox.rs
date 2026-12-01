@@ -689,6 +689,36 @@ pub fn build_seatbelt_profile_with_shielded(
         sbpl_escape(managed_root)
     ));
 
+    // Allow `lstat`/`realpath` metadata traversal (`file-read-metadata` only —
+    // never `file-read-data`, directory listing, or child file access) on the
+    // exact literal ancestor directories from `managed_root` down to this
+    // task's scratch dirs so `git clone`, `git init`, `cargo`, and `realpath`
+    // can resolve `cwd` inside `<spool>/work` while `managed/` remains
+    // completely unreadable and unlistable.
+    let mut traversal_ancestors: Vec<PathBuf> = Vec::new();
+    for leaf in [work_dir, tmp_dir] {
+        let mut cur = leaf.parent();
+        while let Some(dir) = cur {
+            if dir.starts_with(managed_root) {
+                if !traversal_ancestors.iter().any(|existing| existing == dir) {
+                    traversal_ancestors.push(dir.to_path_buf());
+                }
+            } else {
+                break;
+            }
+            if dir == managed_root {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+    for ancestor in traversal_ancestors {
+        lines.push(format!(
+            "(allow file-read-metadata (literal \"{}\"))",
+            sbpl_escape(&ancestor)
+        ));
+    }
+
     // Re-open only this task's private scratch and temp directories.
     if mode == SandboxMode::WorkspaceWrite {
         lines.push(format!(
@@ -1377,7 +1407,10 @@ mod tests {
             );
         }
 
-        // 4. Reading Meshrix's own `managed/` directory fails closed.
+        // 4. Reading or listing Meshrix's own `managed/` directory fails closed,
+        // while `git init` inside the per-task scratch work directory succeeds
+        // (verifying ancestor `file-read-metadata` traversal without exposing
+        // directory listings or managed state files).
         let mut read_managed = sandbox.build_tokio_command(
             "/bin/cat",
             &[secret_probe.display().to_string()],
@@ -1385,6 +1418,49 @@ mod tests {
             &BTreeMap::new(),
         );
         assert!(!read_managed.status().await.unwrap().success());
+
+        let managed = crate::managed::config::managed_dir(data.path());
+        let mut list_managed = sandbox.build_tokio_command(
+            "/bin/ls",
+            &[managed.display().to_string()],
+            sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        assert!(!list_managed.status().await.unwrap().success());
+
+        let scratch_sandbox = prepare_sandbox(&SandboxPlan {
+            data_dir: data.path().to_path_buf(),
+            spool_dir: crate::managed::config::managed_dir(data.path()).join("spool/task_git"),
+            writable_root: None,
+            mode: SandboxMode::WorkspaceWrite,
+            allow_agent_session_dirs: false,
+            shielded_read_paths: Vec::new(),
+        })
+        .unwrap();
+        let mut git_init = scratch_sandbox.build_tokio_command(
+            "/usr/bin/git",
+            &["init".to_string(), "scratch-repo".to_string()],
+            scratch_sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        let git_out = git_init.output().await.unwrap();
+        assert!(
+            git_out.status.success(),
+            "expected git init inside per-task scratch work dir to succeed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&git_out.stdout),
+            String::from_utf8_lossy(&git_out.stderr),
+        );
+        assert!(scratch_sandbox
+            .effective_cwd()
+            .join("scratch-repo/.git/HEAD")
+            .exists());
+        let mut list_spool = scratch_sandbox.build_tokio_command(
+            "/bin/ls",
+            &[managed.join("spool").display().to_string()],
+            scratch_sandbox.effective_cwd(),
+            &BTreeMap::new(),
+        );
+        assert!(!list_spool.status().await.unwrap().success());
 
         // 5. ReadOnly mode blocks writing even inside the bound workspace.
         let ro_sandbox = prepare_sandbox(&SandboxPlan {

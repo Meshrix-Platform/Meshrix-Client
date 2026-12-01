@@ -64,6 +64,137 @@ impl a4aa::PermissionHandler for PermissionBridge {
     }
 }
 
+struct SidecarRpcDelegate {
+    events: mpsc::UnboundedSender<a4aa::AgentEvent>,
+    permission: Arc<dyn a4aa::PermissionHandler>,
+}
+
+#[async_trait::async_trait]
+impl a4aa::RpcSessionDelegate for SidecarRpcDelegate {
+    async fn on_event(&self, event: a4aa::AgentEvent) {
+        let _ = self.events.send(unwrap_sidecar_event(event));
+    }
+
+    async fn on_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, a4aa::RpcErrorObject> {
+        if method != "permission/request" {
+            return Err(a4aa::RpcErrorObject::method_not_found(method));
+        }
+        let Some(prompt) = parse_sidecar_permission_prompt(&params) else {
+            return Ok(json!({ "cancelled": true }));
+        };
+        match self.permission.decide(prompt).await {
+            a4aa::PermissionDecision::Selected(option_id) => Ok(json!({ "selected": option_id })),
+            a4aa::PermissionDecision::Cancelled => Ok(json!({ "cancelled": true })),
+        }
+    }
+}
+
+fn unwrap_sidecar_event(event: a4aa::AgentEvent) -> a4aa::AgentEvent {
+    let a4aa::AgentEvent::Raw { raw } = &event else {
+        return event;
+    };
+    if raw.get("method").and_then(Value::as_str) != Some("session/event") {
+        return event;
+    }
+    let Some(inner) = raw.get("params").and_then(|params| params.get("event")) else {
+        return event;
+    };
+    serde_json::from_value::<a4aa::AgentEvent>(inner.clone()).unwrap_or(event)
+}
+
+fn parse_sidecar_permission_prompt(params: &Value) -> Option<a4aa::PermissionPrompt> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_owned();
+    let tool_call_id = params
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_owned();
+    let title = params
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Agent action")
+        .to_owned();
+    let kind = params
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let content_texts = params
+        .get("contentTexts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect();
+    let options: Vec<(String, String, String)> = params
+        .get("options")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|entry| {
+            if let Some(tuple) = entry.as_array() {
+                if tuple.len() == 3 {
+                    let id = tuple[0].as_str()?.trim();
+                    let name = tuple[1].as_str()?.trim();
+                    let kind = tuple[2].as_str()?.trim();
+                    if !id.is_empty() && !name.is_empty() {
+                        return Some((id.to_owned(), name.to_owned(), kind.to_owned()));
+                    }
+                }
+                return None;
+            }
+            let obj = entry.as_object()?;
+            let id = obj.get("optionId")?.as_str()?.trim();
+            let name = obj.get("name")?.as_str()?.trim();
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("other");
+            if !id.is_empty() && !name.is_empty() {
+                Some((id.to_owned(), name.to_owned(), kind.to_owned()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if options.is_empty() {
+        return None;
+    }
+    let raw = params.get("raw").cloned().unwrap_or(Value::Null);
+    Some(a4aa::PermissionPrompt {
+        session_id,
+        tool_call_id,
+        title,
+        kind,
+        content_texts,
+        options,
+        raw,
+    })
+}
+
+fn compose_profile_prompt(instructions: Option<&str>, text: &str) -> String {
+    match instructions
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(instructions) => format!("{instructions}\n\n{text}"),
+        None => text.to_owned(),
+    }
+}
+
 struct BeforePromptBridge {
     sender: mpsc::UnboundedSender<BridgeEvent>,
 }
@@ -224,39 +355,111 @@ impl AgentExecutor for ProfiledAgentExecutor {
                 validate_request_selectors(&agent, model.as_deref(), effort.as_deref())?;
                 let prompt = harden_turn_prompt(&prompt, &agent, &security);
                 let (agent, cwd) = harden_virtual_agent(agent, &security, cwd)?;
-                let is_acp = matches!(&agent.spec().lane, a4aa::LaneSpec::Acp { .. });
-                let agent = agent
-                    .secrets(secret_resolver)
-                    .permission(Arc::new(PermissionBridge {
+                let permission_bridge: Arc<dyn a4aa::PermissionHandler> =
+                    Arc::new(PermissionBridge {
                         sender: bridge_tx.clone(),
-                    }))
-                    .before_turn(Arc::new(BeforePromptBridge {
-                        sender: bridge_tx.clone(),
-                    }));
-
-                let session = agent
-                    .open_session(
-                        a4aa::SessionRequest {
-                            cwd,
-                            ..Default::default()
-                        },
-                        event_tx.clone(),
-                    )
-                    .await
-                    .map_err(execution_error)?;
-                if is_acp {
-                    *streamed_text_for_run.borrow_mut() = Some(String::new());
-                }
-
-                let turn = a4aa::TurnRequest {
-                    text: prompt,
-                    model,
-                    effort,
+                    });
+                let before_turn_bridge = BeforePromptBridge {
+                    sender: bridge_tx.clone(),
                 };
-                let result = prompt_with_cancellation(&session, turn, &mut cancel_rx).await;
-                let close_result = session.close().await;
+                let (result, close_result) = if agent.lane_specs().len() == 1
+                    && matches!(&agent.spec().lane, a4aa::LaneSpec::Rpc(_))
+                {
+                    let spec = agent.spec().clone();
+                    let profile = agent.profile().clone();
+                    let a4aa::LaneSpec::Rpc(rpc_spec) = spec.lane.clone() else {
+                        unreachable!("checked Rpc lane above");
+                    };
+                    let session_selectors = spec.selector_support(a4aa::SelectorPhase::Session);
+                    let mut session_request = a4aa::SessionRequest {
+                        cwd: cwd.or_else(|| profile.cwd.clone()),
+                        ..Default::default()
+                    };
+                    let mut turn_model_default = None;
+                    let mut turn_effort_default = None;
+                    if session_selectors.model != a4aa::SelectorSupport::Unsupported {
+                        session_request.config.model = profile.model.clone();
+                    } else {
+                        turn_model_default = profile.model.clone();
+                    }
+                    session_request.config.mode = profile.mode.clone();
+                    if session_selectors.effort != a4aa::SelectorSupport::Unsupported {
+                        session_request.config.effort = profile.effort.clone();
+                    } else {
+                        turn_effort_default = profile.effort.clone();
+                    }
+                    session_request.config.permission = profile.permission.clone();
+
+                    let lane = a4aa::proto::rpc::RpcLane {
+                        max_output_bytes: spec.max_output_bytes,
+                        command: spec.command.clone(),
+                        spec: *rpc_spec,
+                        secrets: secret_resolver,
+                        observer: a4aa::observe::none(),
+                    };
+                    let session = lane
+                        .open(
+                            session_request,
+                            Arc::new(SidecarRpcDelegate {
+                                events: event_tx.clone(),
+                                permission: permission_bridge,
+                            }),
+                        )
+                        .await
+                        .map_err(execution_error)?;
+                    *streamed_text_for_run.borrow_mut() = Some(String::new());
+
+                    let turn_prompt =
+                        compose_profile_prompt(profile.instructions.as_deref(), &prompt);
+                    let turn_model = model.or(turn_model_default);
+                    let turn_effort = effort.or(turn_effort_default);
+                    let result = match a4aa::BeforeTurn::run(&before_turn_bridge).await {
+                        Ok(()) => {
+                            rpc_prompt_with_cancellation(
+                                &session,
+                                &turn_prompt,
+                                turn_model.as_deref(),
+                                turn_effort.as_deref(),
+                                &mut cancel_rx,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let close_result = session.close().await;
+                    (result, close_result)
+                } else {
+                    let is_acp = matches!(&agent.spec().lane, a4aa::LaneSpec::Acp { .. });
+                    let agent = agent
+                        .secrets(secret_resolver)
+                        .permission(permission_bridge)
+                        .before_turn(Arc::new(before_turn_bridge));
+
+                    let session = agent
+                        .open_session(
+                            a4aa::SessionRequest {
+                                cwd,
+                                ..Default::default()
+                            },
+                            event_tx.clone(),
+                        )
+                        .await
+                        .map_err(execution_error)?;
+                    if is_acp {
+                        *streamed_text_for_run.borrow_mut() = Some(String::new());
+                    }
+
+                    let turn = a4aa::TurnRequest {
+                        text: prompt,
+                        model,
+                        effort,
+                    };
+                    let result = prompt_with_cancellation(&session, turn, &mut cancel_rx).await;
+                    let close_result = session.close().await;
+                    drop(agent);
+                    (result, close_result)
+                };
                 let cleanup_complete = close_result.is_ok();
-                drop(agent);
 
                 match result {
                     Err(error) => Err(reservation_error
@@ -563,6 +766,43 @@ async fn prompt_with_cancellation(
                                     code = error.code,
                                     stage = error.stage,
                                     "A4AA did not accept the explicit cancellation request"
+                                );
+                            }
+                        }
+                        let _ = acknowledge.send(());
+                    }
+                    None => cancellation_channel_open = false,
+                }
+            }
+        }
+    }
+}
+
+async fn rpc_prompt_with_cancellation(
+    session: &a4aa::proto::rpc::RpcSession,
+    text: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    cancel_rx: &mut mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+) -> a4aa::Result<a4aa::TurnOutcome> {
+    let mut cancellation_channel_open = true;
+    let mut cancellation_sent = false;
+    let prompt = session.prompt(text, model, effort);
+    tokio::pin!(prompt);
+
+    loop {
+        tokio::select! {
+            outcome = &mut prompt => return outcome,
+            cancellation = cancel_rx.recv(), if cancellation_channel_open => {
+                match cancellation {
+                    Some(acknowledge) => {
+                        if !cancellation_sent {
+                            cancellation_sent = true;
+                            if let Err(error) = session.cancel().await {
+                                tracing::warn!(
+                                    code = error.code,
+                                    stage = error.stage,
+                                    "A4AA RPC session did not accept the explicit cancellation request"
                                 );
                             }
                         }
@@ -1148,5 +1388,232 @@ mod tests {
             .expect_err("flag-shaped model must fail closed");
         assert_eq!(err.code, "agent_selector_invalid");
         validate_selector_token("model", Some("gpt-5.4:latest")).expect("canonical model token");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sidecar_rpc_delegate_unwraps_events_bridges_permissions_and_fails_closed() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel();
+        let delegate = SidecarRpcDelegate {
+            events: event_tx,
+            permission: Arc::new(PermissionBridge { sender: bridge_tx }),
+        };
+
+        a4aa::RpcSessionDelegate::on_event(
+            &delegate,
+            a4aa::AgentEvent::Raw {
+                raw: json!({
+                    "method": "session/event",
+                    "params": {
+                        "sessionId": "s1",
+                        "event": { "kind": "message-chunk", "text": "hello" }
+                    }
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            event_rx.recv().await,
+            Some(a4aa::AgentEvent::MessageChunk {
+                text: "hello".to_string()
+            })
+        );
+
+        let unknown = a4aa::RpcSessionDelegate::on_request(&delegate, "unknown/method", json!({}))
+            .await
+            .expect_err("unknown inbound RPC methods must fail closed");
+        assert_eq!(unknown.code, -32601);
+
+        let malformed =
+            a4aa::RpcSessionDelegate::on_request(&delegate, "permission/request", json!({}))
+                .await
+                .expect("malformed permission request returns cancelled");
+        assert_eq!(malformed, json!({ "cancelled": true }));
+
+        let decision = LocalSet::new()
+            .run_until(async move {
+                let req = tokio::task::spawn_local(async move {
+                    a4aa::RpcSessionDelegate::on_request(
+                        &delegate,
+                        "permission/request",
+                        json!({
+                            "sessionId": "s1",
+                            "toolCallId": "tc1",
+                            "title": "git clone",
+                            "kind": "execute",
+                            "contentTexts": ["clone"],
+                            "options": [
+                                ["allow-once", "Allow once", "allow_once"]
+                            ],
+                            "raw": {}
+                        }),
+                    )
+                    .await
+                });
+                let BridgeEvent::Permission(prompt, reply) =
+                    bridge_rx.recv().await.expect("permission reaches bridge")
+                else {
+                    panic!("expected permission event");
+                };
+                assert_eq!(prompt.tool_call.tool_call_id, "tc1");
+                assert_eq!(prompt.options[0].option_id, "allow-once");
+                assert_eq!(prompt.options[0].kind, "allow_once");
+                reply
+                    .send(ExecutionPermissionResolution::Selected {
+                        option_id: "allow-once".to_string(),
+                    })
+                    .unwrap();
+                req.await.unwrap().unwrap()
+            })
+            .await;
+        assert_eq!(decision, json!({ "selected": "allow-once" }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn rpc_sidecar_execution_forwards_permissions_and_collects_streamed_text() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let reservation_path = temp_dir.path().join("reserved");
+        let stub_path = temp_dir.path().join("va-sidecar-stub.sh");
+        let stub_script = r#"#!/bin/sh
+set -eu
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"session/open"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"va-sess-1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      test -f "$MESHRIX_A4AA_AWP_RESERVATION"
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/event","params":{"sessionId":"va-sess-1","event":{"kind":"message-chunk","text":"Cloning repo... "}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/event","params":{"sessionId":"va-sess-1","event":{"kind":"tool-call","summary":"git clone","raw":null}}}\n'
+      printf '{"jsonrpc":"2.0","id":"perm-req-1","method":"permission/request","params":{"sessionId":"va-sess-1","toolCallId":"call-git-1","title":"Run shell command: git clone","kind":"execute","contentTexts":["git clone https://example.invalid/repo.git"],"options":[["allow-session","Allow for session","allow_session"],["reject-once","Reject once","reject_once"]],"raw":{"toolCall":{"name":"exec","status":"pending"}}}}\n'
+      IFS= read -r perm_reply
+      selected=$(printf '%s\n' "$perm_reply" | sed -n 's/.*"selected":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/event","params":{"sessionId":"va-sess-1","event":{"kind":"message-chunk","text":"selected=%s"}}}\n' "$selected"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","text":""}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"closed":true}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&stub_path, stub_script).expect("write sidecar stub");
+        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod sidecar stub");
+
+        let mut environment = BTreeMap::new();
+        environment.insert(
+            FIXTURE_RESERVATION.to_string(),
+            EnvValue::Literal(reservation_path.display().to_string()),
+        );
+        let agent = AgentSpec {
+            id: "sidecar-va".to_string(),
+            client_name: None,
+            lane: LaneSpec::Rpc(Box::new(a4aa::RpcLaneSpec {
+                session_open: Some(a4aa::RpcCallSpec {
+                    method: "session/open".to_string(),
+                    params: json!({ "binding": "devops-worker", "cwd": "{cwd}" }),
+                }),
+                prompt: a4aa::RpcCallSpec {
+                    method: "session/prompt".to_string(),
+                    params: json!({ "sessionId": "{sessionId}", "text": "{prompt}" }),
+                },
+                session_close: Some(a4aa::RpcCallSpec {
+                    method: "session/close".to_string(),
+                    params: json!({ "sessionId": "{sessionId}" }),
+                }),
+                result_text_path: Some("text".to_string()),
+                kill_on_cancel: true,
+                ..Default::default()
+            })),
+            command: CommandSpec {
+                program: stub_path.display().to_string(),
+                args: Vec::new(),
+                cwd: std::env::current_dir().ok(),
+                env: EnvPolicy::Sanitized {
+                    inherit: vec!["PATH".to_string()],
+                    set: environment,
+                },
+            },
+            max_output_bytes: None,
+        };
+        let document = RegistryDocument {
+            agents: BTreeMap::from([("sidecar-va".to_string(), agent.into())]),
+            profiles: BTreeMap::from([(
+                "devops-worker".to_string(),
+                ProfilePatch {
+                    name: Some("Sidecar worker".to_string()),
+                    agent: Some("sidecar-va".to_string()),
+                    ..Default::default()
+                },
+            )]),
+            bindings: BTreeMap::new(),
+        };
+        let registry = Rc::new(awp::Registry::from_document(document).expect("registry"));
+        let executor = ProfiledAgentExecutor::new(
+            AgentExecutionSummary {
+                id: "devops-worker".to_string(),
+                display_name: "Sidecar worker".to_string(),
+                description: None,
+                enabled: true,
+                detected: None,
+                transport: Some("rpc".to_string()),
+            },
+            registry,
+            "devops-worker".to_string(),
+            Arc::new(a4aa::NoSecrets),
+        );
+
+        let reservations = Rc::new(Cell::new(0));
+        let progress_events = Rc::new(RefCell::new(Vec::new()));
+        let seen_permissions = Rc::new(RefCell::new(Vec::new()));
+        let reservations_check = reservations.clone();
+        let progress_check = progress_events.clone();
+        let seen_permissions_check = seen_permissions.clone();
+        let seen_permissions_cb = seen_permissions.clone();
+        let mut handlers = fixture_handlers(reservation_path, reservations, progress_events);
+        handlers.request_permission = Box::new(move |prompt| {
+            let seen = seen_permissions_cb.clone();
+            Box::pin(async move {
+                seen.borrow_mut()
+                    .push(prompt.tool_call.tool_call_id.clone());
+                Ok(ExecutionPermissionResolution::Selected {
+                    option_id: "allow-session".to_string(),
+                })
+            }) as LocalBoxFuture<'static, Result<ExecutionPermissionResolution>>
+        });
+
+        let result = LocalSet::new()
+            .run_until(async move {
+                let exec = executor.start(
+                    "agent.dispatch",
+                    "clone sample-repo",
+                    None,
+                    None,
+                    None,
+                    handlers,
+                );
+                exec.result
+                    .await
+                    .expect("result channel")
+                    .expect("rpc execution succeeds")
+            })
+            .await;
+
+        assert_eq!(reservations_check.get(), 1);
+        assert_eq!(*seen_permissions_check.borrow(), vec!["call-git-1"]);
+        assert_eq!(result.stop_reason, "end_turn");
+        assert_eq!(result.text, "Cloning repo... selected=allow-session");
+        assert!(progress_check
+            .borrow()
+            .iter()
+            .any(|(kind, text)| *kind == ExecutionProgressKind::Tool && text == "git clone"));
     }
 }

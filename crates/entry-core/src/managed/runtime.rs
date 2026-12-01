@@ -422,6 +422,12 @@ pub(super) fn assess_permission_risk_with_scratch(
     if let Some(raw) = &prompt.tool_call.raw_input {
         collect_json_paths_and_commands(raw, &mut candidate_paths, &mut reasons);
     }
+    if is_external_mcp_prompt(prompt) {
+        reasons.insert("external_mcp_server".to_string());
+    }
+    if let Some(name) = prompt.tool_call.name.as_deref() {
+        check_command_string(name, &mut reasons);
+    }
     check_command_string(&prompt.tool_call.title, &mut reasons);
     for option in &prompt.options {
         check_command_string(&option.name, &mut reasons);
@@ -596,6 +602,51 @@ fn collect_json_paths_and_commands(
         }
         _ => {}
     }
+}
+
+fn strip_backtick_spans(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_ticks = false;
+    for ch in raw.chars() {
+        if ch == '`' {
+            in_ticks = !in_ticks;
+        } else if !in_ticks {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_external_mcp_prompt(prompt: &ExecutionPermissionPrompt) -> bool {
+    if let Some(name) = prompt.tool_call.name.as_deref() {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.starts_with("mcp__") || lower.starts_with("mcp:") || lower.starts_with("mcp.") {
+            return true;
+        }
+    }
+    let title_lower = strip_backtick_spans(&prompt.tool_call.title)
+        .trim()
+        .to_ascii_lowercase();
+    if title_lower.starts_with("mcp__")
+        || title_lower.starts_with("mcp:")
+        || title_lower.contains(" mcp server")
+    {
+        return true;
+    }
+    for option in &prompt.options {
+        let id_lower = option.option_id.to_ascii_lowercase();
+        if id_lower == "allow_server_session"
+            || id_lower == "allow_server_always"
+            || id_lower.contains("mcp_server")
+        {
+            return true;
+        }
+        let name_lower = strip_backtick_spans(&option.name).to_ascii_lowercase();
+        if name_lower.contains(" mcp server") || name_lower.contains("mcp_server") {
+            return true;
+        }
+    }
+    false
 }
 
 fn check_command_string(raw: &str, reasons: &mut BTreeSet<String>) {
@@ -1964,7 +2015,10 @@ pub(super) fn select_sandbox_auto_option(
     for option in options {
         let id_lower = option.option_id.to_ascii_lowercase();
         let kind_lower = option.kind.to_ascii_lowercase();
-        if id_lower.contains("always") || id_lower.contains("global") || id_lower.contains("bypass")
+        if id_lower.contains("always")
+            || id_lower.contains("global")
+            || id_lower.contains("bypass")
+            || id_lower.contains("server")
         {
             continue;
         }
@@ -1989,6 +2043,38 @@ pub(super) fn select_sandbox_auto_option(
         };
     }
     if let Some(option_id) = deny {
+        return ExecutionPermissionResolution::Selected {
+            option_id: option_id.to_string(),
+        };
+    }
+    ExecutionPermissionResolution::Cancelled
+}
+
+/// Fail-closed deny selector for headless `SandboxAuto` when a prompt is
+/// classified as high-risk (e.g. an external host MCP server or protected path).
+/// Prefers `reject_once` over `reject_always` so the agent receives a clean
+/// tool-level denial without aborting the rest of its sandboxed session, and
+/// falls back to `Cancelled` whenever no explicit reject option is offered.
+pub(super) fn select_sandbox_auto_deny_option(
+    options: &[ExecutionPermissionOption],
+) -> ExecutionPermissionResolution {
+    let mut reject_always: Option<&str> = None;
+    for option in options {
+        let id_lower = option.option_id.to_ascii_lowercase();
+        let kind_lower = option.kind.to_ascii_lowercase();
+        if id_lower.contains("allow") || id_lower.contains("bypass") {
+            continue;
+        }
+        if kind_lower == "reject_once" {
+            return ExecutionPermissionResolution::Selected {
+                option_id: option.option_id.clone(),
+            };
+        }
+        if kind_lower == "reject_always" && reject_always.is_none() {
+            reject_always = Some(option.option_id.as_str());
+        }
+    }
+    if let Some(option_id) = reject_always {
         return ExecutionPermissionResolution::Selected {
             option_id: option_id.to_string(),
         };
@@ -2060,12 +2146,46 @@ pub(super) async fn request_permission_lane_with_policy(
     // sovereignty: remote cloud resolutions cannot satisfy them, and headless
     // runs without an attached local UI fail closed immediately.
     if requires_local_approval {
+        let ui_attached = control.as_ref().is_some_and(|ctrl| ctrl.is_ui_attached());
+        if !ui_attached {
+            if approval_mode == ApprovalMode::SandboxAuto {
+                let decision = select_sandbox_auto_deny_option(&prompt.options);
+                let resolution_value = match &decision {
+                    ExecutionPermissionResolution::Selected { option_id } => json!({
+                        "selectedOptionId": option_id,
+                        "auto": "sandbox-auto-deny",
+                        "riskReasons": risk_reasons,
+                    }),
+                    ExecutionPermissionResolution::Cancelled => json!({
+                        "cancelled": true,
+                        "auto": "sandbox-auto-deny",
+                        "riskReasons": risk_reasons,
+                    }),
+                };
+                let dd = data_dir.clone();
+                let tid = assignment.task_id.clone();
+                let pid = permission_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    journal::record_local_permission_resolution(
+                        &dd,
+                        &tid,
+                        &pid,
+                        &resolution_value,
+                        false,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    entry_error("managed_io_failed", "The managed local operation failed.")
+                        .caused_by(e)
+                })??;
+                return Ok(decision);
+            }
+            return Ok(ExecutionPermissionResolution::Cancelled);
+        }
         let Some(control) = control else {
             return Ok(ExecutionPermissionResolution::Cancelled);
         };
-        if !control.is_ui_attached() {
-            return Ok(ExecutionPermissionResolution::Cancelled);
-        }
         let (local_tx, mut local_rx) = tokio::sync::oneshot::channel();
         let req = LivePermissionRequest {
             task_id: assignment.task_id.clone(),

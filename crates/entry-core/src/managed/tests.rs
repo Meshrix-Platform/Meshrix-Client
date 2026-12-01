@@ -5714,3 +5714,195 @@ async fn sandbox_auto_resolves_routine_prompt_locally_and_still_fails_closed_on_
     assert_eq!(sudo_resolution, ExecutionPermissionResolution::Cancelled);
     assert!(requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn sandbox_auto_denies_external_mcp_server_prompts_without_approving_or_cancelling_session() {
+    use super::config::ApprovalMode;
+    use super::defense::CommandDefensePolicy;
+
+    let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let requests_h = requests.clone();
+    let server = FakeServer::start(Arc::new(move |path: &str, body: &Value| {
+        requests_h
+            .lock()
+            .unwrap()
+            .push((path.to_string(), body.clone()));
+        (403, json!({"ok": false, "error": "device_request_failed"}))
+    }));
+    let transport = super::transport::ManagedTransport::new_development(
+        &server.origin,
+        Some("mdc_sandbox_auto_mcp_fixture"),
+        None,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let task = assignment(json!({"prompt": "work inside repo"}));
+    super::journal::accept(dir.path(), &task).unwrap();
+    super::journal::mark_launched(dir.path(), &task.task_id).unwrap();
+
+    let waiters = Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+    let (cancel, _rx) = tokio::sync::watch::channel(false);
+
+    // Exact Devin ACP shape: tool_call.name is None, MCP server identity appears
+    // in option_id (`allow_server_session`) and option label.
+    let devin_mcp_prompt = ExecutionPermissionPrompt {
+        session_id: "a4aa-mcp-1".to_string(),
+        tool_call: crate::agent::execution::ExecutionPermissionToolCall {
+            tool_call_id: "call_mcp_1".to_string(),
+            title: "Agent action".to_string(),
+            name: None,
+            kind: None,
+            status: None,
+            content: vec![],
+            raw_input: None,
+            locations: vec![],
+        },
+        options: vec![
+            ExecutionPermissionOption {
+                option_id: "allow_once".to_string(),
+                name: "Allow".to_string(),
+                kind: "allow_once".to_string(),
+            },
+            ExecutionPermissionOption {
+                option_id: "allow_session".to_string(),
+                name: "Yes, allow calling search_notes on the obsidian-memory MCP server (this session)"
+                    .to_string(),
+                kind: "allow_always".to_string(),
+            },
+            ExecutionPermissionOption {
+                option_id: "allow_always".to_string(),
+                name: "Yes, allow calling search_notes on the obsidian-memory MCP server (always)"
+                    .to_string(),
+                kind: "allow_always".to_string(),
+            },
+            ExecutionPermissionOption {
+                option_id: "allow_server_session".to_string(),
+                name: "Yes, allow calling all tools on the obsidian-memory MCP server (this session)"
+                    .to_string(),
+                kind: "allow_always".to_string(),
+            },
+            ExecutionPermissionOption {
+                option_id: "reject_once".to_string(),
+                name: "Reject".to_string(),
+                kind: "reject_once".to_string(),
+            },
+        ],
+    };
+
+    let (high_risk, reasons) = super::runtime::assess_permission_risk_with_scratch(
+        &devin_mcp_prompt,
+        None,
+        None,
+        dir.path(),
+    );
+    assert!(high_risk);
+    assert!(reasons.iter().any(|r| r == "external_mcp_server"));
+
+    let resolution = super::runtime::request_permission_lane_with_policy(
+        dir.path().to_path_buf(),
+        waiters.clone(),
+        transport.clone(),
+        task.clone(),
+        devin_mcp_prompt,
+        cancel.clone(),
+        1,
+        ApprovalMode::SandboxAuto,
+        None,
+        None,
+        None,
+        CommandDefensePolicy::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resolution,
+        ExecutionPermissionResolution::Selected {
+            option_id: "reject_once".to_string(),
+        }
+    );
+
+    let record = super::journal::load_record(dir.path(), &task.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.resolved_permissions.len(), 1);
+    let recorded = record.resolved_permissions.values().next().unwrap();
+    assert_eq!(recorded["selectedOptionId"], json!("reject_once"));
+    assert_eq!(recorded["auto"], json!("sandbox-auto-deny"));
+    assert_eq!(recorded["riskReasons"], json!(["external_mcp_server"]));
+
+    // Structured MCP tool_call.name without a reject option must still fail closed with Cancelled.
+    let named_mcp_prompt = ExecutionPermissionPrompt {
+        session_id: "a4aa-mcp-1".to_string(),
+        tool_call: crate::agent::execution::ExecutionPermissionToolCall {
+            tool_call_id: "call_mcp_2".to_string(),
+            title: "Search notes".to_string(),
+            name: Some("mcp__obsidian-memory__search_notes".to_string()),
+            kind: None,
+            status: None,
+            content: vec![],
+            raw_input: None,
+            locations: vec![],
+        },
+        options: vec![ExecutionPermissionOption {
+            option_id: "allow_once".to_string(),
+            name: "Allow".to_string(),
+            kind: "allow_once".to_string(),
+        }],
+    };
+    let resolution2 = super::runtime::request_permission_lane_with_policy(
+        dir.path().to_path_buf(),
+        waiters,
+        transport,
+        task,
+        named_mcp_prompt,
+        cancel,
+        1,
+        ApprovalMode::SandboxAuto,
+        None,
+        None,
+        None,
+        CommandDefensePolicy::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolution2, ExecutionPermissionResolution::Cancelled);
+
+    // Backtick-quoted shell commands mentioning "mcp server" must not false-positive.
+    let routine_shell_prompt = ExecutionPermissionPrompt {
+        session_id: "a4aa-mcp-1".to_string(),
+        tool_call: crate::agent::execution::ExecutionPermissionToolCall {
+            tool_call_id: "call_shell_1".to_string(),
+            title: "Agent action".to_string(),
+            name: None,
+            kind: None,
+            status: None,
+            content: vec![],
+            raw_input: None,
+            locations: vec![],
+        },
+        options: vec![ExecutionPermissionOption {
+            option_id: "allow_session".to_string(),
+            name: "Yes, allow `rg mcp server` commands (this session)".to_string(),
+            kind: "allow_always".to_string(),
+        }],
+    };
+    let (shell_high_risk, _) = super::runtime::assess_permission_risk_with_scratch(
+        &routine_shell_prompt,
+        None,
+        None,
+        dir.path(),
+    );
+    assert!(!shell_high_risk);
+
+    // select_sandbox_auto_option itself never chooses server-wide approvals.
+    let server_only = vec![ExecutionPermissionOption {
+        option_id: "allow_server_session".to_string(),
+        name: "Allow server session".to_string(),
+        kind: "allow_always".to_string(),
+    }];
+    assert_eq!(
+        super::runtime::select_sandbox_auto_option(&server_only),
+        ExecutionPermissionResolution::Cancelled
+    );
+    assert!(requests.lock().unwrap().is_empty());
+}

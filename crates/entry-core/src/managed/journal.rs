@@ -375,15 +375,15 @@ pub fn quarantine(
                 .unwrap_or(0);
         }
         if record.outcome.is_none() {
+            // Unstarted pre-execution rejections must carry a null result to
+            // satisfy the managed-endpoint unstartedFailure contract; local
+            // quarantine reasons stay preserved on the journal record.
             record.outcome = Some(ManagedTaskOutcome {
                 task_id: assignment.task_id.clone(),
                 lease_id: assignment.lease_id.clone(),
                 lease_seq: assignment.lease_seq,
                 state: ManagedTaskOutcomeState::Failed,
-                result: serde_json::json!({
-                    "error": "The managed task was quarantined by local device policy.",
-                    "quarantineReasons": record.quarantine_reasons.clone(),
-                }),
+                result: serde_json::Value::Null,
                 error_code: Some("managed_task_quarantined".to_string()),
             });
         }

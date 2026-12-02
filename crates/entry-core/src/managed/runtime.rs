@@ -876,10 +876,27 @@ impl Uploader {
                 self.pending.borrow_mut().remove(&id);
                 continue;
             }
-            let Some(outcome) = record.outcome.clone() else {
+            let Some(mut outcome) = record.outcome.clone() else {
                 self.pending.borrow_mut().remove(&id);
                 continue;
             };
+            // Legacy pre-start rejection records written before
+            // unstartedFailure required a null result still need a null wire
+            // payload to settle cleanly.
+            let is_prestart_rejection = record.state == "quarantined"
+                || (record.state == "resolved"
+                    && (outcome.error_code.as_deref() == Some("managed_task_quarantined")
+                        || record
+                            .signature_status
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("rejected:"))));
+            if is_prestart_rejection
+                && outcome.state == ManagedTaskOutcomeState::Failed
+                && outcome.error_code.is_some()
+                && !outcome.result.is_null()
+            {
+                outcome.result = Value::Null;
+            }
             // An already-acknowledged outcome retries only its local mark —
             // never a second network upload of the known result.
             if self.acked.borrow().contains(&id) {
@@ -1063,10 +1080,7 @@ impl Lane {
                         lease_id: assignment.lease_id.clone(),
                         lease_seq: assignment.lease_seq,
                         state: ManagedTaskOutcomeState::Failed,
-                        result: json!({
-                            "error": "The managed task was denied by local device command policy.",
-                            "quarantineReasons": defense_reasons,
-                        }),
+                        result: Value::Null,
                         error_code: Some("managed_task_quarantined".to_string()),
                     },
                 )
@@ -1118,7 +1132,7 @@ impl Lane {
                         lease_id: assignment.lease_id.clone(),
                         lease_seq: assignment.lease_seq,
                         state: ManagedTaskOutcomeState::Failed,
-                        result: json!({ "error": sig_error.message }),
+                        result: Value::Null,
                         error_code: Some(sig_error.code),
                     },
                 )

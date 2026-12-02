@@ -4846,6 +4846,7 @@ async fn managed_signature_policy_rejects_unsigned_before_start_and_accepts_ed25
         let outcomes = completed.lock().unwrap();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0]["state"], json!("failed"));
+        assert_eq!(outcomes[0].get("result"), Some(&Value::Null));
         assert_eq!(
             outcomes[0]["errorCode"],
             json!("managed_signature_required")
@@ -5261,6 +5262,49 @@ fn mailbox_config_defaults_and_validation_bounds_are_local() {
 }
 
 #[tokio::test]
+async fn managed_legacy_quarantine_uploads_null_result_and_marks_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = assignment(json!({}));
+    let reasons = vec!["test_quarantine".to_string()];
+    let mut legacy = quarantine(dir.path(), &task, "unevaluated", reasons.clone()).unwrap();
+    legacy.outcome.as_mut().unwrap().result = json!({
+        "error": "The managed task was quarantined by local device policy.",
+        "quarantineReasons": reasons,
+    });
+    let path = managed_dir(dir.path()).join("journal").join(format!(
+        "{}.json",
+        crate::b64::b64u_encode(task.task_id.as_bytes())
+    ));
+    crate::private_fs::private_write_atomic(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(!legacy.upload_complete);
+
+    let server = FakeServer::start(Arc::new(|path: &str, body: &Value| match path {
+        "/api/endpoints/worker/complete" => (200, ack_view(body, "cap.child")),
+        _ => (200, json!({"ok": true})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.commands = vec![command_spec("cat")];
+    // Redelivery of the same lease queues the persisted outcome without starting it.
+    runtime(dir.path(), &config)
+        .execute_assignment(&task)
+        .await
+        .unwrap();
+
+    assert!(server.hits("/api/endpoints/worker/start").is_empty());
+    let outcomes = server.hits("/api/endpoints/worker/complete");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].get("result"), Some(&Value::Null));
+    assert_eq!(outcomes[0]["state"], json!("failed"));
+    assert_eq!(outcomes[0]["errorCode"], json!("managed_task_quarantined"));
+
+    let uploaded = load_record(dir.path(), &task.task_id).unwrap().unwrap();
+    assert!(uploaded.upload_complete);
+    assert_eq!(uploaded.state, "quarantined");
+    assert_eq!(uploaded.quarantine_reasons, reasons);
+    assert!(pending_uploads(dir.path()).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn pull_time_command_defense_quarantines_without_spawning_and_emits_event() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("spawned-marker");
@@ -5301,6 +5345,10 @@ async fn pull_time_command_defense_quarantines_without_spawning_and_emits_event(
             .contains(&expected_reason.to_string()));
         let outcome = record.outcome.unwrap();
         assert_eq!(outcome.state, ManagedTaskOutcomeState::Failed);
+        assert!(
+            outcome.result.is_null(),
+            "unstarted quarantine outcome must carry null result"
+        );
         assert_eq!(
             outcome.error_code.as_deref(),
             Some("managed_task_quarantined")

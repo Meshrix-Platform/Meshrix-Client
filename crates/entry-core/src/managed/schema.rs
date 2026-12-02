@@ -528,7 +528,7 @@ pub fn default_object_schema() -> Value {
 }
 
 /// The closed input contract for Agent capabilities: `prompt` required,
-/// `model`/`effort` optional, nothing else.
+/// `model`/`effort`/`resume` optional, nothing else.
 pub fn agent_input_schema() -> Value {
     serde_json::json!({
         "type": "object",
@@ -537,6 +537,7 @@ pub fn agent_input_schema() -> Value {
             "prompt": { "type": "string" },
             "model": { "type": "string" },
             "effort": { "type": "string" },
+            "resume": { "type": "string" },
         },
         "additionalProperties": false,
     })
@@ -549,7 +550,7 @@ pub fn validate_agent_input(input: &Value) -> Result<()> {
     compiled.validate(input).map_err(|_| {
         entry_error(
             "managed_input_invalid",
-            "The managed Agent input must be an object with a string 'prompt' and optional 'model'/'effort' strings.",
+            "The managed Agent input must be an object with a string 'prompt' and optional 'model'/'effort'/'resume' strings.",
         )
     })
 }

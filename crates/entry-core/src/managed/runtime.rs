@@ -1644,6 +1644,12 @@ impl Lane {
             .get("effort")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        let resume = input
+            .get("resume")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
 
         let mut cancel_rx = cancel.subscribe();
         if *cancel_rx.borrow() {
@@ -1658,6 +1664,7 @@ impl Lane {
         }
 
         let event_seq = Rc::new(Cell::new(0u64));
+        let observed_session_id = Rc::new(std::cell::RefCell::new(None::<String>));
         let heartbeat_lane = self.clone();
         let heartbeat_assignment = assignment.clone();
         let heartbeat_cancel = cancel.clone();
@@ -1727,23 +1734,54 @@ impl Lane {
                 })
             },
             on_progress: {
-                // One bounded coalesced lane per task: the callback only
-                // enqueues the latest projection and returns immediately —
-                // a withheld progress reply never blocks the turn, the
-                // result channel or cancellation.
+                // One bounded coalesced lane per task for streaming chatter,
+                // while `Session` emits directly on the transport so the
+                // resumable native session ID is durably recorded before the
+                // prompt runs and can never be coalesced away.
                 let latest_tx = progress_tx.clone();
                 let control = self.control.clone();
                 let progress_task_id = assignment_c.task_id.clone();
+                let session_transport = transport.clone();
+                let session_assignment = assignment_c.clone();
+                let session_seq = event_seq.clone();
+                let observed_session = observed_session_id.clone();
                 Box::new(move |kind: ExecutionProgressKind, text: String| {
                     let latest_tx = latest_tx.clone();
                     let control = control.clone();
                     let progress_task_id = progress_task_id.clone();
+                    let session_transport = session_transport.clone();
+                    let session_assignment = session_assignment.clone();
+                    let session_seq = session_seq.clone();
+                    let observed_session = observed_session.clone();
                     Box::pin(async move {
+                        if kind == ExecutionProgressKind::Session {
+                            let trimmed = text.trim().to_string();
+                            if !trimmed.is_empty() {
+                                *observed_session.borrow_mut() = Some(trimmed.clone());
+                                control.emit(ManagedRuntimeEvent::TaskProgress {
+                                    task_id: progress_task_id,
+                                    kind: "session".to_string(),
+                                    text: trimmed.clone(),
+                                });
+                                let _ = session_transport
+                                    .events(
+                                        &session_assignment,
+                                        &[task_event(
+                                            &session_seq,
+                                            "agent.session",
+                                            json!({ "sessionId": trimmed }),
+                                        )],
+                                    )
+                                    .await;
+                            }
+                            return Ok(());
+                        }
                         let kind = match kind {
                             ExecutionProgressKind::State => "state",
                             ExecutionProgressKind::Message => "message",
                             ExecutionProgressKind::Tool => "tool",
                             ExecutionProgressKind::Plan => "plan",
+                            ExecutionProgressKind::Session => unreachable!(),
                         };
                         control.emit(ManagedRuntimeEvent::TaskProgress {
                             task_id: progress_task_id,
@@ -1811,6 +1849,7 @@ impl Lane {
             model,
             effort,
             workspace,
+            resume,
             handlers,
         );
         let mut result_rx = execution.result;
@@ -1848,10 +1887,11 @@ impl Lane {
             Err(_) if local_cancel => ManagedTaskOutcomeState::Unknown,
             Err(_) => ManagedTaskOutcomeState::Failed,
         };
-        let (text, stop_reason, execution_error) = match result {
-            Ok(result) => (result.text, result.stop_reason, None),
-            Err(error) => (String::new(), error.code.clone(), Some(error.code)),
+        let (text, stop_reason, execution_error, result_session_id) = match result {
+            Ok(result) => (result.text, result.stop_reason, None, result.session_id),
+            Err(error) => (String::new(), error.code.clone(), Some(error.code), None),
         };
+        let final_session_id = result_session_id.or_else(|| observed_session_id.borrow().clone());
         let text = std::sync::Arc::new(text);
         // Full Agent text is spooled privately like command output.
         let stdout_path = spool_dir(&self.data_dir, &assignment.task_id).join("agent.stdout");
@@ -1885,16 +1925,22 @@ impl Lane {
         }
         let bytes = text.len() as u64;
         let preview = text_prefix(&text, PREVIEW_BYTES).to_string();
+        let mut outcome_result = json!({
+            "stopReason": stop_reason,
+            "outputRef": format!("task.{}", b64u_encode(assignment.task_id.as_bytes())),
+            "stdout": { "bytes": bytes, "preview": preview, "truncated": bytes > PREVIEW_BYTES as u64 },
+        });
+        if let Some(sid) = final_session_id {
+            if let Some(obj) = outcome_result.as_object_mut() {
+                obj.insert("sessionId".to_string(), Value::String(sid));
+            }
+        }
         Ok(ManagedTaskOutcome {
             task_id: assignment.task_id.clone(),
             lease_id: assignment.lease_id.clone(),
             lease_seq: assignment.lease_seq,
             state,
-            result: json!({
-                "stopReason": stop_reason,
-                "outputRef": format!("task.{}", b64u_encode(assignment.task_id.as_bytes())),
-                "stdout": { "bytes": bytes, "preview": preview, "truncated": bytes > PREVIEW_BYTES as u64 },
-            }),
+            result: outcome_result,
             error_code: match state {
                 ManagedTaskOutcomeState::Cancelled => Some("managed_task_cancelled".to_string()),
                 ManagedTaskOutcomeState::Failed => execution_error,

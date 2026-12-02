@@ -870,6 +870,7 @@ impl AgentExecutor for FakeAgentExecutor {
         _model: Option<String>,
         _effort: Option<String>,
         cwd: Option<PathBuf>,
+        _resume: Option<String>,
         handlers: ExecutionHandlers,
     ) -> Execution {
         *self.cwd_seen.lock().unwrap() = cwd;
@@ -926,6 +927,7 @@ impl AgentExecutor for FakeAgentExecutor {
                 stop_reason: stop_reason.to_string(),
                 text,
                 cleanup_complete,
+                session_id: None,
             }));
             drop(progress_seen);
             drop(permission_reply);
@@ -984,6 +986,7 @@ impl AgentExecutor for CountingAgentExecutor {
         _model: Option<String>,
         _effort: Option<String>,
         _cwd: Option<PathBuf>,
+        _resume: Option<String>,
         handlers: ExecutionHandlers,
     ) -> Execution {
         let effects = self.effects.clone();
@@ -996,6 +999,7 @@ impl AgentExecutor for CountingAgentExecutor {
                     text,
                     stop_reason: "end_turn".to_string(),
                     cleanup_complete: true,
+                    session_id: None,
                 }
             });
             let _ = tx.send(result);
@@ -2352,6 +2356,7 @@ impl AgentExecutor for PanickingAgentExecutor {
         _model: Option<String>,
         _effort: Option<String>,
         _cwd: Option<PathBuf>,
+        _resume: Option<String>,
         _handlers: ExecutionHandlers,
     ) -> Execution {
         self.attempts

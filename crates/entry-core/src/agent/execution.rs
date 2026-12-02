@@ -92,6 +92,7 @@ pub enum ExecutionProgressKind {
     Message,
     Tool,
     Plan,
+    Session,
 }
 
 /// Controlled execution and anti-injection policy passed into an Agent turn.
@@ -123,6 +124,9 @@ pub struct ExecutionResult {
     /// `session.close` evidence: a `cancelled` stop reason only counts as
     /// actual termination when cleanup completed.
     pub cleanup_complete: bool,
+    /// Resumable native session ID reported by the underlying agent runtime,
+    /// when available.
+    pub session_id: Option<String>,
 }
 
 /// One running local execution. `result` is a one-shot channel awaited by the
@@ -134,6 +138,7 @@ pub struct Execution {
 
 pub trait AgentExecutor {
     fn summary(&self) -> AgentExecutionSummary;
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
         operation_id: &str,
@@ -143,6 +148,7 @@ pub trait AgentExecutor {
         // Real device directory the turn runs in — the resolved managed
         // workspace overrides the profile's configured cwd when present.
         cwd: Option<PathBuf>,
+        resume: Option<String>,
         handlers: ExecutionHandlers,
     ) -> Execution;
 }

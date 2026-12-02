@@ -31,6 +31,53 @@ enum BridgeEvent {
         oneshot::Sender<ExecutionPermissionResolution>,
     ),
     BeforePrompt(oneshot::Sender<Result<()>>),
+    Session(String, oneshot::Sender<()>),
+}
+
+/// Extract the cross-process resumable native session ID from an `a4aa.v1` /
+/// `va serve` `session/open` JSON-RPC response frame.
+fn extract_native_session_id(frame: &[u8]) -> Option<String> {
+    let parsed: Value = serde_json::from_slice(frame).ok()?;
+    let result = parsed.get("result")?.as_object()?;
+    let from_address = result
+        .get("sessionAddress")
+        .and_then(|v| v.get("session"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let from_native = result
+        .get("nativeSessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    from_address.or(from_native).map(str::to_owned)
+}
+
+/// When an RPC sidecar spec declares `session/open` without an explicit
+/// `sessionResume` template, synthesize one by adding `"resume": "{sessionId}"`
+/// so `va serve` / `a4aa serve` specs support same-conversation resume out of
+/// the box.
+fn synthesize_sidecar_resume(spec: &mut a4aa::RpcLaneSpec) {
+    if spec.session_resume.is_some() {
+        return;
+    }
+    let Some(open) = &spec.session_open else {
+        return;
+    };
+    if open.method != "session/open" {
+        return;
+    }
+    let Some(mut params) = open.params.as_object().cloned() else {
+        return;
+    };
+    params.insert(
+        "resume".to_string(),
+        Value::String("{sessionId}".to_string()),
+    );
+    spec.session_resume = Some(a4aa::RpcCallSpec {
+        method: open.method.clone(),
+        params: Value::Object(params),
+    });
 }
 
 struct PermissionBridge {
@@ -260,6 +307,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
         model: Option<String>,
         effort: Option<String>,
         cwd: Option<PathBuf>,
+        resume: Option<String>,
         handlers: ExecutionHandlers,
     ) -> Execution {
         let registry = self.registry.clone();
@@ -285,6 +333,10 @@ impl AgentExecutor for ProfiledAgentExecutor {
             security,
         } = handlers;
 
+        let on_progress = Rc::new(on_progress);
+        let on_progress_for_events = on_progress.clone();
+        let on_progress_for_bridge = on_progress;
+
         // A4AA's event channel is consumed directly on the Meshrix LocalSet.
         // This keeps one event queue and invokes durable progress storage as
         // soon as each canonical event arrives.
@@ -296,7 +348,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
                     }
                 }
                 if let Some((kind, text)) = progress(event) {
-                    let _ = on_progress(kind, text).await;
+                    let _ = (on_progress_for_events)(kind, text).await;
                 }
             }
         });
@@ -335,6 +387,12 @@ impl AgentExecutor for ProfiledAgentExecutor {
                         }
                         let _ = reply.send(result);
                     }
+                    BridgeEvent::Session(session_id, ack) => {
+                        let _ =
+                            (on_progress_for_bridge)(ExecutionProgressKind::Session, session_id)
+                                .await;
+                        let _ = ack.send(());
+                    }
                 }
             }
         });
@@ -362,17 +420,24 @@ impl AgentExecutor for ProfiledAgentExecutor {
                 let before_turn_bridge = BeforePromptBridge {
                     sender: bridge_tx.clone(),
                 };
-                let (result, close_result) = if agent.lane_specs().len() == 1
+                let resume = resume
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty());
+                let (result, close_result, session_id) = if agent.lane_specs().len() == 1
                     && matches!(&agent.spec().lane, a4aa::LaneSpec::Rpc(_))
                 {
                     let spec = agent.spec().clone();
                     let profile = agent.profile().clone();
-                    let a4aa::LaneSpec::Rpc(rpc_spec) = spec.lane.clone() else {
+                    let a4aa::LaneSpec::Rpc(mut rpc_spec) = spec.lane.clone() else {
                         unreachable!("checked Rpc lane above");
                     };
+                    if resume.is_some() {
+                        synthesize_sidecar_resume(&mut rpc_spec);
+                    }
                     let session_selectors = spec.selector_support(a4aa::SelectorPhase::Session);
                     let mut session_request = a4aa::SessionRequest {
                         cwd: cwd.or_else(|| profile.cwd.clone()),
+                        resume: resume.clone(),
                         ..Default::default()
                     };
                     let mut turn_model_default = None;
@@ -390,12 +455,29 @@ impl AgentExecutor for ProfiledAgentExecutor {
                     }
                     session_request.config.permission = profile.permission.clone();
 
+                    let observed_native = Arc::new(std::sync::Mutex::new(None::<String>));
+                    let observed_native_for_wire = observed_native.clone();
+                    let observer: a4aa::observe::SharedObserver = Some(Arc::new(
+                        move |_source: &'static str,
+                              direction: a4aa::observe::Direction,
+                              bytes: &[u8]| {
+                            if direction != a4aa::observe::Direction::Received {
+                                return;
+                            }
+                            if let Some(native_id) = extract_native_session_id(bytes) {
+                                if let Ok(mut slot) = observed_native_for_wire.lock() {
+                                    *slot = Some(native_id);
+                                }
+                            }
+                        },
+                    ));
+
                     let lane = a4aa::proto::rpc::RpcLane {
                         max_output_bytes: spec.max_output_bytes,
                         command: spec.command.clone(),
                         spec: *rpc_spec,
                         secrets: secret_resolver,
-                        observer: a4aa::observe::none(),
+                        observer,
                     };
                     let session = lane
                         .open(
@@ -407,6 +489,26 @@ impl AgentExecutor for ProfiledAgentExecutor {
                         )
                         .await
                         .map_err(execution_error)?;
+                    let resumable_id = observed_native
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone())
+                        .or_else(|| {
+                            session
+                                .session_id()
+                                .map(str::trim)
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_owned)
+                        });
+                    if let Some(ref sid) = resumable_id {
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        if bridge_tx
+                            .send(BridgeEvent::Session(sid.clone(), ack_tx))
+                            .is_ok()
+                        {
+                            let _ = ack_rx.await;
+                        }
+                    }
                     *streamed_text_for_run.borrow_mut() = Some(String::new());
 
                     let turn_prompt =
@@ -427,7 +529,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
                         Err(error) => Err(error),
                     };
                     let close_result = session.close().await;
-                    (result, close_result)
+                    (result, close_result, resumable_id)
                 } else {
                     let is_acp = matches!(&agent.spec().lane, a4aa::LaneSpec::Acp { .. });
                     let agent = agent
@@ -439,12 +541,26 @@ impl AgentExecutor for ProfiledAgentExecutor {
                         .open_session(
                             a4aa::SessionRequest {
                                 cwd,
+                                resume,
                                 ..Default::default()
                             },
                             event_tx.clone(),
                         )
                         .await
                         .map_err(execution_error)?;
+                    let raw_session_id = session.session_id().await;
+                    let resumable_id = Some(raw_session_id.trim())
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                    if let Some(ref sid) = resumable_id {
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        if bridge_tx
+                            .send(BridgeEvent::Session(sid.clone(), ack_tx))
+                            .is_ok()
+                        {
+                            let _ = ack_rx.await;
+                        }
+                    }
                     if is_acp {
                         *streamed_text_for_run.borrow_mut() = Some(String::new());
                     }
@@ -457,7 +573,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
                     let result = prompt_with_cancellation(&session, turn, &mut cancel_rx).await;
                     let close_result = session.close().await;
                     drop(agent);
-                    (result, close_result)
+                    (result, close_result, resumable_id)
                 };
                 let cleanup_complete = close_result.is_ok();
 
@@ -482,6 +598,7 @@ impl AgentExecutor for ProfiledAgentExecutor {
                                 stop_reason: peer_stop_reason(&result.stop_reason),
                                 text: result.text,
                                 cleanup_complete,
+                                session_id,
                             }),
                         }
                     }
@@ -1010,6 +1127,7 @@ mod tests {
                     Some("request-model".to_string()),
                     Some("request-effort".to_string()),
                     None,
+                    None,
                     fixture_handlers(
                         reservation_path.clone(),
                         reservations.clone(),
@@ -1025,6 +1143,7 @@ mod tests {
                 let default_execution = executor.start(
                     "fixture-default-operation",
                     "user task",
+                    None,
                     None,
                     None,
                     None,
@@ -1094,6 +1213,7 @@ mod tests {
                     let execution = executor.start(
                         "authority-operation",
                         "user task",
+                        None,
                         None,
                         None,
                         None,
@@ -1598,6 +1718,7 @@ done
                     None,
                     None,
                     None,
+                    None,
                     handlers,
                 );
                 exec.result
@@ -1615,5 +1736,167 @@ done
             .borrow()
             .iter()
             .any(|(kind, text)| *kind == ExecutionProgressKind::Tool && text == "git clone"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_sidecar_emits_native_session_id_and_resumes_same_conversation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let reservation_path = temp_dir.path().join("reservation");
+        let open_log = temp_dir.path().join("open-calls.jsonl");
+        let stub_path = temp_dir.path().join("va-resume-stub.sh");
+        let stub_script = format!(
+            r#"#!/bin/sh
+set -eu
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"session/open"'*)
+      printf '%s\n' "$line" >> "{}"
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"va-relay-1","nativeSessionId":"native-devin-42","sessionAddress":{{"agent":"devin","session":"native-devin-42"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","text":"ok"}}}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            open_log.display()
+        );
+        std::fs::write(&stub_path, stub_script).expect("write stub");
+        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+
+        let agent = AgentSpec {
+            id: "sidecar-va".to_string(),
+            client_name: None,
+            lane: LaneSpec::Rpc(Box::new(a4aa::RpcLaneSpec {
+                session_open: Some(a4aa::RpcCallSpec {
+                    method: "session/open".to_string(),
+                    params: json!({ "binding": "devops-worker", "cwd": "{cwd}" }),
+                }),
+                prompt: a4aa::RpcCallSpec {
+                    method: "session/prompt".to_string(),
+                    params: json!({ "sessionId": "{sessionId}", "text": "{prompt}" }),
+                },
+                session_close: Some(a4aa::RpcCallSpec {
+                    method: "session/close".to_string(),
+                    params: json!({ "sessionId": "{sessionId}" }),
+                }),
+                result_text_path: Some("text".to_string()),
+                kill_on_cancel: true,
+                ..Default::default()
+            })),
+            command: CommandSpec {
+                program: stub_path.display().to_string(),
+                args: Vec::new(),
+                cwd: std::env::current_dir().ok(),
+                env: EnvPolicy::Sanitized {
+                    inherit: vec!["PATH".to_string()],
+                    set: BTreeMap::new(),
+                },
+            },
+            max_output_bytes: None,
+        };
+        let document = RegistryDocument {
+            agents: BTreeMap::from([(agent.id.clone(), agent.into())]),
+            profiles: BTreeMap::from([(
+                "devops-worker".to_string(),
+                awp::ProfilePatch {
+                    agent: Some("sidecar-va".to_string()),
+                    ..awp::ProfilePatch::default()
+                },
+            )]),
+            bindings: BTreeMap::new(),
+        };
+        let registry = Rc::new(awp::Registry::from_document(document).expect("registry"));
+        let executor = ProfiledAgentExecutor::new(
+            AgentExecutionSummary {
+                id: "devops-worker".to_string(),
+                display_name: "Sidecar worker".to_string(),
+                description: None,
+                enabled: true,
+                detected: None,
+                transport: Some("rpc".to_string()),
+            },
+            registry,
+            "devops-worker".to_string(),
+            Arc::new(a4aa::NoSecrets),
+        );
+
+        let reservations = Rc::new(Cell::new(0));
+        let progress_events = Rc::new(RefCell::new(Vec::new()));
+        let progress_check = progress_events.clone();
+
+        let (first, second) = LocalSet::new()
+            .run_until(async move {
+                let first_exec = executor.start(
+                    "op-1",
+                    "start work",
+                    None,
+                    None,
+                    None,
+                    None,
+                    fixture_handlers(
+                        reservation_path.clone(),
+                        reservations.clone(),
+                        progress_events.clone(),
+                    ),
+                );
+                let first = first_exec
+                    .result
+                    .await
+                    .expect("first channel")
+                    .expect("first ok");
+
+                let resumed_id = first.session_id.clone().expect("native session id");
+                let second_exec = executor.start(
+                    "op-2",
+                    "continue work",
+                    None,
+                    None,
+                    None,
+                    Some(resumed_id),
+                    fixture_handlers(reservation_path, reservations, progress_events),
+                );
+                let second = second_exec
+                    .result
+                    .await
+                    .expect("second channel")
+                    .expect("second ok");
+                (first, second)
+            })
+            .await;
+
+        assert_eq!(first.session_id.as_deref(), Some("native-devin-42"));
+        assert_eq!(second.session_id.as_deref(), Some("native-devin-42"));
+        assert!(
+            progress_check
+                .borrow()
+                .iter()
+                .any(|(kind, text)| *kind == ExecutionProgressKind::Session
+                    && text == "native-devin-42"),
+            "session progress event must emit the native resumable id"
+        );
+        let calls: Vec<String> = std::fs::read_to_string(&open_log)
+            .expect("open log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[0].contains("\"resume\""));
+        assert!(
+            calls[1].contains("\"resume\":\"native-devin-42\""),
+            "resumed session/open must forward native session id, got: {}",
+            calls[1]
+        );
     }
 }

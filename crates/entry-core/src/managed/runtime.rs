@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -35,11 +36,69 @@ use super::signature;
 use super::transport::ManagedTransport;
 use super::wire::{
     ManagedCapability, ManagedCapabilityKind, ManagedCompletionResponse, ManagedPollControl,
-    ManagedPollRequest, ManagedTaskAssignment, ManagedTaskEvent, ManagedTaskOutcome,
-    ManagedTaskOutcomeState, ManagedWorkspace,
+    ManagedPollRequest, ManagedPollResponse, ManagedTaskAssignment, ManagedTaskEvent,
+    ManagedTaskOutcome, ManagedTaskOutcomeState, ManagedWorkspace,
 };
 
 const PREVIEW_BYTES: usize = 16 * 1024;
+const MAX_RETRY_MS: u64 = 60_000;
+const MAX_SPIN_BASE_MS: u64 = 1_000;
+
+fn exponential_delay(base_ms: u64, streak: u32, max_shift: u32, cap_ms: u64) -> Duration {
+    let shift = streak.saturating_sub(1).min(max_shift);
+    Duration::from_millis(base_ms.saturating_mul(1 << shift).min(cap_ms))
+}
+
+fn retry_delay(base_ms: u64, failures: u32) -> Duration {
+    exponential_delay(base_ms, failures, 4, base_ms.max(MAX_RETRY_MS))
+}
+
+#[derive(PartialEq, Eq)]
+struct PollFingerprint {
+    assignments: Vec<(String, String, u64)>,
+    controls: Vec<(String, String, String, u64)>,
+    permissions: Vec<String>,
+}
+
+impl PollFingerprint {
+    fn from_response(poll: &ManagedPollResponse) -> Option<Self> {
+        if poll.assignments.is_empty()
+            && poll.controls.is_empty()
+            && poll.permission_resolutions.is_empty()
+        {
+            return None;
+        }
+
+        let mut fingerprint = Self {
+            assignments: poll
+                .assignments
+                .iter()
+                .map(|a| (a.task_id.clone(), a.lease_id.clone(), a.lease_seq))
+                .collect(),
+            controls: poll
+                .controls
+                .iter()
+                .map(|c| {
+                    (
+                        c.kind.clone(),
+                        c.task_id.clone(),
+                        c.lease_id.clone(),
+                        c.lease_seq,
+                    )
+                })
+                .collect(),
+            permissions: poll
+                .permission_resolutions
+                .iter()
+                .map(|r| r.permission_id.clone())
+                .collect(),
+        };
+        fingerprint.assignments.sort_unstable();
+        fingerprint.controls.sort_unstable();
+        fingerprint.permissions.sort_unstable();
+        Some(fingerprint)
+    }
+}
 
 /// RFC 3339 UTC timestamp — no external time dependency.
 fn iso8601_utc(secs: u64) -> String {
@@ -718,12 +777,15 @@ fn live_matches(task: &LiveTask, task_id: &str, lease_id: &str, lease_seq: u64) 
 
 /// One journal operation for a cancel control on a non-live task: absent
 /// or foreign-lease records are ignored, known outcomes are preserved.
-/// Returns true when a durable outcome for the exact identity exists.
+/// Returns true when a durable outcome for the exact identity needs upload.
 fn settle_cancelled_record(data_dir: &Path, control: &ManagedPollControl) -> Result<bool> {
     let Some(record) = journal::load_record(data_dir, &control.task_id)? else {
         return Ok(false);
     };
     if record.lease_id != control.lease_id || record.lease_seq != control.lease_seq {
+        return Ok(false);
+    }
+    if record.upload_complete || record.state == "uploaded" {
         return Ok(false);
     }
     if record.outcome.is_some() {
@@ -815,15 +877,17 @@ impl Uploader {
     }
 
     fn notify(&self, task_id: &str) {
-        self.pending.borrow_mut().insert(task_id.to_string());
-        self.wake.notify_one();
+        // A replay of an outcome already pending must not reset its backoff.
+        if self.pending.borrow_mut().insert(task_id.to_string()) {
+            self.wake.notify_one();
+        }
     }
 
     /// One pass over the pending identity set. At most one pass runs at a
     /// time — there is never a second in-flight upload owner for a task.
-    async fn drain_once(&self) {
+    async fn drain_once(&self) -> bool {
         if *self.in_flight.borrow() {
-            return;
+            return false;
         }
         *self.in_flight.borrow_mut() = true;
         // The flag clears on every exit path, including unwind — a dropped
@@ -834,19 +898,13 @@ impl Uploader {
                 *self.0.borrow_mut() = false;
             }
         }
-        let result = {
-            let _guard = Guard(&self.in_flight);
-            self.drain_inner().await
-        };
-        if result.is_err() {
-            // Pending identities are retained; the next wake retries on the
-            // configured schedule — no immediate hot-loop self-notify.
-        }
+        let _guard = Guard(&self.in_flight);
+        self.drain_inner().await
     }
 
     /// Local mark retry for an already-acknowledged outcome — the network
     /// result is known; only durable marking remains.
-    async fn mark_only(&self, id: &str) {
+    async fn mark_only(&self, id: &str) -> bool {
         let data_dir = self.data_dir.clone();
         let tid = id.to_string();
         if let Ok(Ok(())) =
@@ -854,25 +912,29 @@ impl Uploader {
         {
             self.pending.borrow_mut().remove(id);
             self.acked.borrow_mut().remove(id);
+            true
+        } else {
+            false
         }
     }
 
-    async fn drain_inner(&self) -> Result<()> {
+    async fn drain_inner(&self) -> bool {
+        let mut progressed = false;
         let ids: Vec<String> = self.pending.borrow().iter().cloned().collect();
         for id in ids {
             let data_dir = self.data_dir.clone();
             let tid = id.clone();
-            let record = tokio::task::spawn_blocking(move || journal::load_record(&data_dir, &tid))
-                .await
-                .map_err(|e| {
-                    entry_error("managed_io_failed", "The managed local operation failed.")
-                        .caused_by(e)
-                })??;
+            let Ok(Ok(record)) =
+                tokio::task::spawn_blocking(move || journal::load_record(&data_dir, &tid)).await
+            else {
+                // Retain this identity for retry without holding up other outcomes.
+                continue;
+            };
             let Some(record) = record else {
                 self.pending.borrow_mut().remove(&id);
                 continue;
             };
-            if record.state == "uploaded" {
+            if record.upload_complete || record.state == "uploaded" {
                 self.pending.borrow_mut().remove(&id);
                 continue;
             }
@@ -900,7 +962,7 @@ impl Uploader {
             // An already-acknowledged outcome retries only its local mark —
             // never a second network upload of the known result.
             if self.acked.borrow().contains(&id) {
-                self.mark_only(&id).await;
+                progressed |= self.mark_only(&id).await;
                 continue;
             }
             match self.transport.complete(&outcome).await {
@@ -909,6 +971,7 @@ impl Uploader {
                     // lands — a mark failure keeps the id pending and the
                     // next drain marks without re-uploading.
                     self.acked.borrow_mut().insert(id.clone());
+                    progressed = true;
                     self.mark_only(&id).await;
                 }
                 // A malformed/foreign success body is not an ACK: keep the
@@ -917,7 +980,7 @@ impl Uploader {
                 Err(_) => {}
             }
         }
-        Ok(())
+        progressed
     }
 }
 
@@ -1026,7 +1089,7 @@ impl Lane {
         let record = self
             .blocking(move || journal::accept(&data_dir, &for_journal))
             .await?;
-        if record.state == "uploaded" {
+        if record.upload_complete || record.state == "uploaded" {
             return Ok(());
         }
         if let Some(existing) = &record.outcome {
@@ -2924,13 +2987,15 @@ impl ManagedRuntime {
             .await?;
         // Same single uploader, driven to settlement for the test path —
         // the durable outcome survives every failed ACK attempt.
+        let mut failures = 0u32;
         while !self.uploader.pending.borrow().is_empty() {
-            self.uploader.drain_once().await;
+            failures = if self.uploader.drain_once().await {
+                0
+            } else {
+                failures.saturating_add(1)
+            };
             if !self.uploader.pending.borrow().is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    self.config.upload_retry_ms(),
-                ))
-                .await;
+                tokio::time::sleep(retry_delay(self.config.upload_retry_ms(), failures)).await;
             }
         }
         Ok(())
@@ -3017,7 +3082,6 @@ impl ManagedRuntime {
             let task_id = record.task_id.clone();
             lane.blocking(move || journal::record_outcome(&data_dir, &task_id, outcome))
                 .await?;
-            self.uploader.notify(&record.task_id);
         }
         self.uploader.bootstrap()?;
 
@@ -3030,19 +3094,27 @@ impl ManagedRuntime {
                 // One more drain after stop may still land; failures stay
                 // durably pending for the next run — never retried forever.
                 let mut drained_after_stop = false;
+                let mut failures = 0u32;
                 loop {
-                    uploader.drain_once().await;
+                    let progressed = uploader.drain_once().await;
+                    let idle = uploader.pending.borrow().is_empty();
                     if stop.load(Ordering::SeqCst) {
-                        if uploader.pending.borrow().is_empty() || drained_after_stop {
+                        if idle || drained_after_stop {
                             break;
                         }
                         drained_after_stop = true;
                     }
+                    failures = if progressed || idle {
+                        0
+                    } else {
+                        failures.saturating_add(1)
+                    };
                     tokio::select! {
-                        _ = uploader.wake.notified() => {}
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(
-                            uploader.config.upload_retry_ms(),
-                        )) => {}
+                        biased;
+                        _ = uploader.wake.notified() => failures = 0,
+                        _ = tokio::time::sleep(retry_delay(
+                            uploader.config.upload_retry_ms(), failures,
+                        )), if !idle => {}
                     }
                 }
             })
@@ -3052,6 +3124,10 @@ impl ManagedRuntime {
         // polling continues while live work — including permission
         // waiters — drains. A storage failure pauses admission without
         // propagating out of healthy work.
+        let retry_ms = self.config.upload_retry_ms();
+        let mut consecutive_poll_errors = 0u32;
+        let mut consecutive_spin_polls = 0u32;
+        let mut last_poll_fingerprint = None;
         loop {
             // Observe finished lanes — a panicked/aborted task whose record
             // is launched-but-unresolved settles as durable unknown.
@@ -3154,38 +3230,42 @@ impl ManagedRuntime {
                 lease_timeout_ms: 60_000,
                 acknowledged_permission_ids: acks.clone(),
             };
+            let poll_started = Instant::now();
             let poll = match self.transport.poll(&request).await {
-                Ok(poll) => poll,
-                Err(error) => {
-                    if is_revocation(&error) {
-                        // Definitive revocation is not a transient outage:
-                        // admission closes and live execution is explicitly
-                        // cancelled.
-                        self.stop.store(true, Ordering::SeqCst);
-                        for task in live.borrow().values() {
-                            task.cancel.send_replace(true);
-                        }
-                        continue;
+                Ok(poll) if poll.protocol == super::wire::MANAGED_ENDPOINT_PROTOCOL => poll,
+                Err(error) if is_revocation(&error) => {
+                    // Definitive revocation is not a transient outage:
+                    // admission closes and live execution is explicitly cancelled.
+                    self.stop.store(true, Ordering::SeqCst);
+                    for task in live.borrow().values() {
+                        task.cancel.send_replace(true);
                     }
-                    // Transport interruption is not task state: durable work
-                    // keeps running and the loop retries after a bounded
-                    // backoff.
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        self.config.upload_retry_ms(),
-                    ))
-                    .await;
+                    continue;
+                }
+                _ => {
+                    // Neither transport failures nor invalid replies clear ACKs
+                    // or affect live work. Retry only the poll.
+                    consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                    tokio::time::sleep(retry_delay(retry_ms, consecutive_poll_errors)).await;
                     continue;
                 }
             };
-            if poll.protocol != super::wire::MANAGED_ENDPOINT_PROTOCOL {
-                // A foreign/malformed poll response applies no effects and
-                // does not clear the pending ACK batch.
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    self.config.upload_retry_ms(),
-                ))
-                .await;
-                continue;
-            }
+            let elapsed = poll_started.elapsed();
+            consecutive_poll_errors = 0;
+            let fingerprint = PollFingerprint::from_response(&poll);
+            // A replay can spawn a short-lived lane without doing new work.
+            // Compare lease/control identities, not the number of spawned lanes.
+            let spinning = if fingerprint.is_some() {
+                fingerprint == last_poll_fingerprint
+            } else {
+                elapsed < Duration::from_millis(request.wait_ms) / 2
+            };
+            last_poll_fingerprint = fingerprint;
+            consecutive_spin_polls = if spinning {
+                consecutive_spin_polls.saturating_add(1)
+            } else {
+                0
+            };
             // The sent ACK batch clears only on a successful response.
             if !acks.is_empty() {
                 let data_dir = self.data_dir.clone();
@@ -3369,8 +3449,20 @@ impl ManagedRuntime {
                 );
             }
 
-            if let Some(interval_ms) = self.config.mailbox.poll_interval_ms {
-                tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
+            let interval = Duration::from_millis(self.config.mailbox.poll_interval_ms.unwrap_or(0));
+            let delay = if spinning {
+                interval.max(exponential_delay(
+                    retry_ms.min(MAX_SPIN_BASE_MS),
+                    consecutive_spin_polls,
+                    // The sixth doubling reaches the production cap after 32s.
+                    6,
+                    retry_ms.saturating_mul(12).min(MAX_RETRY_MS),
+                ))
+            } else {
+                interval
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
         }
 

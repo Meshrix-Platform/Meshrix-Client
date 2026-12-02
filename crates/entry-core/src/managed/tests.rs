@@ -3,7 +3,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -358,6 +360,126 @@ fn runtime(dir: &std::path::Path, config: &ManagedConfig) -> ManagedRuntime {
 }
 
 /* --------------------------------- tests -------------------------------- */
+
+async fn run_until_server_signal(runtime: ManagedRuntime, signal: oneshot::Receiver<()>) {
+    let stop = runtime.stop_handle();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(runtime.run(), async {
+            let result = signal.await;
+            stop.store(true, Ordering::SeqCst);
+            result.unwrap();
+        })
+        .0
+        .unwrap();
+    })
+    .await
+    .expect("managed runtime did not reach the expected request");
+}
+
+fn assert_retry_gaps(requests: &[Instant], minimum_ms: &[u64]) {
+    for (index, (&minimum, pair)) in minimum_ms.iter().zip(requests.windows(2)).enumerate() {
+        let elapsed = pair[1].duration_since(pair[0]);
+        assert!(
+            elapsed >= Duration::from_millis(minimum),
+            "gap {index}: {elapsed:?} was below {minimum}ms"
+        );
+    }
+    assert!(requests.len() > minimum_ms.len());
+}
+
+#[tokio::test]
+async fn managed_quarantined_replay_backs_off_poll_and_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = assignment(json!({}));
+    quarantine(dir.path(), &task, "unevaluated", vec!["test".to_string()]).unwrap();
+    let replay = poll_body(json!([task]), json!([]), json!([]));
+    let polls = Arc::new(Mutex::new(Vec::new()));
+    let uploads = Arc::new(Mutex::new(Vec::new()));
+    let polls_h = polls.clone();
+    let uploads_h = uploads.clone();
+    let (signal, reached) = oneshot::channel();
+    let signal = Mutex::new(Some(signal));
+    let server = FakeServer::start(Arc::new(move |path: &str, body: &Value| match path {
+        "/api/endpoints/worker/catalog" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/poll" => {
+            let mut polls = polls_h.lock().unwrap();
+            polls.push(Instant::now());
+            if polls.len() == 7 {
+                signal.lock().unwrap().take().unwrap().send(()).unwrap();
+            }
+            (200, replay.clone())
+        }
+        "/api/endpoints/worker/complete" => {
+            let mut uploads = uploads_h.lock().unwrap();
+            uploads.push(Instant::now());
+            match uploads.len() {
+                1 => (409, json!({})),
+                2 => (429, json!({})),
+                3 => (503, json!({})),
+                _ => (200, ack_view(body, "cap.child")),
+            }
+        }
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.commands = vec![command_spec("cat")];
+    run_until_server_signal(runtime(dir.path(), &config), reached).await;
+
+    // The first sighting is not a replay; the next four repeats grow the gap.
+    assert_retry_gaps(&polls.lock().unwrap(), &[0, 20, 40, 80, 160]);
+    let uploads = uploads.lock().unwrap();
+    assert_eq!(
+        uploads.len(),
+        4,
+        "an acknowledged quarantine must not re-upload"
+    );
+    assert_retry_gaps(&uploads, &[20, 40, 80]);
+    assert!(server.hits("/api/endpoints/worker/start").is_empty());
+    let record = load_record(dir.path(), &task.task_id).unwrap().unwrap();
+    assert_eq!(record.state, "quarantined");
+    assert!(record.upload_complete);
+}
+
+#[tokio::test]
+async fn managed_poll_errors_back_off_and_reset_on_valid_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let polls = Arc::new(Mutex::new(Vec::new()));
+    let polls_h = polls.clone();
+    let (signal, reached) = oneshot::channel();
+    let signal = Mutex::new(Some(signal));
+    let server = FakeServer::start(Arc::new(move |path: &str, _: &Value| match path {
+        "/api/endpoints/worker/catalog" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/poll" => {
+            let mut polls = polls_h.lock().unwrap();
+            polls.push(Instant::now());
+            let mut valid = poll_body(json!([]), json!([]), json!([]));
+            match polls.len() {
+                1 | 5 => (429, json!({})),
+                2 => {
+                    valid["protocol"] = json!("foreign");
+                    (200, valid)
+                }
+                3 => (503, json!({})),
+                6 => {
+                    signal.lock().unwrap().take().unwrap().send(()).unwrap();
+                    (200, valid)
+                }
+                _ => (200, valid),
+            }
+        }
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.upload_retry_ms = Some(40);
+    run_until_server_signal(runtime(dir.path(), &config), reached).await;
+
+    let polls = polls.lock().unwrap();
+    assert_retry_gaps(&polls, &[40, 80, 160, 0, 40]);
+    assert!(
+        polls[5] - polls[4] < Duration::from_millis(250),
+        "the first error after recovery must not continue the previous streak"
+    );
+}
 
 #[tokio::test]
 async fn managed_e2e_enroll_poll_start_execute_complete() {

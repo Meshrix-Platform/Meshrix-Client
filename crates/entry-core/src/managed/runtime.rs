@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tokio::time::Instant as TokioInstant;
 
 use crate::agent::execution::{
     AgentDirectory, AgentExecutionSecurity, AgentExecutor, ExecutionHandlers,
@@ -768,6 +770,27 @@ struct ControlSettlement {
     handle: tokio::task::JoinHandle<Result<bool>>,
 }
 
+fn spawn_poll_lane<F>(
+    wake: &Rc<tokio::sync::Notify>,
+    future: F,
+) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + 'static,
+    F::Output: 'static,
+{
+    struct WakeOnDrop(Rc<tokio::sync::Notify>);
+    impl Drop for WakeOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_waiters();
+        }
+    }
+    let wake = WakeOnDrop(wake.clone());
+    tokio::task::spawn_local(async move {
+        let _wake = wake;
+        future.await
+    })
+}
+
 /// A control or resolution belongs to this exact lease only.
 fn live_matches(task: &LiveTask, task_id: &str, lease_id: &str, lease_seq: u64) -> bool {
     task.assignment.task_id == task_id
@@ -1075,6 +1098,7 @@ impl Lane {
         assignment: &ManagedTaskAssignment,
         cancel: &tokio::sync::watch::Sender<bool>,
     ) -> Result<()> {
+        let last_event_sent = Rc::new(Cell::new(TokioInstant::now()));
         let targets = &self.targets;
         check_assignment_identity(&self.config, targets, assignment)?;
         if let Ok(mut guard) = self.control.live_cancels.lock() {
@@ -1111,6 +1135,7 @@ impl Lane {
                     result: Value::Null,
                     error_code: Some("managed_execution_unknown".to_string()),
                 },
+                None,
             )
             .await?;
             return Ok(());
@@ -1146,6 +1171,7 @@ impl Lane {
                         result: Value::Null,
                         error_code: Some("managed_task_quarantined".to_string()),
                     },
+                    None,
                 )
                 .await?;
             }
@@ -1198,6 +1224,7 @@ impl Lane {
                         result: Value::Null,
                         error_code: Some(sig_error.code),
                     },
+                    None,
                 )
                 .await?;
                 return Ok(());
@@ -1216,6 +1243,7 @@ impl Lane {
                         result: Value::Null,
                         error_code: Some("managed_task_cancelled".to_string()),
                     },
+                    None,
                 )
                 .await?;
                 return Ok(());
@@ -1229,23 +1257,39 @@ impl Lane {
             .await
             .map_err(|error| error.with_effect(crate::error::effect_outcome::NOT_ATTEMPTED))?;
 
-        let outcome = match targets.get(&assignment.capability_id) {
-            Some(CapabilityTarget::Command(target)) => {
-                self.run_command(assignment, &target.0, &target.1, cancel)
+        let execution = async {
+            let result = match targets.get(&assignment.capability_id) {
+                Some(CapabilityTarget::Command(target)) => self
+                    .run_command(assignment, &target.0, &target.1, cancel)
                     .await
-            }
-            Some(CapabilityTarget::Agent(spec)) => self.run_agent(assignment, spec, cancel).await,
-            None => unreachable!("capability checked above"),
+                    .map(|outcome| (outcome, None)),
+                Some(CapabilityTarget::Agent(spec)) => {
+                    self.run_agent(assignment, spec, cancel, &last_event_sent)
+                        .await
+                }
+                None => unreachable!("capability checked above"),
+            };
+            let (outcome, progress_lane) = result.unwrap_or_else(|error| {
+                (
+                    ManagedTaskOutcome {
+                        task_id: assignment.task_id.clone(),
+                        lease_id: assignment.lease_id.clone(),
+                        lease_seq: assignment.lease_seq,
+                        state: ManagedTaskOutcomeState::Failed,
+                        result: json!({ "error": error.message }),
+                        error_code: Some(error.code),
+                    },
+                    None,
+                )
+            });
+            self.persist_outcome(assignment, outcome, progress_lane)
+                .await
         };
-        let outcome = outcome.unwrap_or_else(|error| ManagedTaskOutcome {
-            task_id: assignment.task_id.clone(),
-            lease_id: assignment.lease_id.clone(),
-            lease_seq: assignment.lease_seq,
-            state: ManagedTaskOutcomeState::Failed,
-            result: json!({ "error": error.message }),
-            error_code: Some(error.code.clone()),
-        });
-        self.persist_outcome(assignment, outcome).await
+        tokio::pin!(execution);
+        tokio::select! {
+            outcome = &mut execution => outcome,
+            _ = self.heartbeat(assignment, cancel, &last_event_sent) => execution.await,
+        }
     }
 
     /// Durable outcome before upload; the uploader is notified by identity
@@ -1254,6 +1298,7 @@ impl Lane {
         &self,
         assignment: &ManagedTaskAssignment,
         outcome: ManagedTaskOutcome,
+        progress_lane: Option<tokio::task::JoinHandle<()>>,
     ) -> Result<()> {
         // The computed result stays owned in memory: on storage failure
         // only this exact outcome's journal write retries — the effect is
@@ -1284,6 +1329,11 @@ impl Lane {
                     .await;
                 }
             }
+        }
+        // Persist the outcome even if a best-effort progress request is
+        // still in flight. Only the wire completion waits for the lane.
+        if let Some(progress_lane) = progress_lane {
+            let _ = progress_lane.await;
         }
         self.uploader.notify(&assignment.task_id);
         self.control.emit(ManagedRuntimeEvent::TaskFinished {
@@ -1396,9 +1446,10 @@ impl Lane {
         &self,
         assignment: &ManagedTaskAssignment,
         cancel: &tokio::sync::watch::Sender<bool>,
+        last_event_sent: &Cell<TokioInstant>,
     ) {
-        let mut interval =
-            tokio::time::interval(std::time::Duration::from_millis(self.config.heartbeat_ms()));
+        let period = Duration::from_millis(self.config.heartbeat_ms());
+        let mut interval = tokio::time::interval_at(TokioInstant::now() + period, period);
         let mut cancel_rx = cancel.subscribe();
         loop {
             tokio::select! {
@@ -1406,10 +1457,18 @@ impl Lane {
                     if *cancel_rx.borrow() {
                         break;
                     }
+                    let renewed_at = last_event_sent.get();
+                    if TokioInstant::now().saturating_duration_since(renewed_at) < period {
+                        // A real event also renews the lease. Recheck when
+                        // this renewal is due rather than waiting another full tick.
+                        interval.reset_at(renewed_at + period);
+                        continue;
+                    }
                     // An empty batch is the keepalive form — the call still
                     // fences and renews the server-side lease without
                     // spending bounded timeline entries on heartbeats.
                     let _ = self.transport.events(assignment, &[]).await;
+                    interval.reset();
                 }
                 _ = cancel_rx.changed() => break,
             }
@@ -1561,15 +1620,6 @@ impl Lane {
         let drain_err =
             tokio::task::spawn(async move { spool_stream(&mut child_stderr, &stderr_path2).await });
 
-        let heartbeat_lane = self.clone();
-        let heartbeat_assignment = assignment.clone();
-        let heartbeat_cancel = cancel.clone();
-        let heartbeat = tokio::task::spawn_local(async move {
-            heartbeat_lane
-                .heartbeat(&heartbeat_assignment, &heartbeat_cancel)
-                .await;
-        });
-
         let mut cancelled = false;
         let mut termination_failed = false;
         let status = tokio::select! {
@@ -1587,8 +1637,6 @@ impl Lane {
                 }
             }
         };
-        heartbeat.abort();
-        let _ = heartbeat.await;
         let stdin_write = write_input.await.map_err(|e| {
             entry_error(
                 "managed_command_failed",
@@ -1693,7 +1741,8 @@ impl Lane {
         assignment: &ManagedTaskAssignment,
         spec: &ManagedAgentSpec,
         cancel: &tokio::sync::watch::Sender<bool>,
-    ) -> Result<ManagedTaskOutcome> {
+        last_event_sent: &Rc<Cell<TokioInstant>>,
+    ) -> Result<(ManagedTaskOutcome, Option<tokio::task::JoinHandle<()>>)> {
         super::schema::validate_agent_input(&assignment.input)?;
         // A referenced workspace resolves to its real declared path on this
         // device and becomes the turn's working directory — never a virtual
@@ -1730,27 +1779,21 @@ impl Lane {
 
         let mut cancel_rx = cancel.subscribe();
         if *cancel_rx.borrow() {
-            return Ok(ManagedTaskOutcome {
-                task_id: assignment.task_id.clone(),
-                lease_id: assignment.lease_id.clone(),
-                lease_seq: assignment.lease_seq,
-                state: ManagedTaskOutcomeState::Cancelled,
-                result: Value::Null,
-                error_code: Some("managed_task_cancelled".to_string()),
-            });
+            return Ok((
+                ManagedTaskOutcome {
+                    task_id: assignment.task_id.clone(),
+                    lease_id: assignment.lease_id.clone(),
+                    lease_seq: assignment.lease_seq,
+                    state: ManagedTaskOutcomeState::Cancelled,
+                    result: Value::Null,
+                    error_code: Some("managed_task_cancelled".to_string()),
+                },
+                None,
+            ));
         }
 
         let event_seq = Rc::new(Cell::new(0u64));
         let observed_session_id = Rc::new(std::cell::RefCell::new(None::<String>));
-        let heartbeat_lane = self.clone();
-        let heartbeat_assignment = assignment.clone();
-        let heartbeat_cancel = cancel.clone();
-        let heartbeat = tokio::task::spawn_local(async move {
-            heartbeat_lane
-                .heartbeat(&heartbeat_assignment, &heartbeat_cancel)
-                .await;
-        });
-
         let gate_lane = self.clone();
         let transport = self.transport.clone();
         let assignment_c = assignment.clone();
@@ -1758,25 +1801,48 @@ impl Lane {
         let waiters = self.permission_waiters.clone();
         let cancel_lane = cancel.clone();
         let retry_ms = self.config.upload_retry_ms();
-        let (progress_tx, progress_rx) =
-            tokio::sync::watch::channel::<Option<(String, Value)>>(None);
+        let (progress_tx, mut latest_rx) =
+            tokio::sync::watch::channel::<Option<(&'static str, String)>>(None);
+        let progress_tx = Rc::new(progress_tx);
         let progress_lane = {
             let transport = transport.clone();
             let progress_assignment = assignment_c.clone();
             let progress_seq = event_seq.clone();
-            let mut latest_rx = progress_rx;
+            let progress_renewal = last_event_sent.clone();
+            let flush_period = Duration::from_millis(self.config.progress_flush_ms());
             tokio::task::spawn_local(async move {
+                let mut last_projection = None;
+                let mut next_flush = TokioInstant::now();
                 while latest_rx.changed().await.is_ok() {
-                    let projection = latest_rx.borrow_and_update().clone();
-                    let Some((kind, payload)) = projection else {
-                        continue;
-                    };
-                    let _ = transport
-                        .events(
-                            &progress_assignment,
-                            &[task_event(&progress_seq, &kind, payload)],
-                        )
+                    if TokioInstant::now() < next_flush {
+                        // Mark superseded values seen until the pacing window
+                        // ends or the sender closes. Even on close, the watch
+                        // value still contains the last projection to flush.
+                        let _ = tokio::time::timeout_at(next_flush, async {
+                            while latest_rx.changed().await.is_ok() {}
+                        })
                         .await;
+                    }
+                    let projection = latest_rx.borrow_and_update().clone();
+                    if projection == last_projection {
+                        continue;
+                    }
+                    if let Some((kind, text)) = &projection {
+                        next_flush = TokioInstant::now() + flush_period;
+                        let event = task_event(
+                            &progress_seq,
+                            &format!("agent.{kind}"),
+                            json!({ "text": text }),
+                        );
+                        if transport
+                            .events(&progress_assignment, &[event])
+                            .await
+                            .is_ok()
+                        {
+                            progress_renewal.set(TokioInstant::now());
+                        }
+                        last_projection = projection;
+                    }
                 }
             })
         };
@@ -1815,13 +1881,14 @@ impl Lane {
                 // while `Session` emits directly on the transport so the
                 // resumable native session ID is durably recorded before the
                 // prompt runs and can never be coalesced away.
-                let latest_tx = progress_tx.clone();
+                let latest_tx = Rc::downgrade(&progress_tx);
                 let control = self.control.clone();
                 let progress_task_id = assignment_c.task_id.clone();
                 let session_transport = transport.clone();
                 let session_assignment = assignment_c.clone();
                 let session_seq = event_seq.clone();
                 let observed_session = observed_session_id.clone();
+                let session_renewal = last_event_sent.clone();
                 Box::new(move |kind: ExecutionProgressKind, text: String| {
                     let latest_tx = latest_tx.clone();
                     let control = control.clone();
@@ -1830,6 +1897,7 @@ impl Lane {
                     let session_assignment = session_assignment.clone();
                     let session_seq = session_seq.clone();
                     let observed_session = observed_session.clone();
+                    let session_renewal = session_renewal.clone();
                     Box::pin(async move {
                         if kind == ExecutionProgressKind::Session {
                             let trimmed = text.trim().to_string();
@@ -1840,7 +1908,7 @@ impl Lane {
                                     kind: "session".to_string(),
                                     text: trimmed.clone(),
                                 });
-                                let _ = session_transport
+                                if session_transport
                                     .events(
                                         &session_assignment,
                                         &[task_event(
@@ -1849,7 +1917,11 @@ impl Lane {
                                             json!({ "sessionId": trimmed }),
                                         )],
                                     )
-                                    .await;
+                                    .await
+                                    .is_ok()
+                                {
+                                    session_renewal.set(TokioInstant::now());
+                                }
                             }
                             return Ok(());
                         }
@@ -1868,10 +1940,10 @@ impl Lane {
                         // Bounded/coalesced: superseded projections may be
                         // dropped; the durable final text/outcome is never
                         // carried by the event timeline.
-                        let _ = latest_tx.send(Some((
-                            format!("agent.{kind}"),
-                            json!({ "text": text_prefix(&text, 4096) }),
-                        )));
+                        if let Some(latest_tx) = latest_tx.upgrade() {
+                            let _ =
+                                latest_tx.send(Some((kind, text_prefix(&text, 4096).to_string())));
+                        }
                         Ok(())
                     })
                 })
@@ -1946,10 +2018,9 @@ impl Lane {
                 )))
             }
         };
-        heartbeat.abort();
-        let _ = heartbeat.await;
-        progress_lane.abort();
-        let _ = progress_lane.await;
+        // The runtime owns the only strong sender, so a retained callback
+        // cannot keep the progress lane waiting after the prompt has finished.
+        drop(progress_tx);
         // A `cancelled` stop reason only counts with provider cleanup
         // evidence; a local cancel racing a completed result preserves the
         // completed result; a failed turn under local cancel is unknown,
@@ -2012,19 +2083,26 @@ impl Lane {
                 obj.insert("sessionId".to_string(), Value::String(sid));
             }
         }
-        Ok(ManagedTaskOutcome {
-            task_id: assignment.task_id.clone(),
-            lease_id: assignment.lease_id.clone(),
-            lease_seq: assignment.lease_seq,
-            state,
-            result: outcome_result,
-            error_code: match state {
-                ManagedTaskOutcomeState::Cancelled => Some("managed_task_cancelled".to_string()),
-                ManagedTaskOutcomeState::Failed => execution_error,
-                ManagedTaskOutcomeState::Unknown => Some("managed_execution_unknown".to_string()),
-                _ => None,
+        Ok((
+            ManagedTaskOutcome {
+                task_id: assignment.task_id.clone(),
+                lease_id: assignment.lease_id.clone(),
+                lease_seq: assignment.lease_seq,
+                state,
+                result: outcome_result,
+                error_code: match state {
+                    ManagedTaskOutcomeState::Cancelled => {
+                        Some("managed_task_cancelled".to_string())
+                    }
+                    ManagedTaskOutcomeState::Failed => execution_error,
+                    ManagedTaskOutcomeState::Unknown => {
+                        Some("managed_execution_unknown".to_string())
+                    }
+                    _ => None,
+                },
             },
-        })
+            Some(progress_lane),
+        ))
     }
 }
 
@@ -3157,7 +3235,13 @@ impl ManagedRuntime {
         // propagating out of healthy work.
         let mut consecutive_poll_errors = 0u32;
         let mut consecutive_spin_polls = 0u32;
+        let mut consecutive_idle_polls = 0u32;
         let mut last_poll_fingerprint = None;
+        let settled = Rc::new(tokio::sync::Notify::new());
+        let (idle_base_ms, idle_cap_ms) = self.config.idle_poll_intervals_ms();
+        let control_interval = Duration::from_millis(self.config.mailbox.poll_interval_ms());
+        let explicit_interval =
+            Duration::from_millis(self.config.mailbox.poll_interval_ms.unwrap_or(0));
         loop {
             // Observe finished lanes — a panicked/aborted task whose record
             // is launched-but-unresolved settles as durable unknown.
@@ -3183,7 +3267,7 @@ impl ManagedRuntime {
                 let task_lane = lane.clone();
                 let assignment = task.assignment.clone();
                 let owner = self.owner.clone();
-                task.handle = tokio::task::spawn_local(async move {
+                task.handle = spawn_poll_lane(&settled, async move {
                     let _owner = owner;
                     task_lane.reconcile_failure(&assignment, &failure).await
                 });
@@ -3206,13 +3290,8 @@ impl ManagedRuntime {
                     Ok(Ok(true)) => self.uploader.notify(&settlement.control.task_id),
                     Ok(Ok(false)) => {}
                     Ok(Err(_)) | Err(_) => {
-                        let task_lane = lane.clone();
-                        let control = settlement.control.clone();
-                        let owner = self.owner.clone();
-                        settlement.handle = tokio::task::spawn_local(async move {
-                            let _owner = owner;
-                            task_lane.settle_cancelled_control(&control).await
-                        });
+                        settlement.handle =
+                            self.spawn_control_settlement(&lane, &settlement.control, &settled);
                         settling.insert(key, settlement);
                     }
                 }
@@ -3256,8 +3335,12 @@ impl ManagedRuntime {
             }
             let request = ManagedPollRequest {
                 batch_size,
-                wait_ms: self.config.poll_wait_ms(),
-                lease_timeout_ms: 60_000,
+                wait_ms: if batch_size == 0 {
+                    0
+                } else {
+                    self.config.poll_wait_ms()
+                },
+                lease_timeout_ms: self.config.lease_timeout_ms(),
                 acknowledged_permission_ids: acks.clone(),
             };
             let poll_started = Instant::now();
@@ -3276,6 +3359,7 @@ impl ManagedRuntime {
                     // Neither transport failures nor invalid replies clear ACKs
                     // or affect live work. Retry only the poll.
                     consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                    consecutive_idle_polls = 0;
                     tokio::time::sleep(retry_delay(retry_ms, consecutive_poll_errors)).await;
                     continue;
                 }
@@ -3283,6 +3367,7 @@ impl ManagedRuntime {
             let elapsed = poll_started.elapsed();
             consecutive_poll_errors = 0;
             let fingerprint = PollFingerprint::from_response(&poll);
+            let empty = fingerprint.is_none();
             // A replay can spawn a short-lived lane without doing new work.
             // Compare lease/control identities, not the number of spawned lanes.
             let spinning = if fingerprint.is_some() {
@@ -3427,7 +3512,7 @@ impl ManagedRuntime {
                         if let std::collections::hash_map::Entry::Vacant(entry) =
                             settling.entry(key)
                         {
-                            let handle = self.spawn_control_settlement(&lane, control);
+                            let handle = self.spawn_control_settlement(&lane, control, &settled);
                             entry.insert(ControlSettlement {
                                 control: control.clone(),
                                 handle,
@@ -3462,7 +3547,7 @@ impl ManagedRuntime {
                 let task_id = assignment.task_id.clone();
                 let lane_cancel = cancel.clone();
                 let owner = self.owner.clone();
-                let handle = tokio::task::spawn_local(async move {
+                let handle = spawn_poll_lane(&settled, async move {
                     let _owner = owner;
                     task_lane
                         .execute_assignment(&task_assignment, &lane_cancel)
@@ -3479,19 +3564,53 @@ impl ManagedRuntime {
                 );
             }
 
-            let interval = Duration::from_millis(self.config.mailbox.poll_interval_ms.unwrap_or(0));
-            let delay = if spinning {
-                interval.max(exponential_delay(
+            let live_count = live.borrow().len();
+            let idle = empty && acks.is_empty() && live_count == 0 && settling.is_empty();
+            consecutive_idle_polls = if idle && batch_size > 0 {
+                consecutive_idle_polls.saturating_add(1)
+            } else {
+                0
+            };
+            let mut delay = if batch_size == 0 {
+                control_interval
+            } else if consecutive_idle_polls > 0 {
+                // This is a quiet gap after the response, independent of how
+                // much time the server spent holding the long poll.
+                exponential_delay(idle_base_ms, consecutive_idle_polls, 63, idle_cap_ms)
+            } else if empty && request.wait_ms == 0 {
+                // Explicit short polling must not loop unpaced with live work.
+                Duration::from_millis(idle_base_ms)
+            } else {
+                explicit_interval
+            };
+            if spinning {
+                delay = delay.max(exponential_delay(
                     retry_ms.min(MAX_SPIN_BASE_MS),
                     consecutive_spin_polls,
                     // The sixth doubling reaches the production cap after 32s.
                     6,
                     retry_ms.saturating_mul(12).min(MAX_RETRY_MS),
-                ))
+                ));
+            }
+            if delay.is_zero() {
+                continue;
+            }
+            if live_count == 0 && settling.is_empty() {
+                sleep_until_stop(&self.stop, delay).await;
+            } else if batch_size == 0 || (!spinning && live_count >= capacity) {
+                // A slot may have finished during the poll itself. Otherwise
+                // wait for either the next control check or task settlement.
+                if !live.borrow().values().any(|task| task.handle.is_finished())
+                    && !settling
+                        .values()
+                        .any(|control| control.handle.is_finished())
+                {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = settled.notified() => {}
+                    }
+                }
             } else {
-                interval
-            };
-            if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
         }
@@ -3513,11 +3632,12 @@ impl ManagedRuntime {
         &self,
         lane: &Lane,
         control: &ManagedPollControl,
+        settled: &Rc<tokio::sync::Notify>,
     ) -> tokio::task::JoinHandle<Result<bool>> {
         let task_lane = lane.clone();
         let control = control.clone();
         let owner = self.owner.clone();
-        tokio::task::spawn_local(async move {
+        spawn_poll_lane(settled, async move {
             let _owner = owner;
             task_lane.settle_cancelled_control(&control).await
         })

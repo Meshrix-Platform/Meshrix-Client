@@ -23,7 +23,12 @@ pub const MANAGED_CREDENTIAL_REF_PREFIX: &str = "meshrix.managed-endpoint.creden
 pub(super) const DEFAULT_HOSTED_SERVER_ORIGIN: &str = "https://device.meshrix.io";
 pub const DEFAULT_MAILBOX_CAPACITY: usize = 64;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 30_000;
+pub const DEFAULT_MAX_IDLE_POLL_INTERVAL_MS: u64 = 60_000;
 pub const MIN_POLL_INTERVAL_MS: u64 = 1_000;
+pub const DEFAULT_HEARTBEAT_MS: u64 = 45_000;
+pub const DEFAULT_LEASE_TIMEOUT_MS: u64 = 120_000;
+pub const DEFAULT_PROGRESS_FLUSH_MS: u64 = 2_000;
+const MAX_POLL_INTERVAL_MS: u64 = 3_600_000;
 
 fn default_true() -> bool {
     true
@@ -87,6 +92,9 @@ pub struct MailboxSettings {
     pub max_retained_tasks: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_interval_ms: Option<u64>,
+    /// Upper bound on the quiet gap after consecutive empty idle polls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_idle_poll_interval_ms: Option<u64>,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub quarantine_suspicious: bool,
 }
@@ -104,6 +112,7 @@ impl Default for MailboxSettings {
         Self {
             max_retained_tasks: DEFAULT_MAILBOX_CAPACITY,
             poll_interval_ms: None,
+            max_idle_poll_interval_ms: None,
             quarantine_suspicious: true,
         }
     }
@@ -113,11 +122,17 @@ impl MailboxSettings {
     pub fn is_default(&self) -> bool {
         self.max_retained_tasks == DEFAULT_MAILBOX_CAPACITY
             && self.poll_interval_ms.is_none()
+            && self.max_idle_poll_interval_ms.is_none()
             && self.quarantine_suspicious
     }
 
     pub fn poll_interval_ms(&self) -> u64 {
         self.poll_interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS)
+    }
+
+    pub fn max_idle_poll_interval_ms(&self) -> u64 {
+        self.max_idle_poll_interval_ms
+            .unwrap_or_else(|| DEFAULT_MAX_IDLE_POLL_INTERVAL_MS.max(self.poll_interval_ms()))
     }
 }
 
@@ -263,6 +278,12 @@ pub struct ManagedConfig {
     /// Lease heartbeat interval in milliseconds.
     #[serde(default)]
     pub heartbeat_ms: Option<u64>,
+    /// Lease duration requested from the server in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_timeout_ms: Option<u64>,
+    /// Minimum interval between best-effort streaming progress sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_flush_ms: Option<u64>,
     /// Pending-outcome upload retry interval in milliseconds.
     #[serde(default)]
     pub upload_retry_ms: Option<u64>,
@@ -291,6 +312,8 @@ impl Default for ManagedConfig {
             concurrency: None,
             poll_wait_ms: None,
             heartbeat_ms: None,
+            lease_timeout_ms: None,
+            progress_flush_ms: None,
             upload_retry_ms: None,
             security: ManagedSecuritySettings::default(),
             mailbox: MailboxSettings::default(),
@@ -327,7 +350,45 @@ impl ManagedConfig {
     }
 
     pub fn heartbeat_ms(&self) -> u64 {
-        self.heartbeat_ms.unwrap_or(15_000)
+        self.heartbeat_ms.unwrap_or_else(|| {
+            let lease_timeout = self.lease_timeout_ms();
+            if lease_timeout < DEFAULT_LEASE_TIMEOUT_MS {
+                DEFAULT_HEARTBEAT_MS.min((lease_timeout / 3).max(1_000))
+            } else {
+                DEFAULT_HEARTBEAT_MS
+            }
+        })
+    }
+
+    pub fn lease_timeout_ms(&self) -> u64 {
+        self.lease_timeout_ms.unwrap_or(DEFAULT_LEASE_TIMEOUT_MS)
+    }
+
+    pub fn progress_flush_ms(&self) -> u64 {
+        self.progress_flush_ms.unwrap_or(DEFAULT_PROGRESS_FLUSH_MS)
+    }
+
+    pub(super) fn idle_poll_intervals_ms(&self) -> (u64, u64) {
+        // A pinned interval or short server wait also keeps the client-side
+        // idle gaps short unless the operator explicitly raises their cap.
+        let pinned = self
+            .mailbox
+            .poll_interval_ms
+            .or(self.poll_wait_ms.map(|wait| {
+                if wait == 0 {
+                    MIN_POLL_INTERVAL_MS
+                } else {
+                    wait
+                }
+            }));
+        let base = pinned.unwrap_or_else(|| self.mailbox.poll_interval_ms() / 2);
+        let cap = self.mailbox.max_idle_poll_interval_ms();
+        let cap = if pinned.is_some() && self.mailbox.max_idle_poll_interval_ms.is_none() {
+            cap.min(base.saturating_mul(2))
+        } else {
+            cap
+        };
+        (base.min(cap), cap)
     }
 
     pub fn upload_retry_ms(&self) -> u64 {
@@ -534,8 +595,14 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
     if !(1..=8).contains(&config.concurrency()) {
         return Err(invalid("concurrency must be within 1..=8"));
     }
-    if config.poll_wait_ms() == 0 || config.poll_wait_ms() > 60_000 {
-        return Err(invalid("pollWaitMs must be within 1..=60000"));
+    if config.poll_wait_ms() > 60_000 {
+        return Err(invalid("pollWaitMs must be within 0..=60000"));
+    }
+    if !(5_000..=300_000).contains(&config.lease_timeout_ms()) {
+        return Err(invalid("leaseTimeoutMs must be within 5000..=300000"));
+    }
+    if config.progress_flush_ms() > 60_000 {
+        return Err(invalid("progressFlushMs must be within 0..=60000"));
     }
     if config.heartbeat_ms() == 0 || config.upload_retry_ms() == 0 {
         return Err(invalid("heartbeat/retry intervals must be positive"));
@@ -544,11 +611,22 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
         return Err(invalid("mailbox maxRetainedTasks must be within 1..=4096"));
     }
     if let Some(interval) = config.mailbox.poll_interval_ms {
-        if !(MIN_POLL_INTERVAL_MS..=3_600_000).contains(&interval) {
+        if !(MIN_POLL_INTERVAL_MS..=MAX_POLL_INTERVAL_MS).contains(&interval) {
             return Err(invalid(
                 "mailbox pollIntervalMs must be within 1000..=3600000",
             ));
         }
+    }
+    if config
+        .mailbox
+        .max_idle_poll_interval_ms
+        .is_some_and(|interval| {
+            !(config.mailbox.poll_interval_ms()..=MAX_POLL_INTERVAL_MS).contains(&interval)
+        })
+    {
+        return Err(invalid(
+            "mailbox maxIdlePollIntervalMs must be between pollIntervalMs and 3600000",
+        ));
     }
     if config
         .security

@@ -151,6 +151,8 @@ fn config_at(_dir: &std::path::Path, origin: &str) -> ManagedConfig {
         concurrency: Some(2),
         poll_wait_ms: Some(15),
         heartbeat_ms: Some(25),
+        lease_timeout_ms: None,
+        progress_flush_ms: None,
         upload_retry_ms: Some(20),
         security: super::config::ManagedSecuritySettings {
             allow_unsigned_without_policy: true,
@@ -482,6 +484,113 @@ async fn managed_poll_errors_back_off_and_reset_on_valid_response() {
 }
 
 #[tokio::test]
+async fn managed_idle_polls_back_off_after_the_server_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let quiet_gaps = Arc::new(Mutex::new(Vec::new()));
+    let quiet_gaps_h = quiet_gaps.clone();
+    let last_reply = Mutex::new(None::<Instant>);
+    let (done, reached) = oneshot::channel();
+    let done = Mutex::new(Some(done));
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/catalog" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/poll" => {
+            let mut last_reply = last_reply.lock().unwrap();
+            if let Some(previous) = *last_reply {
+                let mut gaps = quiet_gaps_h.lock().unwrap();
+                gaps.push(previous.elapsed());
+                if gaps.len() == 3 {
+                    done.lock().unwrap().take().unwrap().send(()).unwrap();
+                }
+            }
+            let wait = Duration::from_millis(body["waitMs"].as_u64().unwrap());
+            std::thread::sleep(wait);
+            *last_reply = Some(Instant::now());
+            (200, poll_body(json!([]), json!([]), json!([])))
+        }
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.poll_wait_ms = Some(20);
+    run_until_server_signal(runtime(dir.path(), &config), reached).await;
+    for (actual, minimum) in quiet_gaps.lock().unwrap().iter().zip([20, 40, 40]) {
+        assert!(
+            *actual >= Duration::from_millis(minimum),
+            "quiet gap: {actual:?}"
+        );
+        assert!(
+            *actual < Duration::from_millis(500),
+            "quiet gap: {actual:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn managed_control_only_poll_has_no_server_wait_and_wakes_on_slot_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = assignment(json!({}));
+    let hooks = super::test_hooks::install(dir.path(), &task.task_id);
+    let (spawned, release) = hooks.gate_spawn();
+    let (control, control_seen) = oneshot::channel();
+    let control = Mutex::new(Some(control));
+    let (refilled, refill_seen) = oneshot::channel();
+    let refilled = Mutex::new(Some(refilled));
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/catalog" => (200, json!({"ok": true})),
+        "/api/endpoints/worker/poll" => {
+            let assignments = if first.swap(false, Ordering::SeqCst) {
+                json!([task])
+            } else {
+                if body["batchSize"] == 0 {
+                    if let Some(signal) = control.lock().unwrap().take() {
+                        signal.send(()).unwrap();
+                    }
+                } else if let Some(signal) = refilled.lock().unwrap().take() {
+                    signal.send(()).unwrap();
+                }
+                json!([])
+            };
+            (200, poll_body(assignments, json!([]), json!([])))
+        }
+        "/api/endpoints/worker/start" => (200, start_ok(&task.task_id)),
+        "/api/endpoints/worker/complete" => (200, ack_view(body, "cap.child")),
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.commands = vec![command_spec("cat")];
+    config.concurrency = Some(1);
+    config.heartbeat_ms = None;
+    config.lease_timeout_ms = Some(90_000);
+    let runtime = runtime(dir.path(), &config);
+    let stop = runtime.stop_handle();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(runtime.run(), async {
+            spawned.await.unwrap();
+            control_seen.await.unwrap();
+            // Let the fast control reply put the poll loop into its 30s
+            // wait, with the command still holding the sole slot.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(server.hits("/api/endpoints/worker/poll").len(), 2);
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), refill_seen)
+                .await
+                .expect("slot release did not wake the poll loop")
+                .unwrap();
+            stop.store(true, Ordering::SeqCst);
+        });
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+    let polls = server.hits("/api/endpoints/worker/poll");
+    for (body, (batch, wait)) in polls.iter().take(3).zip([(1, 15), (0, 0), (1, 15)]) {
+        assert_eq!(body["batchSize"], batch);
+        assert_eq!(body["waitMs"], wait);
+        assert_eq!(body["leaseTimeoutMs"], 90_000);
+    }
+}
+
+#[tokio::test]
 async fn managed_startup_catalog_retries_transient_outage_with_backoff() {
     let dir = tempfile::tempdir().unwrap();
     let catalogs = Arc::new(Mutex::new(Vec::new()));
@@ -538,7 +647,10 @@ async fn managed_startup_catalog_exits_promptly_on_stop_during_backoff() {
     })
     .await
     .expect("startup backoff must honor stop promptly");
-    assert!(res.is_ok(), "graceful stop during startup retry must return Ok: {res:?}");
+    assert!(
+        res.is_ok(),
+        "graceful stop during startup retry must return Ok: {res:?}"
+    );
     assert!(stop_at.lock().unwrap().unwrap().elapsed() < Duration::from_secs(1));
 }
 
@@ -1142,6 +1254,236 @@ impl AgentDirectory for FakeDirectory {
         } else {
             None
         }
+    }
+}
+
+type ProgressProgram = Box<
+    dyn Fn(
+        ExecutionHandlers,
+    ) -> futures_util::future::LocalBoxFuture<'static, crate::error::Result<()>>,
+>;
+
+struct ProgressAgent(ProgressProgram);
+
+impl AgentExecutor for ProgressAgent {
+    fn summary(&self) -> crate::agent::execution::AgentExecutionSummary {
+        crate::agent::execution::AgentExecutionSummary {
+            id: "profile.fake".to_string(),
+            display_name: "Progress fixture".to_string(),
+            description: None,
+            enabled: true,
+            detected: None,
+            transport: None,
+        }
+    }
+
+    fn start(
+        &self,
+        _operation_id: &str,
+        _prompt: &str,
+        _model: Option<String>,
+        _effort: Option<String>,
+        _cwd: Option<PathBuf>,
+        _resume: Option<String>,
+        handlers: ExecutionHandlers,
+    ) -> Execution {
+        let program = (self.0)(handlers);
+        let (tx, rx) = oneshot::channel();
+        tokio::task::spawn_local(async move {
+            let result = program.await.map(|()| ExecutionResult {
+                text: "finished".to_string(),
+                stop_reason: "end_turn".to_string(),
+                cleanup_complete: true,
+                session_id: None,
+            });
+            let _ = tx.send(result);
+        });
+        Execution {
+            cancel: Rc::new(|| Box::pin(async {})),
+            result: rx,
+        }
+    }
+}
+
+fn progress_agent_runtime(
+    dir: &std::path::Path,
+    config: &mut ManagedConfig,
+    program: ProgressProgram,
+) -> (ManagedRuntime, ManagedTaskAssignment) {
+    let mut task = assignment(json!({"prompt": "fixture"}));
+    task.capability_id = "cap.agent".to_string();
+    config.agent_profiles = vec![ManagedAgentSpec {
+        capability_id: task.capability_id.clone(),
+        profile_id: "profile.fake".to_string(),
+        label: "Progress fixture".to_string(),
+        revision: 1,
+        enabled: true,
+    }];
+    let runtime = runtime(dir, config).with_agent_directory(Rc::new(FakeDirectory {
+        executor: Rc::new(ProgressAgent(program)),
+    }));
+    (runtime, task)
+}
+
+fn event_ok(body: &Value) -> (u16, Value) {
+    let events = body["events"].as_array().unwrap();
+    (
+        200,
+        json!({
+            "taskId": body["taskId"],
+            "accepted": events.len(),
+            "lastSeq": events.last().map(|event| &event["seq"]).cloned().unwrap_or(json!(0)),
+        }),
+    )
+}
+
+#[tokio::test]
+async fn managed_progress_coalesces_and_flushes_final_projection_without_pacing_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let initial = Arc::new(tokio::sync::Notify::new());
+    let initial_h = initial.clone();
+    let (final_seen, final_event) = oneshot::channel();
+    let final_seen = Mutex::new(Some(final_seen));
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let release_h = release.clone();
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/event" => {
+            match body["events"][0]["payload"]["text"].as_str() {
+                Some("chunk 0") => initial_h.notify_one(),
+                Some("chunk 19") => {
+                    final_seen.lock().unwrap().take().unwrap().send(()).unwrap();
+                    let _reply = release_h
+                        .1
+                        .wait_while(release_h.0.lock().unwrap(), |ready| !*ready)
+                        .unwrap();
+                }
+                _ => {}
+            }
+            event_ok(body)
+        }
+        "/api/endpoints/worker/complete" => (200, ack_view(body, "cap.agent")),
+        _ => (404, json!({})),
+    }));
+    let release = ReleaseFixtureReply(release);
+    let mut config = config_at(dir.path(), &server.origin);
+    config.heartbeat_ms = None;
+    let (runtime, task) = progress_agent_runtime(
+        dir.path(),
+        &mut config,
+        Box::new(move |handlers| {
+            let initial = initial.clone();
+            Box::pin(async move {
+                (handlers.before_prompt)().await?;
+                for index in 0..20 {
+                    (handlers.on_progress)(
+                        ExecutionProgressKind::Message,
+                        format!("chunk {index}"),
+                    )
+                    .await?;
+                    if index == 0 {
+                        // Observe the leading request before producing the rest.
+                        initial.notified().await;
+                    } else if index < 19 {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+                Ok(())
+            })
+        }),
+    );
+
+    tokio::time::timeout(Duration::from_millis(1_750), async {
+        let (result, ()) = tokio::join!(runtime.execute_assignment(&task), async {
+            final_event.await.unwrap();
+            // A withheld progress reply must not put the known result
+            // at risk, nor let its completion overtake the last event.
+            loop {
+                if load_record(dir.path(), &task.task_id)
+                    .unwrap()
+                    .is_some_and(|record| record.outcome.is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(server.hits("/api/endpoints/worker/complete").is_empty());
+            drop(release);
+        });
+        result.unwrap();
+    })
+    .await
+    .expect("progress pacing must not delay task completion");
+    let events = server.hits("/api/endpoints/worker/event");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["events"][0]["payload"]["text"], "chunk 0");
+    assert_eq!(events[1]["events"][0]["payload"]["text"], "chunk 19");
+    assert_eq!(server.hits("/api/endpoints/worker/complete").len(), 1);
+}
+
+#[tokio::test]
+async fn managed_active_events_replace_heartbeats_and_deduplicate_identical_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FakeServer::start(Arc::new(move |path, body| match path {
+        "/api/endpoints/worker/start" => (200, start_ok(body["taskId"].as_str().unwrap())),
+        "/api/endpoints/worker/event" => event_ok(body),
+        "/api/endpoints/worker/complete" => (200, ack_view(body, "cap.agent")),
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.heartbeat_ms = Some(300);
+    config.progress_flush_ms = Some(0);
+    let (runtime, task) = progress_agent_runtime(
+        dir.path(),
+        &mut config,
+        Box::new(|handlers| {
+            Box::pin(async move {
+                (handlers.on_progress)(
+                    ExecutionProgressKind::Session,
+                    "fixture-session".to_string(),
+                )
+                .await?;
+                (handlers.before_prompt)().await?;
+                for index in 0..7 {
+                    let text = format!("chunk {index}");
+                    (handlers.on_progress)(ExecutionProgressKind::Message, text.clone()).await?;
+                    tokio::time::sleep(Duration::from_millis(65)).await;
+                    (handlers.on_progress)(ExecutionProgressKind::Message, text).await?;
+                    tokio::time::sleep(Duration::from_millis(65)).await;
+                }
+                Ok(())
+            })
+        }),
+    );
+    tokio::time::timeout(Duration::from_secs(5), runtime.execute_assignment(&task))
+        .await
+        .unwrap()
+        .unwrap();
+    let requests = server.requests.lock().unwrap();
+    let paths: Vec<_> = requests.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        &paths[..3],
+        [
+            "/api/endpoints/worker/start",
+            "/api/endpoints/worker/event",
+            "/api/endpoints/worker/start",
+        ],
+        "the session event must precede the before-prompt gate"
+    );
+    let events: Vec<_> = requests
+        .iter()
+        .filter(|(path, _)| path == "/api/endpoints/worker/event")
+        .map(|(_, body)| body["events"].as_array().unwrap())
+        .collect();
+    assert!(
+        events.iter().all(|batch| batch.len() == 1),
+        "unexpected empty heartbeat"
+    );
+    assert_eq!(events.len(), 8);
+    assert_eq!(events[0][0]["kind"], "agent.session");
+    assert_eq!(events[0][0]["payload"]["sessionId"], "fixture-session");
+    for (index, batch) in events.iter().skip(1).enumerate() {
+        assert_eq!(batch[0]["payload"]["text"], format!("chunk {index}"));
     }
 }
 
@@ -2201,6 +2543,7 @@ async fn managed_revocation_cancels_live_work_and_preserves_journal() {
 async fn managed_pending_ack_read_failure_pauses_admission_preserving_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config_at(dir.path(), "");
+    config.mailbox.poll_interval_ms = Some(1_000);
     config.commands = vec![command_spec("cat")];
     let journal_dir = managed_dir(dir.path()).join("journal");
     std::fs::create_dir_all(&journal_dir).unwrap();
@@ -5444,6 +5787,7 @@ fn mailbox_config_defaults_and_validation_bounds_are_local() {
         mailbox.poll_interval_ms(),
         super::config::DEFAULT_POLL_INTERVAL_MS
     );
+    assert_eq!(mailbox.max_idle_poll_interval_ms(), 60_000);
     assert!(mailbox.quarantine_suspicious);
 
     let mut config = ManagedConfig::default();
@@ -5460,6 +5804,51 @@ fn mailbox_config_defaults_and_validation_bounds_are_local() {
     );
     config.mailbox.poll_interval_ms = Some(1_000);
     super::config::validate_config(&config).unwrap();
+    assert_eq!(config.idle_poll_intervals_ms(), (1_000, 2_000));
+    config.mailbox.max_idle_poll_interval_ms = Some(999);
+    assert!(super::config::validate_config(&config).is_err());
+    config.mailbox.max_idle_poll_interval_ms = Some(3_000);
+    super::config::validate_config(&config).unwrap();
+    assert_eq!(config.idle_poll_intervals_ms(), (1_000, 3_000));
+}
+
+#[test]
+fn managed_timing_settings_accept_zero_wait_and_clamp_short_leases() {
+    let mut config = ManagedConfig::default();
+    assert_eq!(config.idle_poll_intervals_ms(), (15_000, 60_000));
+    assert_eq!(config.lease_timeout_ms(), 120_000);
+    assert_eq!(config.heartbeat_ms(), 45_000);
+    assert_eq!(config.progress_flush_ms(), 2_000);
+    let defaults = serde_json::to_value(&config).unwrap();
+    assert!(defaults.get("leaseTimeoutMs").is_none());
+    assert!(defaults.get("progressFlushMs").is_none());
+    assert!(defaults.get("mailbox").is_none());
+
+    config.poll_wait_ms = Some(0);
+    config.progress_flush_ms = Some(0);
+    config.lease_timeout_ms = Some(5_000);
+    super::config::validate_config(&config).unwrap();
+    assert_eq!(config.poll_wait_ms(), 0);
+    assert_eq!(config.progress_flush_ms(), 0);
+    assert_eq!(config.heartbeat_ms(), 1_666);
+    config.heartbeat_ms = Some(1_500);
+    assert_eq!(config.heartbeat_ms(), 1_500);
+    let settings = serde_json::to_value(&config).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ManagedConfig>(settings).unwrap(),
+        config,
+    );
+    for (field, value) in [
+        ("pollWaitMs", 60_001),
+        ("leaseTimeoutMs", 4_999),
+        ("leaseTimeoutMs", 300_001),
+        ("progressFlushMs", 60_001),
+    ] {
+        let mut invalid = defaults.clone();
+        invalid[field] = json!(value);
+        let invalid = serde_json::from_value::<ManagedConfig>(invalid).unwrap();
+        assert!(super::config::validate_config(&invalid).is_err(), "{field}");
+    }
 }
 
 #[tokio::test]

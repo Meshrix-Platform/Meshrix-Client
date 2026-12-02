@@ -2042,6 +2042,16 @@ fn is_transient(error: &EntryError) -> bool {
     )
 }
 
+async fn sleep_until_stop(stop: &AtomicBool, delay: Duration) {
+    let deadline = Instant::now() + delay;
+    while !stop.load(Ordering::SeqCst) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
+    }
+}
+
 pub(super) fn validate_permission_reply(
     permission: &super::wire::ManagedPermissionRecord,
     assignment: &ManagedTaskAssignment,
@@ -3034,12 +3044,33 @@ impl ManagedRuntime {
     }
 
     async fn run_inner(&self) -> Result<()> {
-        self.transport
-            .publish_catalog(
-                &published_capabilities(&self.config),
-                &published_workspaces(&self.config),
-            )
-            .await?;
+        let retry_ms = self.config.upload_retry_ms();
+        let capabilities = published_capabilities(&self.config);
+        let workspaces = published_workspaces(&self.config);
+        let mut catalog_errors = 0u32;
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            match self
+                .transport
+                .publish_catalog(&capabilities, &workspaces)
+                .await
+            {
+                Ok(_) => break,
+                Err(error) if is_transient(&error) => {
+                    catalog_errors = catalog_errors.saturating_add(1);
+                    tracing::warn!(
+                        code = %error.code,
+                        attempt = catalog_errors,
+                        message = %error.message,
+                        "managed catalog publish transiently unavailable; retrying with backoff"
+                    );
+                    sleep_until_stop(&self.stop, retry_delay(retry_ms, catalog_errors)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
 
         if let Err(error) = self.sync_signature_policy().await {
             if is_revocation(&error) {
@@ -3124,7 +3155,6 @@ impl ManagedRuntime {
         // polling continues while live work — including permission
         // waiters — drains. A storage failure pauses admission without
         // propagating out of healthy work.
-        let retry_ms = self.config.upload_retry_ms();
         let mut consecutive_poll_errors = 0u32;
         let mut consecutive_spin_polls = 0u32;
         let mut last_poll_fingerprint = None;

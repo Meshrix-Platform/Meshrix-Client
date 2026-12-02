@@ -482,6 +482,67 @@ async fn managed_poll_errors_back_off_and_reset_on_valid_response() {
 }
 
 #[tokio::test]
+async fn managed_startup_catalog_retries_transient_outage_with_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalogs = Arc::new(Mutex::new(Vec::new()));
+    let catalogs_h = catalogs.clone();
+    let (signal, reached) = oneshot::channel();
+    let signal = Mutex::new(Some(signal));
+    let server = FakeServer::start(Arc::new(move |path: &str, _: &Value| match path {
+        "/api/endpoints/worker/catalog" => {
+            let mut catalogs = catalogs_h.lock().unwrap();
+            catalogs.push(Instant::now());
+            match catalogs.len() {
+                1 => (429, json!({})),
+                2 => (503, json!({})),
+                _ => (200, json!({"ok": true})),
+            }
+        }
+        "/api/endpoints/worker/poll" => {
+            if let Some(tx) = signal.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            (200, poll_body(json!([]), json!([]), json!([])))
+        }
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.upload_retry_ms = Some(40);
+    run_until_server_signal(runtime(dir.path(), &config), reached).await;
+
+    let catalogs = catalogs.lock().unwrap();
+    assert_eq!(catalogs.len(), 3);
+    assert_retry_gaps(&catalogs, &[40, 80]);
+}
+
+#[tokio::test]
+async fn managed_startup_catalog_exits_promptly_on_stop_during_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FakeServer::start(Arc::new(move |path: &str, _: &Value| match path {
+        "/api/endpoints/worker/catalog" => (429, json!({})),
+        _ => (404, json!({})),
+    }));
+    let mut config = config_at(dir.path(), &server.origin);
+    config.upload_retry_ms = Some(5_000);
+    let rt = runtime(dir.path(), &config);
+    let stop = rt.stop_handle();
+    let stop_at = Arc::new(Mutex::new(None));
+    let stop_at_h = stop_at.clone();
+    let res = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(rt.run(), async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            *stop_at_h.lock().unwrap() = Some(Instant::now());
+            stop.store(true, Ordering::SeqCst);
+        })
+        .0
+    })
+    .await
+    .expect("startup backoff must honor stop promptly");
+    assert!(res.is_ok(), "graceful stop during startup retry must return Ok: {res:?}");
+    assert!(stop_at.lock().unwrap().unwrap().elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
 async fn managed_e2e_enroll_poll_start_execute_complete() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config_at(dir.path(), "");

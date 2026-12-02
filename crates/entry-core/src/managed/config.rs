@@ -20,6 +20,7 @@ use super::wire::device_credential_ok;
 pub const MANAGED_CONFIG_SCHEMA: &str = "meshrix-managed-config-1";
 pub const MANAGED_DIR_NAME: &str = "managed";
 pub const MANAGED_CREDENTIAL_REF_PREFIX: &str = "meshrix.managed-endpoint.credential";
+pub(super) const DEFAULT_HOSTED_SERVER_ORIGIN: &str = "https://device.meshrix.io";
 pub const DEFAULT_MAILBOX_CAPACITY: usize = 64;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 30_000;
 pub const MIN_POLL_INTERVAL_MS: u64 = 1_000;
@@ -298,6 +299,19 @@ impl Default for ManagedConfig {
 }
 
 impl ManagedConfig {
+    pub(super) fn account_portal_url(&self, code: &str) -> Result<String> {
+        let url = parse_server_origin(&self.server_origin, self.allow_insecure_loopback_http)?;
+        let origin = url.origin().ascii_serialization();
+        // The hosted deployment splits the device API and portal across sibling
+        // hosts. A self-hosted deployment serves both on its configured origin.
+        let portal = if origin == DEFAULT_HOSTED_SERVER_ORIGIN {
+            origin.replacen("://device.", "://account.", 1)
+        } else {
+            origin
+        };
+        Ok(format!("{portal}/account#entry={code}"))
+    }
+
     /// Configured enrollment is all-or-none: endpoint, organization and
     /// tenant identities are either all present and nonempty or all absent.
     pub fn configured(&self) -> bool {
@@ -455,6 +469,10 @@ fn new_credential_ref() -> String {
 /// userinfo, path, query or fragment) is required; literal loopback-IP HTTP
 /// exists only behind the explicit development flag.
 pub fn validate_origin(origin: &str, allow_insecure_loopback_http: bool) -> Result<()> {
+    parse_server_origin(origin, allow_insecure_loopback_http).map(|_| ())
+}
+
+fn parse_server_origin(origin: &str, allow_insecure_loopback_http: bool) -> Result<url::Url> {
     let invalid = || {
         entry_error(
             "managed_origin_invalid",
@@ -471,7 +489,7 @@ pub fn validate_origin(origin: &str, allow_insecure_loopback_http: bool) -> Resu
         return Err(invalid());
     }
     match url.scheme() {
-        "https" => Ok(()),
+        "https" => Ok(url),
         "http" => {
             // Literal loopback IP only — hostnames such as "localhost" do not
             // satisfy the development escape hatch.
@@ -481,7 +499,7 @@ pub fn validate_origin(origin: &str, allow_insecure_loopback_http: bool) -> Resu
                 _ => false,
             };
             if literal_loopback && allow_insecure_loopback_http {
-                return Ok(());
+                return Ok(url);
             }
             Err(invalid())
         }

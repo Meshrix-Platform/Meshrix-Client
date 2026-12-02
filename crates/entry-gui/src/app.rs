@@ -144,6 +144,11 @@ pub struct WorkspaceInputs {
 
 impl WorkspaceInputs {
     fn new(cx: &mut App) -> Self {
+        let defaults = ManagedConfig::default();
+        let tuning_input = |cx: &mut App, value: String| {
+            let placeholder = format!("默认 {value}");
+            TextInput::new(cx, value, placeholder, true, false)
+        };
         Self {
             prof_name: TextInput::new(cx, "", "例如 Codex 主力开发", false, false),
             prof_desc: TextInput::new(cx, "", "可选职责备注", false, false),
@@ -187,9 +192,9 @@ impl WorkspaceInputs {
             key_pub: TextInput::new(cx, "", "Base64URL 或 64 位 Hex 公钥", true, false),
             key_label: TextInput::new(cx, "", "例如 组织生产签名密钥", false, false),
 
-            tune_concurrency: TextInput::new(cx, "2", "默认 2", true, false),
-            tune_poll_ms: TextInput::new(cx, "30000", "默认 30000", true, false),
-            tune_heartbeat_ms: TextInput::new(cx, "15000", "默认 15000", true, false),
+            tune_concurrency: tuning_input(cx, defaults.concurrency().to_string()),
+            tune_poll_ms: tuning_input(cx, defaults.poll_wait_ms().to_string()),
+            tune_heartbeat_ms: tuning_input(cx, defaults.heartbeat_ms().to_string()),
         }
     }
 

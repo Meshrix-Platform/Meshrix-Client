@@ -2854,6 +2854,24 @@ fn managed_origin_policy_enforced() {
 }
 
 #[test]
+fn account_portal_uses_configured_origin_except_for_hosted_split() {
+    let mut config = ManagedConfig {
+        server_origin: "https://device.example.org:8443/".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        config.account_portal_url("ABCD-EFGH").unwrap(),
+        "https://device.example.org:8443/account#entry=ABCD-EFGH"
+    );
+
+    config.server_origin = super::config::DEFAULT_HOSTED_SERVER_ORIGIN.into();
+    assert_eq!(
+        config.account_portal_url("ABCD-EFGH").unwrap(),
+        "https://account.meshrix.io/account#entry=ABCD-EFGH"
+    );
+}
+
+#[test]
 fn managed_closed_schema_validation() {
     use super::schema::compile_managed_schema;
     let compiled = compile_managed_schema(&json!({

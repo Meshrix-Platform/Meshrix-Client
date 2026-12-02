@@ -13,7 +13,7 @@ use crate::error::{entry_error, Result};
 
 use super::config::{
     device_credential, ensure_managed_root, load_managed_config, managed_dir, save_managed_config,
-    ManagedConfig,
+    set_server_origin, ManagedConfig, DEFAULT_HOSTED_SERVER_ORIGIN,
 };
 use super::journal::{self, ManagedJournalRecord};
 use super::runtime::{
@@ -175,21 +175,9 @@ impl ManagedService {
         let _owner = self.config_lock()?;
         let mut config = self.config()?.unwrap_or_default();
         if config.server_origin.is_empty() {
-            super::config::set_server_origin(&mut config, "https://device.meshrix.io")?;
+            set_server_origin(&mut config, DEFAULT_HOSTED_SERVER_ORIGIN)?;
             save_managed_config(&self.data_dir, &config)?;
         }
-        let portal = if config.server_origin == "https://device.meshrix.io" {
-            "https://account.meshrix.io"
-        } else if config.allow_insecure_loopback_http && config.server_origin.starts_with("http://")
-        {
-            super::config::validate_origin(&config.server_origin, true)?;
-            config.server_origin.as_str()
-        } else {
-            return Err(entry_error(
-                "managed_origin_invalid",
-                "Use a separate data directory for the hosted device service.",
-            ));
-        };
         if config
             .organization_id
             .as_deref()
@@ -219,7 +207,7 @@ impl ManagedService {
                 return Err(invalid());
             }
             prompt(LoginPrompt {
-                url: format!("{portal}/account#entry={code}"),
+                url: config.account_portal_url(&code)?,
                 code,
             });
             loop {

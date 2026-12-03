@@ -3,8 +3,11 @@
 The maintained Meshrix Entry client is Rust-native: one workspace and three
 crates provide the core library, the CLI and the GPUI desktop app. A device
 registers with the organization's Meshrix server, publishes its capabilities,
-polls managed tasks, executes them locally inside an OS sandbox and durably
-reports results. The native client uses A4AA for Agent adaptation and AwP for
+parks on the hibernating WebSocket wake channel `/api/endpoints/worker/wake`
+with zero idle requests (falling back to bounded HTTP polling only when
+WebSocket upgrade is unavailable), executes claimed tasks locally inside an OS
+sandbox and durably reports coalesced progress and results. The native client
+uses A4AA for Agent adaptation and AwP for
 behavior profiles. This repository is the client's standalone home — it was
 extracted from the Meshrix.js monorepo's `apps/entry-native` tree with its
 history intact.

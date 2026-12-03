@@ -13,6 +13,7 @@ pub mod schema;
 pub mod service;
 pub mod signature;
 pub mod transport;
+pub mod wake;
 pub mod wire;
 
 #[cfg(test)]

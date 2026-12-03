@@ -43,6 +43,7 @@ pub struct ManagedTransport {
     origin: String,
     agent: ureq::Agent,
     device_credential: Option<String>,
+    wake_config: super::wake::WakeConfig,
 }
 
 impl ManagedTransport {
@@ -54,7 +55,7 @@ impl ManagedTransport {
         // Bare HTTPS origin is required in the constructor itself; loopback
         // development HTTP arrives here only through `new_development`.
         validate_origin(origin, false)?;
-        Self::build(origin, device_credential, private_ca_pem)
+        Self::build(origin, device_credential, private_ca_pem, false)
     }
 
     /// Loopback development transport — caller must have already proven the
@@ -65,13 +66,14 @@ impl ManagedTransport {
         private_ca_pem: Option<&str>,
     ) -> Result<Self> {
         validate_origin(origin, true)?;
-        Self::build(origin, device_credential, private_ca_pem)
+        Self::build(origin, device_credential, private_ca_pem, true)
     }
 
     fn build(
         origin: &str,
         device_credential: Option<&str>,
         private_ca_pem: Option<&str>,
+        allow_loopback_http: bool,
     ) -> Result<Self> {
         let mut certs: Vec<ureq::tls::Certificate<'static>> =
             rustls_native_certs::load_native_certs()
@@ -90,6 +92,9 @@ impl ManagedTransport {
                 })?,
             );
         }
+        let tls_config = super::wake::build_tls_config(private_ca_pem)?;
+        let clean_origin = origin.trim_end_matches('/').to_string();
+        let credential_owned = device_credential.map(str::to_string);
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -101,9 +106,15 @@ impl ManagedTransport {
             .build()
             .into();
         Ok(Self {
-            origin: origin.trim_end_matches('/').to_string(),
+            origin: clean_origin.clone(),
             agent,
-            device_credential: device_credential.map(str::to_string),
+            device_credential: credential_owned.clone(),
+            wake_config: super::wake::WakeConfig {
+                origin: clean_origin,
+                device_credential: credential_owned,
+                tls_config,
+                allow_loopback_http,
+            },
         })
     }
 
@@ -363,5 +374,24 @@ impl ManagedTransport {
     ) -> Result<super::wire::ManagedCompletionResponse> {
         self.send("/api/endpoints/worker/complete", outcome.clone())
             .await
+    }
+
+    /// Parks on `/api/endpoints/worker/wake` (`Upgrade: websocket`) until a
+    /// server wake frame arrives, `stop` is requested, or the connection drops.
+    pub async fn wait_for_wake(
+        &self,
+        stop: &std::sync::Arc< std::sync::atomic::AtomicBool >,
+    ) -> Result<super::wake::WakeWaitOutcome> {
+        let cfg = self.wake_config.clone();
+        let stop = stop.clone();
+        tokio::task::spawn_blocking(move || super::wake::wait_for_wake_blocking(&cfg, &stop))
+            .await
+            .map_err(|e| {
+                entry_error(
+                    "managed_transport_failed",
+                    "The managed wake waiter failed.",
+                )
+                .caused_by(e)
+            })?
     }
 }

@@ -38,7 +38,9 @@ base64 = "0.22"
 
 # Transport — blocking HTTPS via ureq (rustls inside the dependency) with
 # native certificate roots plus an optional private CA.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 url = "2"
 futures-util = "0.3"

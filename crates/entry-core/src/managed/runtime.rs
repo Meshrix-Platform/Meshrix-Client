@@ -3236,6 +3236,9 @@ impl ManagedRuntime {
         let mut consecutive_poll_errors = 0u32;
         let mut consecutive_spin_polls = 0u32;
         let mut consecutive_idle_polls = 0u32;
+        let mut consecutive_wake_errors = 0u32;
+        let mut wake_supported = true;
+        let mut wake_confirmed = false;
         let mut last_poll_fingerprint = None;
         let settled = Rc::new(tokio::sync::Notify::new());
         let (idle_base_ms, idle_cap_ms) = self.config.idle_poll_intervals_ms();
@@ -3335,7 +3338,7 @@ impl ManagedRuntime {
             }
             let request = ManagedPollRequest {
                 batch_size,
-                wait_ms: if batch_size == 0 {
+                wait_ms: if batch_size == 0 || wake_confirmed {
                     0
                 } else {
                     self.config.poll_wait_ms()
@@ -3595,7 +3598,44 @@ impl ManagedRuntime {
             if delay.is_zero() {
                 continue;
             }
-            if live_count == 0 && settling.is_empty() {
+            if idle && batch_size > 0 && wake_supported {
+                match self.transport.wait_for_wake(&self.stop).await {
+                    Ok(super::wake::WakeWaitOutcome::Woken) => {
+                        wake_confirmed = true;
+                        consecutive_wake_errors = 0;
+                        consecutive_idle_polls = 0;
+                        consecutive_spin_polls = 0;
+                        continue;
+                    }
+                    Ok(super::wake::WakeWaitOutcome::Stopped) => {
+                        continue;
+                    }
+                    Ok(super::wake::WakeWaitOutcome::Disconnected) => {
+                        wake_confirmed = true;
+                        consecutive_wake_errors = consecutive_wake_errors.saturating_add(1);
+                        sleep_until_stop(&self.stop, retry_delay(retry_ms, consecutive_wake_errors))
+                            .await;
+                        continue;
+                    }
+                    Ok(super::wake::WakeWaitOutcome::Unsupported) => {
+                        wake_supported = false;
+                        sleep_until_stop(&self.stop, delay).await;
+                    }
+                    Err(error) if is_revocation(&error) => {
+                        self.stop.store(true, Ordering::SeqCst);
+                        for task in live.borrow().values() {
+                            task.cancel.send_replace(true);
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        consecutive_wake_errors = consecutive_wake_errors.saturating_add(1);
+                        sleep_until_stop(&self.stop, retry_delay(retry_ms, consecutive_wake_errors))
+                            .await;
+                        continue;
+                    }
+                }
+            } else if live_count == 0 && settling.is_empty() {
                 sleep_until_stop(&self.stop, delay).await;
             } else if batch_size == 0 || (!spinning && live_count >= capacity) {
                 // A slot may have finished during the poll itself. Otherwise

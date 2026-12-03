@@ -214,7 +214,7 @@ pub fn published_capabilities(config: &ManagedConfig) -> Vec<ManagedCapability> 
                 capability_id: agent.capability_id.clone(),
                 label: agent.label.clone(),
                 kind: ManagedCapabilityKind::Agent,
-                input_schema: super::schema::agent_input_schema(),
+                input_schema: super::schema::agent_input_schema_for(&agent.capability_id),
                 revision: agent.revision,
             });
         }
@@ -1743,11 +1743,12 @@ impl Lane {
         cancel: &tokio::sync::watch::Sender<bool>,
         last_event_sent: &Rc<Cell<TokioInstant>>,
     ) -> Result<(ManagedTaskOutcome, Option<tokio::task::JoinHandle<()>>)> {
-        super::schema::validate_agent_input(&assignment.input)?;
+        super::schema::validate_agent_input_for(&assignment.capability_id, &assignment.input)?;
         // A referenced workspace resolves to its real declared path on this
         // device and becomes the turn's working directory — never a virtual
         // mapping and never the member-visible identifier.
         let workspace = workspace_dir(&self.config, assignment)?;
+        let workspace_unbound = workspace.is_none();
         let agents = self.agents.clone().ok_or_else(|| {
             entry_error(
                 "managed_agent_directory_missing",
@@ -2083,6 +2084,20 @@ impl Lane {
                 obj.insert("sessionId".to_string(), Value::String(sid));
             }
         }
+        if state == ManagedTaskOutcomeState::Succeeded && workspace_unbound {
+            let work_dir = agent_spool.join("work");
+            if let Ok(Some((commit_sha, branch))) = self
+                .blocking(move || Ok(inspect_scratch_git_head(&work_dir)))
+                .await
+            {
+                if let Some(obj) = outcome_result.as_object_mut() {
+                    obj.insert("commitSha".to_string(), Value::String(commit_sha));
+                    if !branch.is_empty() {
+                        obj.insert("branch".to_string(), Value::String(branch));
+                    }
+                }
+            }
+        }
         Ok((
             ManagedTaskOutcome {
                 task_id: assignment.task_id.clone(),
@@ -2104,6 +2119,52 @@ impl Lane {
             Some(progress_lane),
         ))
     }
+}
+
+/// Inspect a workspace-unbound task's scratch work directory for a Git
+/// repository and report its HEAD commit SHA and current branch name.
+/// Never touches host checkouts or credentials; returns `None` if absent or ambiguous.
+fn inspect_scratch_git_head(work_dir: &Path) -> Option<(String, String)> {
+    let repo_dir = if work_dir.join(".git").exists() {
+        work_dir.to_path_buf()
+    } else {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(work_dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join(".git").exists() {
+                found.push(path);
+            }
+        }
+        if found.len() != 1 {
+            return None;
+        }
+        found.pop()?
+    };
+    let head_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !head_out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8(head_out.stdout).ok()?.trim().to_string();
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let branch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD")
+        .unwrap_or_default();
+    Some((sha.to_ascii_lowercase(), branch))
 }
 
 /// Definitive credential/endpoint revocation — never a transient outage.

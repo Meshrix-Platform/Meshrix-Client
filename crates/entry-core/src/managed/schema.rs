@@ -527,6 +527,12 @@ pub fn default_object_schema() -> Value {
     serde_json::json!({ "type": "object" })
 }
 
+/// Returns true for signed evaluator/verifier capabilities whose closed
+/// contract requires read-only remote-push-forbidden metadata alongside prompt.
+pub fn is_evaluator_capability(capability_id: &str) -> bool {
+    matches!(capability_id, "pa.evaluator.verify" | "pa.evaluator.review")
+}
+
 /// The closed input contract for Agent capabilities: `prompt` required,
 /// `model`/`effort`/`resume` optional, nothing else.
 pub fn agent_input_schema() -> Value {
@@ -543,14 +549,86 @@ pub fn agent_input_schema() -> Value {
     })
 }
 
+/// The closed input contract for `pa.evaluator.verify` and `pa.evaluator.review`
+/// capabilities, matching the Meshrix signed-dispatch edge validator.
+pub fn evaluator_input_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["prompt", "readOnly", "pushPolicy", "evaluationRole", "projectKey", "candidates"],
+        "properties": {
+            "prompt": { "type": "string" },
+            "model": { "type": "string" },
+            "effort": { "type": "string" },
+            "readOnly": { "type": "boolean", "const": true },
+            "pushPolicy": { "type": "string", "const": "forbid_remote_push" },
+            "evaluationRole": { "type": "string", "minLength": 1 },
+            "projectKey": { "type": "string", "minLength": 1 },
+            "candidates": {
+                "type": "array",
+                "items": { "type": "object" },
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+/// Return the published closed input schema for an Agent capability.
+pub fn agent_input_schema_for(capability_id: &str) -> Value {
+    if is_evaluator_capability(capability_id) {
+        evaluator_input_schema()
+    } else {
+        agent_input_schema()
+    }
+}
+
 /// Validate Agent task input against the closed contract — no arbitrary
 /// profile, path or environment selection.
 pub fn validate_agent_input(input: &Value) -> Result<()> {
-    let compiled = compile_managed_schema(&agent_input_schema())?;
+    validate_agent_input_for("pa.agent.dispatch", input)
+}
+
+/// Validate Agent task input against the closed contract for `capability_id`.
+pub fn validate_agent_input_for(capability_id: &str, input: &Value) -> Result<()> {
+    let schema = agent_input_schema_for(capability_id);
+    let compiled = compile_managed_schema(&schema)?;
     compiled.validate(input).map_err(|_| {
         entry_error(
             "managed_input_invalid",
-            "The managed Agent input must be an object with a string 'prompt' and optional 'model'/'effort'/'resume' strings.",
+            if is_evaluator_capability(capability_id) {
+                "The managed evaluator input must match the closed read-only verification schema."
+            } else {
+                "The managed Agent input must be an object with a string 'prompt' and optional 'model'/'effort'/'resume' strings."
+            },
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluator_input_schema_enforces_closed_read_only_contract() {
+        let valid = serde_json::json!({
+            "prompt": "Verify the candidate branch.",
+            "readOnly": true,
+            "pushPolicy": "forbid_remote_push",
+            "evaluationRole": "verifier",
+            "projectKey": "credential-lease",
+            "candidates": [{"branch": "refactor/test"}],
+        });
+        assert!(validate_agent_input_for("pa.evaluator.verify", &valid).is_ok());
+
+        let mut bad_ro = valid.clone();
+        bad_ro["readOnly"] = serde_json::json!(false);
+        assert!(validate_agent_input_for("pa.evaluator.verify", &bad_ro).is_err());
+
+        let mut bad_push = valid.clone();
+        bad_push["pushPolicy"] = serde_json::json!("allow");
+        assert!(validate_agent_input_for("pa.evaluator.verify", &bad_push).is_err());
+
+        let mut extra = valid.clone();
+        extra["resume"] = serde_json::json!("sess_1");
+        assert!(validate_agent_input_for("pa.evaluator.verify", &extra).is_err());
+    }
 }

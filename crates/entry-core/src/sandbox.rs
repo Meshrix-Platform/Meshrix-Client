@@ -88,6 +88,7 @@ pub const SHIELDED_HOME_SUBPATHS: &[&str] = &[
     ".azure",
     ".config/gh",
     ".config/gcloud",
+    ".agent-memory",
 ];
 
 /// Sensitive `$HOME`-relative credential files shielded from read and write.
@@ -1513,5 +1514,28 @@ mod tests {
             .position(|arg| arg == "/tmp/meshrix-shielded-sibling")
             .expect("shielded path is masked");
         assert_eq!(args[position - 1], "--tmpfs");
+    }
+
+    #[test]
+    fn shielded_home_subpaths_include_agent_memory_and_emit_seatbelt_deny() {
+        assert!(SHIELDED_HOME_SUBPATHS.contains(&".agent-memory"));
+        let profile = build_seatbelt_profile(
+            SandboxMode::WorkspaceWrite,
+            Path::new("/tmp/meshrix-managed"),
+            Path::new("/tmp/meshrix-managed/spool/t/work"),
+            Path::new("/tmp/meshrix-managed/spool/t/tmp"),
+            None,
+            true,
+        );
+        if let Some(home) = home_dir() {
+            let expected = canonical_or_lexical(&home.join(".agent-memory"));
+            assert!(
+                profile.contains(&format!(
+                    "(deny file-read* file-write* (subpath \"{}\"))",
+                    sbpl_escape(&expected)
+                )),
+                "Seatbelt profile must deny reads and writes under ~/.agent-memory"
+            );
+        }
     }
 }

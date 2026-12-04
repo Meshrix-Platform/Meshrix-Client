@@ -167,6 +167,47 @@ pub struct ManagedSecuritySettings {
     pub shielded_read_paths: Vec<String>,
 }
 
+pub(super) const DEFAULT_PUBLICATION_CREDENTIAL_ENV: &str = "MESHRIX_DEVICE_CREDENTIAL";
+
+/// Opt-in settings for an operator-trusted post-task publisher.
+/// Credentials belong in OS custody, not in the command, args, or env settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublicationBridgeSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Required absolute executable path when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Fixed arguments passed without shell interpolation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Additional nonsecret child environment bindings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Child environment variable for the credential. Defaults to `MESHRIX_DEVICE_CREDENTIAL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_env: Option<String>,
+    /// Optional OS custody reference; otherwise use the enrolled device credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_custody_ref: Option<String>,
+    /// Optional operator-configured deadline; absent means no deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl PublicationBridgeSettings {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub(super) fn credential_env(&self) -> &str {
+        self.credential_env
+            .as_deref()
+            .unwrap_or(DEFAULT_PUBLICATION_CREDENTIAL_ENV)
+    }
+}
+
 impl ManagedSecuritySettings {
     pub fn is_default(&self) -> bool {
         !self.require_signature
@@ -293,6 +334,9 @@ pub struct ManagedConfig {
     /// Pull-only mailbox retention, polling and quarantine controls.
     #[serde(default, skip_serializing_if = "MailboxSettings::is_default")]
     pub mailbox: MailboxSettings,
+    /// Opt-in local post-worker publication command.
+    #[serde(default, skip_serializing_if = "PublicationBridgeSettings::is_default")]
+    pub publication: PublicationBridgeSettings,
 }
 
 impl Default for ManagedConfig {
@@ -317,6 +361,7 @@ impl Default for ManagedConfig {
             upload_retry_ms: None,
             security: ManagedSecuritySettings::default(),
             mailbox: MailboxSettings::default(),
+            publication: PublicationBridgeSettings::default(),
         }
     }
 }
@@ -592,6 +637,9 @@ fn validate_managed_config(config: &ManagedConfig) -> Result<()> {
             format!("The managed configuration is not valid: {detail}."),
         )
     };
+    if config.publication.enabled {
+        super::publication::validate_settings(&config.publication).map_err(invalid)?;
+    }
     if !(1..=8).contains(&config.concurrency()) {
         return Err(invalid("concurrency must be within 1..=8"));
     }

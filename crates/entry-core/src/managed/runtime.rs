@@ -2019,15 +2019,12 @@ impl Lane {
                 )))
             }
         };
-        // The runtime owns the only strong sender, so a retained callback
-        // cannot keep the progress lane waiting after the prompt has finished.
-        drop(progress_tx);
         // A `cancelled` stop reason only counts with provider cleanup
         // evidence; a local cancel racing a completed result preserves the
         // completed result; a failed turn under local cancel is unknown,
         // never falsely succeeded.
         let local_cancel = *cancel_rx.borrow();
-        let state = match &result {
+        let mut state = match &result {
             Ok(result) if result.stop_reason == "cancelled" && result.cleanup_complete => {
                 ManagedTaskOutcomeState::Cancelled
             }
@@ -2036,7 +2033,7 @@ impl Lane {
             Err(_) if local_cancel => ManagedTaskOutcomeState::Unknown,
             Err(_) => ManagedTaskOutcomeState::Failed,
         };
-        let (text, stop_reason, execution_error, result_session_id) = match result {
+        let (text, stop_reason, mut execution_error, result_session_id) = match result {
             Ok(result) => (result.text, result.stop_reason, None, result.session_id),
             Err(error) => (String::new(), error.code.clone(), Some(error.code), None),
         };
@@ -2086,18 +2083,55 @@ impl Lane {
         }
         if state == ManagedTaskOutcomeState::Succeeded && workspace_unbound {
             let work_dir = agent_spool.join("work");
-            if let Ok(Some((commit_sha, branch))) = self
-                .blocking(move || Ok(inspect_scratch_git_head(&work_dir)))
+            if let Ok(Some(repo_state)) = self
+                .blocking(move || Ok(super::publication::inspect_scratch_repo(&work_dir)))
                 .await
             {
                 if let Some(obj) = outcome_result.as_object_mut() {
-                    obj.insert("commitSha".to_string(), Value::String(commit_sha));
-                    if !branch.is_empty() {
-                        obj.insert("branch".to_string(), Value::String(branch));
+                    obj.insert(
+                        "commitSha".to_string(),
+                        Value::String(repo_state.commit_sha.clone()),
+                    );
+                    if !repo_state.branch.is_empty() {
+                        obj.insert("branch".to_string(), Value::String(repo_state.branch.clone()));
+                    }
+                }
+                if self.config.publication.enabled
+                    && !super::schema::is_evaluator_capability(&assignment.capability_id)
+                {
+                    let _ = progress_tx.send(Some((
+                        "state",
+                        "Running configured local publisher".to_string(),
+                    )));
+                    let outcome = super::publication::publish_scratch_repo(
+                        &self.config.publication,
+                        &repo_state,
+                        self.transport.device_credential(),
+                    )
+                    .await;
+                    if let Some(obj) = outcome_result.as_object_mut() {
+                        if let Ok(val) = serde_json::to_value(&outcome) {
+                            obj.insert("publication".to_string(), val);
+                        }
+                        if outcome.status == "published" {
+                            if let Some(pr_num) = outcome.pr_number {
+                                obj.insert("prNumber".to_string(), json!(pr_num));
+                            }
+                            if let Some(ref pr_url) = outcome.pr_url {
+                                obj.insert("prUrl".to_string(), Value::String(pr_url.clone()));
+                            }
+                        }
+                    }
+                    if outcome.status == "failed" {
+                        state = ManagedTaskOutcomeState::Failed;
+                        execution_error = outcome.error_code;
                     }
                 }
             }
         }
+        // The runtime owns the only strong sender, so a retained callback
+        // cannot keep the progress lane waiting after the prompt and publisher finish.
+        drop(progress_tx);
         Ok((
             ManagedTaskOutcome {
                 task_id: assignment.task_id.clone(),
@@ -2119,52 +2153,6 @@ impl Lane {
             Some(progress_lane),
         ))
     }
-}
-
-/// Inspect a workspace-unbound task's scratch work directory for a Git
-/// repository and report its HEAD commit SHA and current branch name.
-/// Never touches host checkouts or credentials; returns `None` if absent or ambiguous.
-fn inspect_scratch_git_head(work_dir: &Path) -> Option<(String, String)> {
-    let repo_dir = if work_dir.join(".git").exists() {
-        work_dir.to_path_buf()
-    } else {
-        let mut found = Vec::new();
-        for entry in std::fs::read_dir(work_dir).ok()?.flatten() {
-            let path = entry.path();
-            if path.is_dir() && path.join(".git").exists() {
-                found.push(path);
-            }
-        }
-        if found.len() != 1 {
-            return None;
-        }
-        found.pop()?
-    };
-    let head_out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repo_dir)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    if !head_out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8(head_out.stdout).ok()?.trim().to_string();
-    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let branch = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repo_dir)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != "HEAD")
-        .unwrap_or_default();
-    Some((sha.to_ascii_lowercase(), branch))
 }
 
 /// Definitive credential/endpoint revocation — never a transient outage.

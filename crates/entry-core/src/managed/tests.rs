@@ -159,6 +159,7 @@ fn config_at(_dir: &std::path::Path, origin: &str) -> ManagedConfig {
             ..Default::default()
         },
         mailbox: super::config::MailboxSettings::default(),
+        publication: super::config::PublicationBridgeSettings::default(),
     }
 }
 

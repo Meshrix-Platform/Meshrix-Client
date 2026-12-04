@@ -118,6 +118,10 @@ impl ManagedTransport {
         })
     }
 
+    pub(super) fn device_credential(&self) -> Option<&str> {
+        self.device_credential.as_deref()
+    }
+
     async fn send<T: Serialize + Send + 'static, R: DeserializeOwned + Send + 'static>(
         &self,
         route: &'static str,
